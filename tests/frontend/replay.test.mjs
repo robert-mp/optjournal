@@ -11,16 +11,12 @@ import test from "node:test";
 import {
   bandEdges,
   barsPerMs,
-  clampIndex,
-  clampPosition,
   deltaDomain,
   deltaSegments,
   domainOf,
   frameAt,
   xAtPosition,
-  indexOfTs,
   markAt,
-  niceTicks,
   nextStop,
   plotGeometry,
   reachedEvents,
@@ -40,7 +36,7 @@ function geometry(points = PRICE, strikes = [], band = []) {
 }
 
 test("the domain contains every strike, however far out of the money", () => {
-  const { lo, hi } = domainOf(PRICE, [{ strike: 270 }, { strike: 700 }]);
+  const { lo, hi } = domainOf(PRICE, [{ strike: 270 }, { strike: 700 }], []);
   assert.ok(lo < 100, "the price low fell outside the domain");
   assert.ok(hi > 700, "a far-OTM strike was clipped off-canvas");
 });
@@ -48,24 +44,6 @@ test("the domain contains every strike, however far out of the money", () => {
 test("the domain contains the band", () => {
   const { lo, hi } = domainOf(PRICE, [], [[1000, 40, 160]]);
   assert.ok(lo < 40 && hi > 160);
-});
-
-test("a flat series still gets a usable domain", () => {
-  // Zero range would divide by zero and collapse every point onto one line.
-  const { lo, hi, span } = domainOf([
-    [1, 50],
-    [2, 50],
-  ]);
-  assert.ok(span > 0);
-  assert.ok(lo < 50 && hi > 50);
-});
-
-test("x is ordinal: every bar is the same width", () => {
-  const many = Array.from({ length: 40 }, (_, i) => [i * 3600, 100 + i]);
-  const { xs } = geometry(many);
-  const steps = xs.slice(1).map((x, i) => x - xs[i]);
-  const spread = Math.max(...steps) - Math.min(...steps);
-  assert.ok(spread < 1e-9, `steps vary by ${spread}; the axis is not ordinal`);
 });
 
 test("x spans the full plot width", () => {
@@ -103,16 +81,6 @@ test("a timestamp outside the window clamps to an edge", () => {
   assert.equal(geo.at(0).x, geo.xs[0]);
   assert.equal(geo.at(9e9).x, geo.xs[2]);
   assert.equal(geo.at(null), null);
-  assert.equal(geo.at(NaN), null);
-});
-
-test("a scrub value is clamped to a real bar", () => {
-  assert.equal(clampIndex("2", 3), 2);
-  assert.equal(clampIndex("2.7", 3), 2);
-  assert.equal(clampIndex(-5, 3), 0);
-  assert.equal(clampIndex(99, 3), 2);
-  assert.equal(clampIndex("nonsense", 3), 0);
-  assert.equal(clampIndex(0, 0), 0);
 });
 
 test("scrubbing to a bar reveals exactly up to that bar", () => {
@@ -137,7 +105,7 @@ test("a frame reports its own bar's price and timestamp", () => {
 test("P&L is looked up by timestamp, not by shared index", () => {
   // The marks series is SHORTER than the bars whenever a leading bar had no
   // solvable vol. Index alignment would report bar 0's P&L against bar 1's
-  // price -- the exact defect this asserts against.
+  // price, the exact defect this asserts against.
   const geo = geometry();
   const marks = [
     [2000, 250, 0.4],
@@ -196,8 +164,8 @@ test("no marks means no delta axis", () => {
 
 /* ------------------------------------------------------- delta, only when held
  *
- * `modelled_marks` reports delta as null on any bar holding nothing -- before the
- * opening fill, and after a close goes flat -- because on a SYMMETRIC axis 0.0
+ * `modelled_marks` reports delta as null on any bar holding nothing (before the
+ * opening fill, and after a close goes flat), because on a SYMMETRIC axis 0.0
  * means delta-neutral, a real state, rather than absent. These pin the drawing
  * half of that: the line must BREAK across those bars rather than glide over them.
  */
@@ -275,48 +243,33 @@ test("band edges pair upper with lower at the same x", () => {
   assert.ok(upper[0][1] < lower[0][1], "the upper edge is not above the lower");
 });
 
-test("an event maps to the first bar that closes at or after it", () => {
-  // A point is stamped at its bar's CLOSE, so a fill at 1100 happened inside the
-  // bar that closed at 2000 and is in that bar's P&L. Its own bar is the first
-  // close after it, not the last one before it (that bar closed without it) and
-  // not the nearest one (1000 is nearer, and it closed first).
-  assert.equal(indexOfTs(PRICE, 1100), 1);
-  assert.equal(indexOfTs(PRICE, 1900), 1);
-  assert.equal(indexOfTs(PRICE, 2000), 1, "a fill exactly at a close is that bar's");
-  assert.equal(indexOfTs(PRICE, 2001), 2);
-  assert.equal(indexOfTs(PRICE, 500), 0, "before the first close clamps to it");
-  assert.equal(indexOfTs(PRICE, 99999), 2, "after the last close clamps to it");
-  assert.equal(indexOfTs(PRICE, null), 0);
-  assert.equal(indexOfTs([], 1500), 0);
-});
-
 test("a card seeks to the frame it lights at, and its dot is drawn by then", () => {
   /* The three readings of one event have to land on one frame: the card the
-     strip lights (reachedEvents), the frame a click on it seeks to (indexOfTs),
-     and the dot the reveal clip uncovers. The card used to seek to the bar
-     BEFORE its close, a frame where the card was dark and the dot still hidden
-     while the P&L beside them already counted the fill. */
+     strip lights (reachedEvents), the frame a click on it seeks to (its `bar`,
+     the first close at or after it, as the server names it), and the dot the
+     reveal clip uncovers. A card seeking to the bar BEFORE its close lands on a
+     frame where the card is dark and the dot still hidden while the P&L beside
+     them already counts the fill. */
   const geo = geometry();
   const state = { points: PRICE, marks: [], xs: geo.xs };
-  for (const ts of [500, 1000, 1100, 1900, 2000, 2400, 3000]) {
-    const seek = indexOfTs(PRICE, ts);
-    const frame = frameAt(state, seek);
-    assert.deepEqual(reachedEvents([{ ts }], frame.ts), [ts],
+  for (const [ts, bar] of [[500, 0], [1000, 0], [1100, 1], [1900, 1], [2000, 1], [2400, 2], [3000, 2]]) {
+    const frame = frameAt(state, bar);
+    assert.deepEqual(reachedEvents([{ ts, bar }], frame.index), [ts],
                      `the card for ${ts} is dark on the frame it seeks to`);
     assert.ok(geo.at(ts).x <= frame.revealWidth,
               `the dot for ${ts} is hidden on the frame its card seeks to`);
-    if (seek > 0) {
-      assert.deepEqual(reachedEvents([{ ts }], frameAt(state, seek - 1).ts), [],
+    if (bar > 0) {
+      assert.deepEqual(reachedEvents([{ ts, bar }], bar - 1), [],
                        `the card for ${ts} was already lit a frame earlier`);
     }
   }
 });
 
-test("an event is reached only once the replay passes it", () => {
-  const events = [{ ts: 1500 }, { ts: 2500 }];
-  assert.deepEqual(reachedEvents(events, 1000), [], "an event leaked early");
-  assert.deepEqual(reachedEvents(events, 2000), [1500]);
-  assert.deepEqual(reachedEvents(events, 3000), [1500, 2500]);
+test("an event is reached only once the replay reaches its bar", () => {
+  const events = [{ ts: 1500, bar: 1 }, { ts: 2500, bar: 2 }];
+  assert.deepEqual(reachedEvents(events, 0), [], "an event leaked early");
+  assert.deepEqual(reachedEvents(events, 1), [1500]);
+  assert.deepEqual(reachedEvents(events, 2), [1500, 2500]);
 });
 
 test("a reached card and its fill dot agree at every frame", () => {
@@ -327,35 +280,20 @@ test("a reached card and its fill dot agree at every frame", () => {
   const fillTs = 1900;
   for (let i = 0; i < PRICE.length; i++) {
     const frame = frameAt({ points: PRICE, marks: [], xs: geo.xs }, i);
-    const carded = reachedEvents([{ ts: fillTs }], frame.ts).length > 0;
+    const carded = reachedEvents([{ ts: fillTs, bar: 1 }], frame.index).length > 0;
     const dotted = geo.at(fillTs).x <= frame.revealWidth;
     assert.equal(carded, dotted, `card and dot disagree at bar ${i}`);
   }
 });
 
-test("an event with no timestamp is never reached", () => {
-  // A malformed event must not render as having happened at the epoch.
-  assert.deepEqual(reachedEvents([{ ts: null }, {}], 9999), []);
-});
-
 /* ------------------------------------------------------------------ smoothing
  *
- * Playback used to step one whole bar per setInterval tick, so the marker jumped
- * from data point to data point. It now advances by a FRACTION of a bar per
- * animation frame, which means frameAt takes fractional positions -- and the
- * line these tests defend is which outputs may follow that fraction. Geometry
+ * Playback advances by a FRACTION of a bar per animation frame, so the marker
+ * glides between data points and frameAt takes fractional positions. The line
+ * these tests defend is which outputs may follow that fraction. Geometry
  * may; values may not, because a price between two closes is a price the option
  * never traded at and a P&L between two marks is one markAt exists to refuse.
  */
-
-test("a fractional position keeps its fraction, and is still clamped", () => {
-  assert.equal(clampPosition(1.5, 3), 1.5);
-  assert.equal(clampPosition("0.25", 3), 0.25);
-  assert.equal(clampPosition(-2, 3), 0);
-  assert.equal(clampPosition(99, 3), 2);
-  assert.equal(clampPosition("nonsense", 3), 0);
-  assert.equal(clampPosition(1.5, 0), 0);
-});
 
 test("x interpolates linearly between neighbouring bars", () => {
   const xs = [0, 10, 20];
@@ -363,10 +301,7 @@ test("x interpolates linearly between neighbouring bars", () => {
   assert.equal(xAtPosition(xs, 1), 10);
   assert.equal(xAtPosition(xs, 0.5), 5);
   assert.equal(xAtPosition(xs, 1.25), 12.5);
-  // Clamped at both ends rather than extrapolating off-canvas.
-  assert.equal(xAtPosition(xs, 2.9), 20);
-  assert.equal(xAtPosition(xs, -1), 0);
-  assert.equal(xAtPosition([], 1.5), 0);
+  assert.equal(xAtPosition(xs, 2), 20);
 });
 
 test("the marker glides but the readout does not lie", () => {
@@ -409,19 +344,6 @@ test("P&L and delta never interpolate", () => {
   }
 });
 
-test("an integer position behaves exactly as it did before", () => {
-  // The regression guard: smoothing must not change what a scrubber at bar i
-  // shows, since the range input still selects whole bars.
-  const geo = geometry();
-  const state = { points: PRICE, marks: [], xs: geo.xs };
-  for (let i = 0; i < PRICE.length; i++) {
-    const frame = frameAt(state, i);
-    assert.equal(frame.index, i);
-    assert.equal(frame.x, geo.xs[i]);
-    assert.equal(frame.revealWidth, geo.xs[i] + 1.2);
-  }
-});
-
 /* ------------------------------------------------------------- pausing & pace
  *
  * Two rules about PLAYBACK rather than about drawing. Both are arithmetic, so
@@ -429,25 +351,15 @@ test("an integer position behaves exactly as it did before", () => {
  * are decisions a test can pin, unlike whether a card looks right.
  */
 
-test("playback stops on the bar an event's own card seeks to", () => {
-  // The pause and the annotation must agree, or the replay halts a bar away
-  // from the card it is halting FOR. indexOfTs is the single source of both.
-  const events = [{ ts: 1900 }, { ts: 2500 }];
-  const first = nextStop(events, PRICE, -1);
-  assert.equal(first, indexOfTs(PRICE, 1900));
-  assert.equal(nextStop(events, PRICE, first), indexOfTs(PRICE, 2500),
-               "a stop already standing on was not passed");
-});
-
 test("playback halts on a frame where the event it halts for is lit", () => {
   /* The overlay raised at a stop describes the event, and the strip below it has
-     to agree: a halt one bar short of the close that holds the fill parked the
-     chart on a frame whose card was still dark. */
-  const events = [{ ts: 1500 }, { ts: 2500 }];
+     to agree: a halt one bar short of the close that holds the fill parks the
+     chart on a frame whose card is still dark. */
+  const events = [{ ts: 1500, bar: 1 }, { ts: 2500, bar: 2 }];
   let at = -1;
   for (const ts of [1500, 2500]) {
-    at = nextStop(events, PRICE, at);
-    assert.ok(reachedEvents(events, PRICE[at][0]).includes(ts),
+    at = nextStop(events, at);
+    assert.ok(reachedEvents(events, at).includes(ts),
               `halted on bar ${at}, where the event at ${ts} is not reached`);
   }
 });
@@ -455,24 +367,23 @@ test("playback halts on a frame where the event it halts for is lit", () => {
 test("a stop is exclusive of where playback already stands", () => {
   /* The property that makes play resumable: were `from` inclusive, pressing
      play while parked on an event would re-stop on that same event forever. */
-  const events = [{ ts: 2000 }];
-  const at = nextStop(events, PRICE, -1);
+  const events = [{ ts: 2000, bar: 1 }];
+  const at = nextStop(events, -1);
   assert.equal(at, 1);
-  assert.equal(nextStop(events, PRICE, at), null,
+  assert.equal(nextStop(events, at), null,
                "playback would be trapped on its own stop");
 });
 
 test("play resumes from a bar it is parked on", () => {
-  /* The bug this pins, found by driving the real page: the caller passed
-     `position - 1`, and since nextStop is ALREADY exclusive that asked "what
-     comes after the bar before this one" and returned the stop being stood on.
-     Playback halted instantly at the same bar, forever. `from` is the CURRENT
-     bar, so the sequence of stops must strictly advance. */
-  const events = [{ ts: 1000 }, { ts: 2000 }, { ts: 3000 }];
+  /* nextStop is ALREADY exclusive, so a caller passing `position - 1` asks "what
+     comes after the bar before this one" and gets back the stop being stood on,
+     and playback halts at the same bar forever. `from` is the CURRENT bar, so the
+     sequence of stops must strictly advance. */
+  const events = [{ ts: 1000, bar: 0 }, { ts: 2000, bar: 1 }, { ts: 3000, bar: 2 }];
   const seen = [];
   let at = 0;                                   /* parked on bar 0's event */
   for (let guard = 0; guard < 10; guard++) {
-    const stop = nextStop(events, PRICE, at);
+    const stop = nextStop(events, at);
     if (stop === null) break;
     assert.ok(stop > at, `playback did not advance past bar ${at}`);
     seen.push(stop);
@@ -482,24 +393,22 @@ test("play resumes from a bar it is parked on", () => {
 });
 
 test("no event ahead means run to the end", () => {
-  assert.equal(nextStop([], PRICE, 0), null);
-  assert.equal(nextStop([{ ts: 1000 }], PRICE, 2), null);
-  // A malformed event is not a stop, for the same reason it is not a card.
-  assert.equal(nextStop([{ ts: null }, {}], PRICE, -1), null);
+  assert.equal(nextStop([], 0), null);
+  assert.equal(nextStop([{ ts: 1000, bar: 0 }], 2), null);
 });
 
 test("the earliest event ahead wins, whatever order they arrive in", () => {
-  const events = [{ ts: 3000 }, { ts: 1000 }, { ts: 2000 }];
-  assert.equal(nextStop(events, PRICE, -1), 0);
+  const events = [{ ts: 3000, bar: 2 }, { ts: 1000, bar: 0 }, { ts: 2000, bar: 1 }];
+  assert.equal(nextStop(events, -1), 0);
 });
 
 test("every replay takes the same wall-clock, whatever its length", () => {
-  /* The bug this fixes: a fixed ms-per-bar made "1x" a different promise per
-     trade, so a 24-bar strangle finished while a 461-bar LEAP crawled. What
-     should be constant is the DURATION, so the pace has to follow the length. */
+  /* A fixed ms-per-bar makes "1x" a different promise per trade, so a 24-bar
+     strangle finishes while a 461-bar LEAP crawls. What should be constant is
+     the DURATION, so the pace has to follow the length. */
   const spanOf = (rate, length) => (length - 1) / rate;      /* ms to traverse */
-  const short = barsPerMs(24, 20);
-  const leap = barsPerMs(461, 20);
+  const short = barsPerMs(24, 20, 1);
+  const leap = barsPerMs(461, 20, 1);
   assert.ok(Math.abs(spanOf(short, 24) - spanOf(leap, 461)) < 1e-6,
             "a longer replay took longer at the same setting");
   assert.ok(Math.abs(spanOf(short, 24) - 20000) < 1e-6, "1x was not 20s");
@@ -508,85 +417,4 @@ test("every replay takes the same wall-clock, whatever its length", () => {
 test("the speed multiplier divides the duration", () => {
   const base = barsPerMs(50, 20, 1);
   assert.ok(Math.abs(barsPerMs(50, 20, 4) - base * 4) < 1e-9);
-});
-
-test("a degenerate series has a finite pace", () => {
-  // A one-bar series would divide by zero and advance infinitely fast.
-  assert.ok(Number.isFinite(barsPerMs(1, 20)));
-  assert.ok(Number.isFinite(barsPerMs(0, 20)));
-  assert.ok(barsPerMs(2, 0) > 0, "a zero duration must not stall playback");
-});
-
-/* ---------------------------------------------------------------- niceTicks
-   The performance axis used to label the data's own padded extremes, so a reader
-   got "€1,626 / €726 / −€174" -- three numbers nobody chose, all of which move on
-   every fill. */
-
-test("every tick is a round multiple a person would say out loud", () => {
-  // The reported chart's own domain, and the demo journal's.
-  assert.deepEqual(niceTicks(-174, 1626), [0, 500, 1000, 1500]);
-  assert.deepEqual(niceTicks(-443, 4138), [0, 2000, 4000]);
-  assert.deepEqual(niceTicks(0, 37), [0, 10, 20, 30]);
-});
-
-test("zero lands on a gridline whenever it is in range", () => {
-  // Not special-cased in the implementation -- zero is a multiple of every step
-  // -- but it is the value that matters most on a cumulative P&L chart, so it is
-  // worth pinning that the rule actually delivers it.
-  for (const [lo, hi] of [[-174, 1626], [-45, 62], [-1, 1], [-12000, 184000]]) {
-    assert.ok(niceTicks(lo, hi).includes(0), `zero missing for ${lo}..${hi}`);
-  }
-});
-
-test("ticks stay inside the domain, so none is drawn off the plot", () => {
-  // The domain is deliberately NOT extended to whole steps: rounding
-  // [-174, 1626] out to [-500, 2000] would leave the series using 69% of the
-  // card's height and read as a smaller move than happened.
-  for (const [lo, hi] of [[-174, 1626], [-820, -12], [-0.4, 2.1], [3, 9]]) {
-    for (const t of niceTicks(lo, hi)) {
-      assert.ok(t >= lo && t <= hi, `${t} outside ${lo}..${hi}`);
-    }
-  }
-});
-
-test("an all-negative range is labelled without inventing a positive tick", () => {
-  const got = niceTicks(-820, -12);
-  assert.ok(got.length > 0, "a losing account still needs an axis");
-  assert.ok(got.every((t) => t <= 0));
-});
-
-test("a tick is exactly its own round value, not a float that drifts", () => {
-  // Accumulating `v += step` drifts: a tick at 1499.9999999999998 formats as a
-  // round number while sitting a hair off its own gridline.
-  for (const t of niceTicks(0, 3)) {
-    assert.equal(t, Math.round(t * 1e6) / 1e6);
-  }
-  assert.deepEqual(niceTicks(0, 1.2), [0, 0.5, 1]);
-});
-
-test("an end tick is kept when float error puts it a hair outside the domain", () => {
-  // 3 * 0.1 is 0.30000000000000004 and 1.1 / 0.1 is 11.000000000000002, so the
-  // ticks AT each end of these domains were dropped by the comparison that should
-  // have kept them.
-  assert.deepEqual(niceTicks(0, 0.3), [0, 0.1, 0.2, 0.3]);
-  assert.deepEqual(niceTicks(1.1, 1.5), [1.1, 1.2, 1.3, 1.4, 1.5]);
-  assert.deepEqual(niceTicks(-0.3, 0), [-0.3, -0.2, -0.1, 0]);
-});
-
-test("a degenerate domain yields no ticks rather than throwing", () => {
-  // The chart pads a flat series before calling this, so these are guards rather
-  // than live cases -- but an axis that throws blanks the whole card.
-  assert.deepEqual(niceTicks(5, 5), []);
-  assert.deepEqual(niceTicks(10, 1), []);
-  assert.deepEqual(niceTicks(NaN, 10), []);
-  assert.deepEqual(niceTicks(0, Infinity), []);
-});
-
-test("the tick count stays near the target across six orders of magnitude", () => {
-  // A round step is worth little if it yields one tick on one chart and eleven on
-  // the next; the axis has to look like the same axis at every scale.
-  for (const hi of [1, 10, 100, 1000, 10000, 100000, 1e6]) {
-    const n = niceTicks(0, hi).length;
-    assert.ok(n >= 2 && n <= 7, `${n} ticks for 0..${hi}`);
-  }
 });

@@ -1,0 +1,49 @@
+{
+  "0.5.4": {
+    "commit": "3285a00",
+    "launcher": {
+      "staging": ".update-staging",
+      "ready": ".ready",
+      "ready_holds": "[\\w.]+",
+      "old": ".update-old",
+      "restart": 75,
+      "host": "127.0.0.1",
+      "port": 8765,
+      "supervised_env": "OPTJOURNAL_SUPERVISED",
+      "runs": ["run", "--frozen", "--no-dev", "optjournal"],
+      "argv": [["prepare"], ["serve", "--port", "8765"]],
+      "title_has": "optjournal"
+    },
+    "home": {
+      "env": "OPTJOURNAL_HOME",
+      "platform": {
+        "darwin": "Library/Application Support/optjournal",
+        "win32": "AppData/Roaming/optjournal",
+        "other": ".local/share/optjournal"
+      },
+      "beside_code": ["journal.db", "raw", ".optjournal.json"],
+      "data": ["journal.db", "journal.db-wal", "journal.db-shm", "raw", ".optjournal.json",
+               "snapshots", "logs", "demo"],
+      "journal": "journal.db",
+      "archive": "raw",
+      "settings": ".optjournal.json",
+      "settings_keys": ["query_id", "confirm_query_id"],
+      "settings_lock": ".optjournal.lock",
+      "prepare_lock": ".prepare.lock",
+      "migrate_lock": "journal.db.migrate.lock",
+      "pending_import": ".pending-import.json",
+      "pending_import_key": "source"
+    },
+    "archive": {
+      "fetch_lock": ".fetch.lock",
+      "fetch_state": ".fetch-state.json",
+      "fetch_state_stamp": "last_fetch",
+      "job_lock": "jobs/{name}.lock",
+      "jobs": ["sync", "confirm", "bars_daily", "market", "history"],
+      "statement": "activity-%Y%m%dT%H%M%SZ.xml",
+      "confirm": "confirm-%Y%m%d.xml"
+    },
+    "keyring": {"service": "ibkr-flex-token", "account": "getpass.getuser()"},
+    "stamp": "%Y-%m-%dT%H:%M:%S+00:00"
+  }
+}

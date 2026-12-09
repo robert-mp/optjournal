@@ -1,34 +1,35 @@
 """The modelled layer: the vol solve, the band, the marks and the delta.
 
-Beside `replay.py`, where these tests followed the code. Every figure here is
-MODELLED rather than broker-stated -- the one place in this journal that is true
--- so these are the tests that hold the numbers nobody was charged.
+Every figure here is MODELLED rather than broker-stated, the one place in this
+journal that is true, so these are the tests that hold the numbers nobody was
+charged.
 
-A `conn` is still needed, and that is not a wart: a vol solve reads an option's
-own daily closes and the underlying's, so the layer under test genuinely depends
-on storage. What the tests do NOT need is a statement corpus or a payload, which
-is why they state their own bars.
+A vol solve reads an option's own daily closes and the underlying's, so the layer
+under test depends on storage and needs a `conn`. It needs no statement corpus or
+payload, which is why the tests state their own bars.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 from conftest import add_statement, connect_migrated
 
+from optjournal import ibkr
 from optjournal.bars import upsert_bars
 from optjournal.blackscholes import bs_price
-from optjournal.clock import epoch_et, et_day, expiry_epoch
-from optjournal.marketdata import Bar
-from optjournal.replay import (
-    ReplayLeg,
-    delta_around,
-    expected_move_band,
-    modelled_marks,
-)
+from optjournal.campaigns import Campaign
+from optjournal.clock import YEAR_S, epoch_et, et_day, midnight
+from optjournal.fills import OrderId, Position
+from optjournal.history import Episode, Verdict
+from optjournal.marketdata import Bar, BarSize
+from optjournal.money import Money
+from optjournal.replay import Basis, ReplayLeg, delta_around, replay_model, replays
+from optjournal.stored import Fill, Order, OrderLeg, Snapshot
+from optjournal.strategies import Card, Event, classify, kind
 
 
 @pytest.fixture()
@@ -40,47 +41,44 @@ def conn(tmp_path) -> sqlite3.Connection:
 
 
 def _ts(day: str) -> int:
-    """Epoch seconds for a YYYY-MM-DD day, matching bars._epoch."""
-    return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+    """Epoch seconds at a YYYY-MM-DD day's ET midnight, matching `marketdata.day_epoch`."""
+    return midnight(date.fromisoformat(day))
 
 
 def _bar(ts, close=1.0) -> Bar:
-    return Bar(ts=ts, open=close, high=close, low=close, close=close, volume=1)
+    return Bar(ts=ts, open=close, close=close)
 
 
 def test_the_band_solves_vol_from_the_options_own_closes(conn):
-    """The whole point: the reference implementation applies an INDEX's vol to a
-    single name because the underlying is all it has. We hold the contract's own
+    """The reference implementation applies an INDEX's vol to a single name
+    because the underlying is all it has. This journal holds the contract's own
     prices, so the band reports what the market charged for this contract.
     """
     spot, strike, vol = 100.0, 90.0, 0.40
     expiry = "2026-03-20"
     expiry_ts = epoch_et("2026-03-20 16:00:00")
-    # Stamps built through epoch_et rather than by adding hours to a UTC
-    # midnight, because the source's "midnight ET" is 04:00Z in summer and
-    # 05:00Z in winter. Hand-adding 4h to a JANUARY date lands at 23:00 ET the
-    # previous day, which is a different trading day and so a different join key.
-    # Each is PRICED at 16:00, though: a daily bar's price is its close.
+    # Every daily bar is stored at its session's open, the option's and the
+    # underlying's alike. Each is PRICED at 16:00, though: a daily bar's price is
+    # its close.
     days = ["2026-01-05", "2026-01-06"]
+    opens = [epoch_et(f"{day} 09:30:00") for day in days]
     opt = []
-    for day in days:
+    for day, opened in zip(days, opens, strict=True):
         years = (expiry_ts - epoch_et(f"{day} 16:00:00")) / (365.0 * 86400)
-        opt.append(_bar(epoch_et(f"{day} 00:00:00"),
-                        bs_price(spot, strike, years, vol, "P")))
+        opt.append(_bar(opened, bs_price(spot, strike, years, vol, "P")))
     upsert_bars(conn, conid="OPT1", symbol="AAA  260320P00090000", bar_size="1d",
                 source="yahoo", bars=opt)
-    # Underlying dailies stamped at the session open, as the source really does.
-    opens = [epoch_et(f"{day} 09:30:00") for day in days]
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
                 bars=[_bar(s, spot) for s in opens])
 
     points = [(s, spot) for s in opens]
-    band = expected_move_band(
+    band, _ = replay_model(
         conn,
-        [ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry)],
+        [ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry, opened=None,
+                   closed=None, sold=True, basis=None)],
         points,
         underlying_conid="U1",
-        bar_size="1d",
+        bar_size=BarSize.DAILY,
     )
     assert len(band) == 2, "no band -- the daily series failed to join"
     stamp, low, high = band[0]
@@ -96,24 +94,24 @@ def test_the_band_is_absent_rather_than_narrow_without_a_vol(conn):
     """
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
                 bars=[_bar(_ts("2026-01-05") + 13 * 3600, 100.0)])
-    band = expected_move_band(
+    band, _ = replay_model(
         conn,
-        [ReplayLeg(conid="OPT1", strike=90.0, right="P", expiry="2026-03-20")],
+        [ReplayLeg(conid="OPT1", strike=90.0, right="P", expiry="2026-03-20", opened=None,
+                   closed=None, sold=True, basis=None)],
         [(_ts("2026-01-05") + 13 * 3600, 100.0)],
         underlying_conid="U1",
-        bar_size="1d",
+        bar_size=BarSize.DAILY,
     )
     assert band == []
 
 
 def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
-    """Past expiry the model does not degrade, it lies with confidence: bs_price
+    """Past expiry the model does not degrade, it lies with confidence. bs_price
     clamps to intrinsic and bs_delta to 1.0, so a position still marked open
-    draws a P&L that keeps swinging with spot and a delta pinned at the top of
-    its axis for as long as the window runs. Measured on the demo's snapshot-only
-    call, that was two months of tail on a contract that had settled.
+    would draw a P&L that keeps swinging with spot and a delta pinned at the top
+    of its axis for as long as the window runs.
 
-    The band already stopped, because expected_move refuses a negative horizon.
+    The band stops at expiry, because expected_move refuses a negative horizon.
     The two series are drawn on one chart, so a mark outstaying its band says the
     position was live after the envelope said it had expired.
     """
@@ -129,20 +127,17 @@ def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
         years = (expiry_ts - epoch_et(f"{day} 16:00:00")) / (365.0 * 86400)
         if years <= 0:
             continue      # the source stops too: an expired contract has no close
-        option.append(_bar(epoch_et(f"{day} 00:00:00"),
+        option.append(_bar(epoch_et(f"{day} 09:30:00"),
                            bs_price(spot, strike, years, vol, "P")))
     upsert_bars(conn, conid="OPT1", symbol="AAA  260116P00090000", bar_size="1d",
                 source="yahoo", bars=option)
 
     points = [(stamp, spot) for stamp in opens]
     leg = ReplayLeg(
-        conid="OPT1", strike=strike, right="P", expiry=expiry,
-        fills=((opens[0], -1.0, 3.0),),
+        conid="OPT1", strike=strike, right="P", expiry=expiry, opened=opens[0], closed=None,
+        sold=True, basis=None, fills=((opens[0], -1.0, 3.0),),
     )
-    marks = modelled_marks(conn, [leg], points, underlying_conid="U1", bar_size="1d")
-    band = expected_move_band(
-        conn, [leg], points, underlying_conid="U1", bar_size="1d",
-    )
+    band, marks = replay_model(conn, [leg], points, underlying_conid="U1", bar_size=BarSize.DAILY)
     assert marks, "the control: marks must exist while the contract is alive"
     assert max(row[0] for row in marks) <= expiry_ts, (
         "a settled contract is still being priced"
@@ -156,11 +151,11 @@ def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
 
 
 def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
-    """The defect this closes, measured on the real journal: the TSLA 270P was
-    sold on 2026-07-24 and the price source's first bar for that contract is
-    2026-07-27, so the band, the delta and the P&L were all absent across the
-    entry session -- the part of a replay a reader most wants. Asking the source
-    for an earlier window returns nothing; the data does not exist. The fill does.
+    """The price source can start a contract's bars after its fill. In the real
+    journal the TSLA 270P was sold on 2026-07-24 and the source's first bar for it
+    is 2026-07-27, and asking the source for an earlier window returns nothing.
+    The fill is a price the market charged, so the entry session, the part of a
+    replay a reader most wants, still gets a band.
     """
     spot, strike, vol = 100.0, 90.0, 0.40
     expiry, expiry_ts = "2026-03-20", epoch_et("2026-03-20 16:00:00")
@@ -169,11 +164,12 @@ def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1h", source="yahoo",
                 bars=[_bar(s, spot) for s in opens])
     points = [(s, spot) for s in opens]
-    leg = ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry)
+    leg = ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry, opened=None,
+                    closed=None, sold=True, basis=None)
 
-    assert expected_move_band(
-        conn, [leg], points, underlying_conid="U1", bar_size="1h"
-    ) == [], "the control: with no option price at all there is nothing to solve"
+    assert replay_model(conn, [leg], points, underlying_conid="U1",
+                        bar_size=BarSize.HOURLY)[0] == [], (
+        "the control: with no option price at all there is nothing to solve")
 
     # The same contract, sold halfway through the second bar: the fill is an
     # option price the market really charged.
@@ -182,9 +178,7 @@ def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
     sold = replace(
         leg, fills=((fill_at, -1.0, bs_price(spot, strike, years, vol, "P")),)
     )
-    band = expected_move_band(
-        conn, [sold], points, underlying_conid="U1", bar_size="1h"
-    )
+    band, _ = replay_model(conn, [sold], points, underlying_conid="U1", bar_size=BarSize.HOURLY)
     # Each row is keyed by its bar's close, an hour after the bar opened.
     assert [row[0] for row in band] == [stamp + 3600 for stamp in opens[1:]], (
         "the band should start at the bar the fill falls in and not before it: "
@@ -196,9 +190,39 @@ def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
     assert (high - low) / 2 == pytest.approx(spot * vol * (closes ** 0.5), abs=1e-4)
 
 
-def test_delta_around_reports_none_before_a_position_existed(conn):
+def test_a_contract_on_two_legs_anchors_its_vol_on_the_fills_of_both(conn):
+    """A contract closed and opened again on one card is two legs, one per round
+    trip, and a fill on either is a price the market charged for it: the band
+    starts at the bar the first round trip's sale falls in, not the second's, and
+    from the second's sale it reads the vol that sale was priced at, not the last
+    the first round trip's fills said."""
+    spot, strike, expiry = 100.0, 90.0, "2026-03-20"
+    expiry_ts = epoch_et(f"{expiry} 16:00:00")
+    opens = [epoch_et("2026-01-05 09:30:00") + i * 3600 for i in range(6)]
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1h", source="yahoo",
+                bars=[_bar(s, spot) for s in opens])
+
+    def trip(vol: float, sold_at: int, bought_at: int | None) -> ReplayLeg:
+        def price(at: int) -> float:
+            return bs_price(spot, strike, (expiry_ts - at) / YEAR_S, vol, "P")
+        fills = ((sold_at, -1.0, price(sold_at)),) + (
+            () if bought_at is None else ((bought_at, 1.0, price(bought_at)),))
+        return ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry,
+                         opened=sold_at, closed=bought_at, sold=True, basis=None, fills=fills)
+
+    legs = [trip(0.40, opens[1] + 1800, opens[2] + 1800), trip(0.60, opens[4] + 1800, None)]
+    band, _ = replay_model(conn, legs, [(s, spot) for s in opens], underlying_conid="U1",
+                           bar_size=BarSize.HOURLY)
+    assert band[0][0] == opens[1] + 3600
+    # Each row is keyed by its bar's close, an hour after the bar opened.
+    stamp, low, high = next(row for row in band if row[0] == opens[4] + 3600)
+    assert (high - low) / 2 == pytest.approx(
+        spot * 0.60 * ((expiry_ts - stamp) / YEAR_S) ** 0.5, abs=1e-4)
+
+
+def test_delta_around_reports_none_before_a_position_existed():
     """An opening event has no delta "before". Reporting 0.0 there would read as
-    "we were delta-neutral" rather than "we were not in the trade" -- and for a
+    "we were delta-neutral" rather than "we were not in the trade", and for a
     roll, whose whole point is the exposure it removed, the pair is the number.
     """
     # Hourly marks, each stamped at its bar's close.
@@ -215,13 +239,13 @@ def test_delta_around_reports_none_before_a_position_existed(conn):
     assert delta_around([], closes[0]) == (None, None)
 
 
-def test_delta_around_reads_a_mark_at_its_bars_close(conn):
+def test_delta_around_reads_a_mark_at_its_bars_close():
     """A bar's mark is stamped at its close, so a fill inside the bar is AFTER it.
 
     The 10:30 bar closes at 11:30, already holding a 10:35 fill, and its mark is
-    the one stamped 11:30. Compared by the bar's open, that mark counted as
-    "before" the fill it contains, and an opening card read the new position's
-    delta on both sides of its arrow.
+    the one stamped 11:30. Compared by the bar's open, that mark would count as
+    "before" the fill it contains, and an opening card would read the new
+    position's delta on both sides of its arrow.
     """
     closes = [epoch_et(f"2026-01-05 {hour}:30:00") for hour in (10, 11, 12)]
     marks = [[closes[0], 0.0, None], [closes[1], 5.0, 0.32], [closes[2], 9.0, 0.30]]
@@ -229,14 +253,13 @@ def test_delta_around_reads_a_mark_at_its_bars_close(conn):
     assert delta_around(marks, filled) == (None, 0.32)
 
 
-def test_delta_around_carries_an_absent_delta_rather_than_flattening_it(conn):
+def test_delta_around_carries_an_absent_delta_rather_than_flattening_it():
     """A None in the marks must reach the card as None.
 
-    `modelled_marks` now reports delta as None on a bar holding nothing, and a
-    closing event's "after" is exactly such a bar. Flattening it to 0.0 here would
-    put the fabrication back one layer down: the card would read "0.32 -> 0.00",
-    which on a symmetric axis claims the position ended delta-neutral rather than
-    ended.
+    `modelled_marks` reports delta as None on a bar holding nothing, and a closing
+    event's "after" is exactly such a bar. Flattened to 0.0 here, the card would
+    read "0.32 -> 0.00", which on a symmetric axis claims the position ended
+    delta-neutral rather than ended.
     """
     closes = [epoch_et(f"2026-01-05 {hour}:30:00") for hour in (10, 11, 12)]
     marks = [[closes[0], 0.0, None], [closes[1], 5.0, 0.32], [closes[2], 9.0, None]]
@@ -248,12 +271,11 @@ def test_delta_around_carries_an_absent_delta_rather_than_flattening_it(conn):
 def test_delta_is_absent_off_position_while_pnl_keeps_reporting(conn):
     """Delta is None before the entry and after the close; P&L is not.
 
-    The bug: `modelled_marks` used one flag for two questions -- "can this bar be
-    priced" and "is anything held here". They diverge exactly when quantity hits
-    zero, so `delta += 0 * bs_delta(...)` wrote an exact 0.0 and, on an axis that
-    is symmetric BECAUSE delta-neutral is a real state, that drew the centre line
-    for a position nobody held. Measured on this journal before the fix: a closed
-    short put reported +0.3171 and then 0.0000 for twelve further bars.
+    "Can this bar be priced" and "is anything held here" are two questions, and
+    they diverge exactly when quantity hits zero. Answered by one flag,
+    `delta += 0 * bs_delta(...)` would write an exact 0.0, and on an axis that is
+    symmetric BECAUSE delta-neutral is a real state, that draws the centre line for
+    a position nobody holds.
 
     P&L keeps reporting through the same bars, and that asymmetry is the point:
     cash flow to date with nothing left to mark IS the trade's result, so the
@@ -271,10 +293,10 @@ def test_delta_is_absent_off_position_while_pnl_keeps_reporting(conn):
         source="yahoo",
         bars=[
             _bar(
-                epoch_et(f"{day} 00:00:00"),
+                epoch_et(f"{day} 09:30:00"),
                 bs_price(
                     spot, strike,
-                    (expiry_ts - epoch_et(f"{day} 00:00:00")) / (365.0 * 86400),
+                    (expiry_ts - epoch_et(f"{day} 16:00:00")) / (365.0 * 86400),
                     vol, "P",
                 ),
             )
@@ -286,10 +308,11 @@ def test_delta_is_absent_off_position_while_pnl_keeps_reporting(conn):
     # each end, which are the two real shapes (context before entry, and after a
     # close) in a single series.
     leg = ReplayLeg(
-        conid="OPT1", strike=strike, right="P", expiry=expiry,
+        conid="OPT1", strike=strike, right="P", expiry=expiry, opened=opens[2],
+        closed=opens[4], sold=True, basis=None,
         fills=((opens[2], -1.0, 3.0), (opens[4], 1.0, 1.0)),
     )
-    marks = modelled_marks(conn, [leg], points, underlying_conid="U1", bar_size="1d")
+    _, marks = replay_model(conn, [leg], points, underlying_conid="U1", bar_size=BarSize.DAILY)
     by_ts = {row[0]: row for row in marks}
     # Each mark is keyed by its bar's close, 16:00 of the session.
     closes = [epoch_et(f"{day} 16:00:00") for day in days]
@@ -311,117 +334,15 @@ def test_delta_is_absent_off_position_while_pnl_keeps_reporting(conn):
     )
 
 
-def test_the_band_accepts_both_expiry_formats_the_payload_carries(conn):
-    """A leg states 2026-09-04 while a snapshot row keeps IBKR's 20260918.
-    Handling one and rejecting the other produced a band for the LEAP and none
-    for any traded lifecycle.
-    """
-    assert expiry_epoch("20260904") == expiry_epoch("2026-09-04")
-    assert expiry_epoch("nonsense") is None
-
-
-def test_the_band_and_the_marks_share_one_vol_solve(conn, monkeypatch):
-    """`replay_model` solves implied vol ONCE and hands it to both consumers.
-
-    Measured before this existed: 20 solves for 10 replays, with `_vol_series`
-    accounting for 60% of `build_state` and half of that being exact
-    recomputation over identical inputs.
-
-    Counted rather than timed, because a timing assertion is flaky and a call
-    count is exact. The property is also correctness and not only speed: with one
-    solve the envelope and the P&L series drawn inside it cannot disagree about
-    what the market charged for a contract.
-    """
-    from optjournal import replay as replay_mod
-
-    calls = []
-    original = replay_mod._vol_series
-    monkeypatch.setattr(
-        replay_mod, "_vol_series",
-        lambda *a, **k: (calls.append(1), original(*a, **k))[1],
-    )
-
-    leg = ReplayLeg(
-        conid="C1", strike=270.0, right="P", expiry="2026-09-04",
-        fills=((_ts("2026-07-27"), -3.0, 5.24),),
-    )
-    points = [(_ts("2026-07-27") + h * 3600, 320.0 + h) for h in range(6)]
-    replay_mod.replay_model(conn, [leg], points, underlying_conid="U1", bar_size="1h")
-
-    assert len(calls) == 1, (
-        f"replay_model solved vol {len(calls)} times; the band and the marks must "
-        "share one solve, or half the work is recomputation and the two halves of "
-        "one chart can disagree"
-    )
-
-
-def test_a_supplied_empty_vol_series_is_not_re_solved(conn, monkeypatch):
-    """`{}` is a real answer -- nothing solved -- and must not trigger a re-solve.
-
-    The guard is `vols is None` rather than `vols or _vol_series(...)` for exactly
-    this: a contract whose price the model cannot reproduce returns an empty dict,
-    which is falsey, so the truthiness spelling would re-run the full solve on
-    precisely the input that just failed to produce anything.
-    """
-    from optjournal import replay as replay_mod
-
-    calls = []
-    monkeypatch.setattr(
-        replay_mod, "_vol_series", lambda *a, **k: (calls.append(1), {})[1]
-    )
-    points = [(_ts("2026-07-27") + h * 3600, 320.0) for h in range(3)]
-    leg = ReplayLeg(conid="C1", strike=270.0, right="P", expiry="2026-09-04")
-
-    assert replay_mod.expected_move_band(
-        conn, [], points, underlying_conid="U1", bar_size="1h", vols={}) == []
-    assert replay_mod.modelled_marks(
-        conn, [leg], points, underlying_conid="U1", bar_size="1h", vols={}) == []
-    assert not calls, "an empty-but-supplied vol series was solved again"
-
-
-def test_the_band_and_the_marks_solve_against_one_projection():
-    """Both are drawn on one chart, so both must read the same contracts.
-
-    They used to be built by two functions: `web._band_contracts` walked raw leg
-    dicts for the band, while `modelled_marks` projected `ReplayLeg`s inline for
-    the P&L. The two agreed -- verified across both journals -- but nothing held
-    them there, and a divergence would put an envelope and a P&L series on the
-    same axes disagreeing about what the market charged for a contract, with no
-    test between them.
-
-    Asserted structurally: `band_contracts` is the only projection, so a leg's
-    fills become its anchors and a snapshot-only leg (no fills, seeded from a
-    cost basis with no timestamp) anchors on nothing rather than on a guess.
-    """
-    from optjournal.replay import band_contracts
-
-    traded = ReplayLeg(
-        conid="C1", strike=270.0, right="P", expiry="2026-09-04",
-        fills=((1000, -3.0, 5.24), (2000, 3.0, 2.61)),
-    )
-    snapshot = ReplayLeg(
-        conid="C2", strike=700.0, right="C", expiry="20270617",
-        seed_quantity=1.0, seed_price=30.0,
-    )
-    band = band_contracts([traded, snapshot])
-    assert [c.conid for c in band] == ["C1", "C2"], "one contract per leg, in order"
-    # Every fill is a vol observation: an opening and a closing fill are two
-    # separate prices the market really charged for the same contract.
-    assert band[0].anchors == ((1000, 5.24), (2000, 2.61))
-    # A cost basis carries no timestamp, so there is nothing to anchor at.
-    assert band[1].anchors == ()
-    # The strike, right and expiry ride along unchanged -- the vol solve needs
-    # all three, and reading any of them off the wrong leg inverts the answer.
-    assert (band[0].strike, band[0].right, band[0].expiry) == (270.0, "P", "2026-09-04")
-    assert (band[1].strike, band[1].right, band[1].expiry) == (700.0, "C", "20270617")
-
-
 # --------------------------------------------------------------------------
-# Through `attach`, the interface `build_state` calls: when each price was
+# Through `replays`, the interface `build_state` calls: when each price was
 # observed, and which legs a bar is modelled from.
 # --------------------------------------------------------------------------
 
 _YEAR = 365.0 * 86400
+
+#: When the replays below are built: after every bar they draw.
+_NOW = datetime(2026, 11, 2, 12, tzinfo=UTC)
 
 
 def _hourly(conn, conid: str, closes: dict[str, float]) -> None:
@@ -437,66 +358,290 @@ def _session(day: str, closes: list[float]) -> dict[str, float]:
 
 
 def _option_close(conn, conid: str, day: str, price: float) -> None:
-    """A contract's daily close, stamped at midnight ET as the source stamps it."""
+    """A contract's daily close, stored at its session's open as every daily bar is."""
     upsert_bars(conn, conid=conid, symbol=f"AAA {conid}", bar_size="1d",
-                source="yahoo", bars=[_bar(epoch_et(f"{day} 00:00:00"), price)])
+                source="yahoo", bars=[_bar(epoch_et(f"{day} 09:30:00"), price)])
 
 
-def _leg(conid, strike, right, expiry, at, quantity, price, marker="O") -> dict:
-    return {
-        "conid": conid, "strike": strike, "put_call": right, "expiry": expiry,
-        "first_fill_at": at, "quantity": quantity, "avg_price": price,
-        "multiplier": 100, "open_close": marker,
-    }
+def _leg(conid, strike, right, expiry, at, quantity, price, marker="O", *,
+         realized: Money | None = None) -> OrderLeg:
+    """One fill of a contract on AAA, as the leg of an order of its own."""
+    return OrderLeg(
+        broker="ibkr", ib_order_id="1", conid=conid, account_id="U1", asset_category="OPT",
+        symbol=f"AAA {conid}", underlying_symbol="AAA", put_call=right, strike=strike,
+        expiry=expiry, multiplier=100, buy_sell="SELL" if quantity < 0 else "BUY",
+        open_close=marker, currency="USD", fills=1, first_fill_at=at, last_fill_at=at,
+        trade_date=at[:10], last_trade_date=at[:10], quantity=quantity, avg_price=price,
+        proceeds=None, commission=None, realized_pnl=realized, fx_rate_estimated=0, settled=1)
 
 
-def _replay(conn, legs: list[dict], *, closed: str | None = None) -> dict:
-    """The replay `attach` builds for one lifecycle of hand-stated legs."""
-    from optjournal.replay import attach
-
+def _episodes(legs: list[OrderLeg]) -> tuple[Episode, ...]:
+    """A position per contract, as the history walk reads these legs: opened by its
+    first on the side it was filled, stamped by each closing leg and closed by the
+    one that takes it flat, each leg the one fill of it the position took."""
+    nothing = Money(0.0, 0.0, "USD")
+    out: dict[str | None, Episode] = {}
     for leg in legs:
+        episode = out.setdefault(leg.conid, Episode(
+            conid=str(leg.conid), symbol=leg.symbol, asset_category="OPT", currency="USD",
+            account_id="U1", opened_at=leg.first_fill_at, sold=leg.quantity < 0,
+            realized_pnl=nothing, commission=nothing, proceeds=nothing))
+        episode.fill_parts[str(leg.ib_order_id)] = Fill(
+            trade_id=str(leg.ib_order_id), ib_order_id=leg.ib_order_id, account_id="U1",
+            trade_date=leg.trade_date, date_time=leg.first_fill_at, asset_category="OPT",
+            symbol=leg.symbol, conid=leg.conid, underlying_symbol=leg.underlying_symbol,
+            put_call=leg.put_call, strike=leg.strike, expiry=leg.expiry,
+            buy_sell=leg.buy_sell, open_close=leg.open_close, notes=None,
+            quantity=leg.quantity, trade_price=leg.avg_price, currency="USD",
+            fx_rate_to_base=1.0, proceeds=None, commission=None, taxes=None,
+            realized_pnl=leg.realized_pnl, fx_rate_estimated=0)
+        episode.net_qty += leg.quantity
+        if ibkr.closes(leg.open_close):
+            episode.closed_at = leg.last_fill_at
+        if not episode.net_qty:
+            episode.status = "CLOSED"
+    return tuple(out.values())
+
+
+def _card(legs: list[OrderLeg], *, closed: str | None = None, kinds: list | None = None,
+          anchor: str = "1") -> Card:
+    """A card of hand-stated legs, an order and an event each, which did what
+    `kinds` says or what their markers say."""
+    legs = [replace(leg, ib_order_id=str(n)) for n, leg in enumerate(legs, 1)]
+    events = tuple(
+        Event(classify([leg]), done or kind([leg]), (Order(
+            broker="ibkr", ib_order_id=leg.ib_order_id, account_id="U1",
+            asset_category="OPT", leg_count=1, fills=1, first_fill_at=leg.first_fill_at,
+            last_fill_at=leg.last_fill_at, underlyings="AAA", expiries=leg.expiry,
+            fx_rate_estimated=0, pnl_estimated=0, settled=1,
+            key=OrderId("U1", str(leg.ib_order_id)), legs=(leg,)),))
+        for leg, done in zip(legs, kinds or [None] * len(legs), strict=True))
+    decided = closed is not None
+    return Card(campaign=Campaign(episodes=(), anchor=anchor), episodes=_episodes(legs),
+                anchor=anchor,
+                events=events, is_decided=decided, opened_at=legs[0].first_fill_at,
+                closed_at=closed, unrealized=None)
+
+
+def _snapshot(conid: str, position: float = -1.0) -> Snapshot:
+    """A put on AAA the newest statement lists in U1."""
+    return Snapshot(
+        broker="ibkr", account_id="U1", report_date="2026-10-20", conid=conid,
+        symbol=f"AAA {conid}", asset_category="OPT", underlying_symbol="AAA", put_call="P",
+        strike=100.0, expiry="2026-12-18", multiplier=100, position=position, mark_price=None,
+        value=None, cost_basis=None, cost_basis_price=1.0, unrealized=None, side=None,
+        open_date_time=None, currency="USD", fx_rate_to_base=1.0)
+
+
+def _replays(conn, cards: list[Card], *, book: list[Snapshot] = (),
+             holdings: list[Card] = (), claims: dict[Position, Card] | None = None,
+             ) -> tuple[dict, dict]:
+    """`replays` over hand-made cards, each contract on record under AAA."""
+    for conid in {leg.conid for card in [*cards, *holdings] for leg in card.legs}:
         conn.execute(
             "INSERT OR IGNORE INTO securities (conid, symbol, underlying_conid,"
             " underlying_symbol, raw, updated_at) VALUES (?, ?, 'U1', 'AAA', '{}', 'now')",
-            (leg["conid"], f"AAA {leg['conid']}"),
+            (conid, f"AAA {conid}"),
         )
-    state = {
-        "lifecycles": [{
-            "conids": sorted({leg["conid"] for leg in legs}),
-            "opened_at": legs[0]["first_fill_at"], "closed_at": closed,
-            "underlying": "AAA", "label": "test",
-            "status": "closed" if closed else "open",
-            "events": [{"first_fill_at": leg["first_fill_at"], "label": "e",
-                        "orders": [{"legs": [leg]}]} for leg in legs],
-        }],
-        "positions": [],
-    }
-    attach(conn, state)
-    return next(iter(state["replays"].values()))
+    return replays(conn, cards, book, holdings=holdings, claims=claims or {}, now=_NOW)
 
 
-def test_two_trades_on_one_contract_on_one_day_get_a_replay_each(conn):
-    """A 0DTE bought and sold twice at one strike on one day is two cards, and
-    they shared one key: the first card replayed the second trade."""
-    from optjournal.replay import attach
+def _replay(conn, legs: list[OrderLeg], *, closed: str | None = None,
+            kinds: list | None = None) -> dict:
+    """The replay of one card of hand-stated legs, an event each."""
+    return next(iter(_replays(conn, [_card(legs, closed=closed, kinds=kinds)])[0].values()))
 
-    def card(anchor, at, closed):
-        leg = _leg("C1", 7000.0, "P", "2026-10-14", at, -1, 2.0)
-        return {"conids": ["C1"], "opened_at": at, "closed_at": closed,
-                "underlying": "SPX", "label": "Short put", "status": "closed",
-                "anchor": anchor,
-                "events": [{"first_fill_at": at, "label": "e",
-                            "orders": [{"legs": [leg]}]}]}
 
-    state = {"lifecycles": [card("3", "2026-10-14 13:00:00", "2026-10-14 14:00:00"),
-                            card("1", "2026-10-14 10:00:00", "2026-10-14 11:00:00")],
-             "positions": []}
-    attach(conn, state)
-    keys = [lc["replay_key"] for lc in state["lifecycles"]]
-    assert len(set(keys)) == 2, keys
-    assert keys[0] == "lc:C1@2026-10-14", "a key that never collided moved"
-    assert [state["replays"][k]["opened_at"] for k in keys] == [
-        "2026-10-14 13:00:00", "2026-10-14 10:00:00"]
+def test_a_contract_partly_closed_is_drawn_to_the_right_edge(conn):
+    """Sold 3 and bought back 1 is still short 2, so the strike stays live: ended
+    at the last fill, the chart would retire a level still held."""
+    legs = [_leg("C3", 590.0, "C", "2026-10-16", "2026-10-12 10:00:00", -3, 2.5),
+            _leg("C3", 590.0, "C", "2026-10-16", "2026-10-13 10:00:00", 1, 1.2, "C")]
+    [row] = _replay(conn, legs)["strikes"]
+    assert (row["side"], row["to"]) == ("short", None), row
+
+
+def test_a_card_states_realised_pnl_on_what_closed_and_none_on_an_opening(conn):
+    """IBKR books 0.0 on an opening fill, and "realised $0.00" beside an opening
+    credit reads as a trade that made nothing. What an event did is the server's
+    `kind`, so a roll states its closed leg's P&L as a close does."""
+    pnl = Money(40.0, 40.0, "USD")
+    legs = [_leg("C1", 100.0, "P", "2026-10-16", f"2026-10-{day} 10:00:00", qty, 1.0, marker,
+                 realized=pnl)
+            for day, qty, marker in (("12", -1, "O"), ("13", 1, "C;O"), ("14", 1, "C"))]
+    replay = _replay(conn, legs, closed="2026-10-14 10:00:00", kinds=["open", "roll", "close"])
+    assert [(event["kind"], event["realized"]) for event in replay["events"]] == [
+        ("open", None), ("roll", pnl.payload()), ("close", pnl.payload())]
+
+
+def test_each_card_is_replayed_under_its_anchor_and_a_position_under_what_holds_it(conn):
+    """A replay is keyed by the anchor of the card it draws. Two trades on one
+    contract on one day are two cards, an SPX 0DTE bought and sold twice at one
+    strike, and a key made of the contracts and the day would name both. A position
+    an open card holds opens that card's replay, and one no card holds its own."""
+    def put(at):
+        return [_leg("C1", 7000.0, "P", "2026-10-14", at, -1, 2.0)]
+
+    late = _card(put("2026-10-14 13:00:00"), closed="2026-10-14 14:00:00", anchor="3")
+    early = _card(put("2026-10-14 10:00:00"), closed="2026-10-14 11:00:00", anchor="1")
+    held = _card([_leg("C2", 7000.0, "P", "2026-12-18", "2026-10-20 10:00:00", -1, 2.0)],
+                 anchor="5")
+    charts, of_position = _replays(conn, [late, early], book=[_snapshot("C2"), _snapshot("C3")],
+                                   holdings=[held], claims={Position("U1", "C2"): held})
+    assert list(charts) == ["3", "1", "5", "pos:U1|C3"]
+    assert [charts[key]["opened_ts"] for key in ("3", "1")] == [
+        epoch_et("2026-10-14 13:00:00"), epoch_et("2026-10-14 10:00:00")]
+    assert of_position == {"U1|C2": "5", "U1|C3": "pos:U1|C3"}
+    assert charts["pos:U1|C3"]["strikes"] == [
+        {"strike": 100.0, "put_call": "P", "side": "short", "frm": None, "to": None}]
+
+
+def test_a_drawn_card_that_is_held_is_replayed_as_held(conn):
+    """A trade type draws a card as the type keeps it, and Holdings reads the card
+    whole, so a card both draw is one card with two pictures. Its one replay is
+    the held one, so a Holdings row opens the same chart whatever the trade type."""
+    opened = _leg("C1", 100.0, "P", "2026-10-16", "2026-10-16 10:00:00", -1, 1.0)
+    rolled = _leg("C2", 100.0, "P", "2026-10-23", "2026-10-16 14:00:00", -1, 1.5)
+    kept = _card([opened], closed="2026-10-16 14:00:00", anchor="5")
+    whole = _card([opened, rolled], anchor="5")
+    charts, of_position = _replays(conn, [kept], holdings=[whole],
+                                   claims={Position("U1", "C2"): whole})
+    assert list(charts) == ["5"] and of_position == {"U1|C2": "5"}
+    assert (charts["5"]["closed_ts"], len(charts["5"]["events"])) == (None, 2)
+
+
+def test_a_snapshot_is_replayed_on_the_side_its_signed_position_says(conn):
+    """A snapshot-only contract's strike takes the side its position's sign says.
+
+    A short held with no fills in the archive takes the snapshot path, as the
+    LEAP did before it was traded. The sign decides the strike's side, a level
+    you are defending versus one you paid for; the modelled P&L's sign is the
+    next test's.
+    """
+    for position, side in ((-5.0, "short"), (2.0, "long")):
+        charts, _ = _replays(conn, [], book=[_snapshot("C1", position)])
+        assert charts["pos:U1|C1"]["strikes"][0]["side"] == side, position
+
+
+@pytest.mark.parametrize(("position", "pnl"), [
+    pytest.param(-2.0, 2 * 100 * (3.0 - 1.0), id="short gains as the put falls"),
+    pytest.param(2.0, -2 * 100 * (3.0 - 1.0), id="long loses as the put falls"),
+])
+def test_a_snapshot_only_position_is_modelled_on_the_side_its_sign_says(conn, position, pnl):
+    """Two puts held from before the archive, no fill on record, entered at 3.00 and
+    now priced at 1.00: the short is 400 up, the long 400 down. Read unsigned, the
+    short would be drawn as the long."""
+    days = ["2026-10-16", "2026-10-19", "2026-10-20"]
+    for conid, symbol, price in (("C1", "AAA  261218P00100000", 1.0), ("U1", "AAA", 100.0)):
+        upsert_bars(conn, conid=conid, symbol=symbol, bar_size="1d", source="yahoo",
+                    bars=[_bar(epoch_et(f"{day} 09:30:00"), price) for day in days])
+    conn.execute(
+        "INSERT INTO securities (conid, symbol, underlying_conid, underlying_symbol, raw,"
+        " updated_at) VALUES ('C1', 'AAA C1', 'U1', 'AAA', '{}', 'now')")
+    snapshot = replace(_snapshot("C1", position), cost_basis_price=3.0)
+    charts, _ = _replays(conn, [], book=[snapshot])
+    assert charts["pos:U1|C1"]["marks"][-1][1] == pytest.approx(pnl, abs=0.01)
+
+
+def test_an_events_kind_is_the_one_the_server_decided(conn):
+    """The label is prose meant for a human ("Short put close"), so an annotation
+    reads what the event did off the event (`strategies.kind`), never out of
+    the label or again from the markers. A ROLL is the case that matters: it
+    closes and opens in one act, so neither marker alone describes it.
+    """
+    events = _replay(conn, [
+        _leg("C1", 270.0, "P", "2026-08-21", "2026-07-24 10:35:01", -3, 5.24),
+        _leg("C1", 270.0, "P", "2026-08-21", "2026-08-03 09:55:23", 3, 2.60, "C"),
+        _leg("C2", 410.0, "C", "2026-08-21", "2026-08-10 11:00:00", -1, 2.30, "C;O")],
+        kinds=["open", "close", "roll"])["events"]
+    assert [row["kind"] for row in events] == ["open", "close", "roll"]
+
+
+def test_an_opening_event_reports_no_realised_pnl(conn):
+    """The episode layer reports 0.0 on an opening event, and a card reading
+    "realised $0.00" beside an opening credit invites the reader to conclude the
+    trade made nothing rather than that it has not finished.
+    """
+    sold = _leg("C1", 270.0, "P", "2026-08-21", "2026-07-24 10:35:01", -3, 5.24,
+                realized=Money(0.0))
+    assert _replay(conn, [sold])["events"][0]["realized"] is None
+    bought = _leg("C1", 270.0, "P", "2026-08-21", "2026-08-03 09:55:23", 3, 2.60, "C",
+                  realized=Money(684.59, 787.86, "USD"))
+    got = _replay(conn, [bought])["events"][0]["realized"]
+    assert got is not None and got["native"] == 787.86, (
+        "the control: a CLOSING event must keep its realised figure"
+    )
+
+
+def test_annotations_carry_the_delta_an_event_changed(conn):
+    """What a roll is judged by: each event's delta before and after it, read off
+    the modelled marks around it. The opening event reports None -> x because
+    there was no position to have a delta, and the closing one x -> None.
+    """
+    spot, strike = 100.0, 95.0
+    expiry = epoch_et("2026-01-07 16:00:00")
+    _hourly(conn, "U1",
+            _session("2026-01-05", [spot] * 7) | _session("2026-01-06", [spot] * 7))
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(epoch_et(f"{day} 09:30:00"), spot)
+                      for day in ("2026-01-05", "2026-01-06")])
+    years = (expiry - epoch_et("2026-01-05 16:00:00")) / _YEAR
+    _option_close(conn, "OPT1", "2026-01-05", bs_price(spot, strike, years, 0.30, "P"))
+    replay = _replay(conn, [
+        _leg("OPT1", strike, "P", "2026-01-07", "2026-01-06 09:45:00", -3, 0.50),
+        _leg("OPT1", strike, "P", "2026-01-07", "2026-01-06 14:45:00", 3, 0.20, "C")],
+        closed="2026-01-06 14:45:00")
+    rows = [(row["delta_before"], row["delta_after"]) for row in replay["events"]]
+    assert rows == [delta_around(replay["marks"], row["ts"]) for row in replay["events"]]
+    (before_open, after_open), (before_close, after_close) = rows
+    assert (before_open, after_close) == (None, None)
+    assert None not in (after_open, before_close), "premise: the held position has a delta"
+    assert [row["held_after"] for row in replay["events"]] == [True, False]
+
+
+def test_an_event_past_the_newest_bar_says_the_position_is_still_held(conn):
+    """No bar has closed since the event, so its delta after is unknown, not
+    zero: a partial close that leaves two puts short has exposure the chart has
+    not marked yet, and only `held_after` tells that from a close that left
+    nothing held."""
+    spot, strike = 100.0, 95.0
+    expiry = epoch_et("2026-01-09 16:00:00")
+    _hourly(conn, "U1", _session("2026-01-05", [spot] * 7))
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(epoch_et("2026-01-05 09:30:00"), spot)])
+    years = (expiry - epoch_et("2026-01-05 16:00:00")) / _YEAR
+    _option_close(conn, "OPT1", "2026-01-05", bs_price(spot, strike, years, 0.30, "P"))
+    replay = _replay(conn, [
+        _leg("OPT1", strike, "P", "2026-01-09", "2026-01-05 09:45:00", -3, 0.50),
+        _leg("OPT1", strike, "P", "2026-01-09", "2026-01-07 10:45:00", 1, 0.20, "C")])
+    _opened, partial = replay["events"]
+    assert partial["delta_before"] is not None, "premise: the event had exposure before it"
+    assert partial["delta_after"] is None, "premise: no bar closed after the event"
+    assert partial["held_after"] is True
+
+
+def test_an_event_without_a_timestamp_is_dropped(conn):
+    """It could not be placed on the timeline, and defaulting it to the epoch
+    would put it at the far left of every chart as if it happened first.
+    """
+    undated = replace(_leg("C1", 270.0, "P", "2026-08-21", "2026-07-24 10:35:01", -3, 5.24),
+                      first_fill_at=None)
+    dated = _leg("C1", 270.0, "P", "2026-08-21", "2026-08-03 09:55:23", 3, 2.60, "C")
+    assert [row["kind"] for row in _replay(conn, [undated, dated])["events"]] == ["close"]
+
+
+def test_an_event_names_the_bar_whose_close_holds_it(conn):
+    """A point is stamped at its bar's close, so an event inside a bar is reached
+    at that bar, the first whose close is at or after it, and the page steps by
+    the bar the server names rather than by a rule about stamps. One at a close is
+    that bar's; one before the chart, its first; one after it, its last."""
+    _hourly(conn, "U1", _session("2026-07-24", [100.0, 100.0, 100.0]))
+    times = ["09:40:00", "10:30:00", "10:35:00", "12:30:00", "15:00:00"]
+    replay = _replay(conn, [_leg("C1", 270.0, "P", "2026-08-21", f"2026-07-24 {at}", -1, 5.0)
+                            for at in times], closed="2026-07-24 15:00:00")
+    assert [point[0] for point in replay["points"]] == [
+        epoch_et(f"2026-07-24 {hour}:30:00") for hour in (10, 11, 12)]
+    assert [row["bar"] for row in replay["events"]] == [0, 0, 1, 2, 2]
 
 
 def _half(band: list[list[float]]) -> dict[int, float]:
@@ -508,11 +653,11 @@ def _half(band: list[list[float]]) -> dict[int, float]:
 def test_each_bar_is_priced_at_its_close_and_a_close_is_known_only_after_it(conn):
     """A bar is stamped at its OPEN and carries its CLOSE, so that is when it is priced.
 
-    Two defects with one cause. Pricing the 10:30 bar at 10:30 gave it an hour
-    more to expiry than its price had. And an option's daily bar, stamped at
-    midnight ET, was read as known from midnight: the whole session was banded
-    with the vol of a close that had not happened yet, measured on the real 0DTE
-    vertical of 2026-09-03 as a band a third of its true width at the open.
+    Priced at its stamp, the 10:30 bar would have an hour more to expiry than its
+    price had. And an option's daily bar, stamped at midnight ET, would be known
+    from midnight, so the whole session would be banded with the vol of a close
+    that has not happened yet. On the real 0DTE vertical of 2026-09-03 that band
+    would be a third of its true width at the open.
     """
     spot, strike = 100.0, 95.0
     expiry = epoch_et("2026-01-07 16:00:00")
@@ -548,8 +693,8 @@ def test_each_bar_is_priced_at_its_close_and_a_close_is_known_only_after_it(conn
 def test_the_settlement_bar_has_a_band_of_no_width_and_a_mark_at_intrinsic(conn):
     """The last bar of an expiry session closes AT the expiry: nothing is left to move.
 
-    Stamped 15:30 and priced as if it were, it kept half an hour of expected move
-    and a time value the contract no longer had.
+    Priced at its 15:30 stamp, it would keep half an hour of expected move and a
+    time value the contract no longer has.
     """
     spot, strike = 100.0, 95.0
     expiry = epoch_et("2026-01-06 16:00:00")
@@ -573,21 +718,22 @@ def test_the_settlement_bar_has_a_band_of_no_width_and_a_mark_at_intrinsic(conn)
     )
 
 
-def _reached(stamps: list[int], at: int) -> int:
-    """The page's rule for the frame an event lights at: the first point at or
-    after it (`indexOfTs`, `reachedEvents` in replay.js)."""
-    return next(stamp for stamp in stamps if stamp >= at)
+def _reached(replay: dict, at: str) -> int:
+    """The stamp of the point the event at `at` is reached at: its `bar`, the
+    frame the page lights its card at."""
+    (bar,) = [event["bar"] for event in replay["events"] if event["ts"] == epoch_et(at)]
+    return replay["points"][bar][0]
 
 
 def test_a_point_is_stamped_at_the_close_it_is_priced_at(conn):
     """A point, its band row and its mark carry the instant the bar was priced at.
 
     The model reads each bar at its close, so a 10:35 sale is already in the
-    10:30 bar's P&L. The payload stamped that bar at 10:30 all the same, and the
-    page reaches an event at the first point stamped at or after it: the sale's
-    card lit, and its dot was revealed, one bar AFTER the readout had started
-    showing its P&L. Stamped at its close, the bar is drawn where its price was
-    printed, and the frame an event lights at is the first frame that holds it.
+    10:30 bar's P&L. The page reaches an event at the first point stamped at or
+    after it, so with that bar stamped at 10:30 the sale's card would light, and
+    its dot appear, one bar AFTER the readout started showing its P&L. Stamped at
+    its close, the bar is drawn where its price was printed, and the frame an
+    event lights at is the first frame that holds it.
     """
     spot, strike, vol = 100.0, 95.0, 0.30
     expiry = epoch_et("2026-01-16 16:00:00")
@@ -619,18 +765,18 @@ def test_a_point_is_stamped_at_the_close_it_is_priced_at(conn):
 
     # The frame each fill lights at is the first whose mark holds it.
     for at, held_before, held_after in ((sold, False, True), (bought, True, False)):
-        reached = _reached(stamps, epoch_et(at))
+        reached = _reached(replay, at)
         earlier = stamps[stamps.index(reached) - 1]
         assert (marks[earlier][2] is not None) == held_before, (
             f"the frame before the {at} fill's card lights already counts it")
         assert (marks[reached][2] is not None) == held_after, (
             f"the frame the {at} fill's card lights at does not count it yet")
-    assert marks[_reached(stamps, epoch_et(bought))][1] == pytest.approx(
+    assert marks[_reached(replay, bought)][1] == pytest.approx(
         (price(sold) - price(bought)) * 100, abs=0.01)
 
 
 def test_a_daily_point_is_stamped_at_its_sessions_close(conn):
-    """A daily bar closes at 16:00 ET of its own session, whatever it is stamped.
+    """A daily bar, stored at its session's open, closes at 16:00 ET of it.
 
     So the point sits on the day it traded (which is what the axis labels it by),
     and a fill that session is reached on that session's point rather than on the
@@ -645,15 +791,39 @@ def test_a_daily_point_is_stamped_at_its_sessions_close(conn):
     price = bs_price(spot, strike, (expiry - epoch_et(sold)) / _YEAR, vol, "P")
     replay = _replay(conn, [_leg("OPT1", strike, "P", "2026-02-20", sold, -1, price)])
 
-    assert replay["bar_size"] == "1d"
+    assert (replay["bars"], replay["intraday"]) == ("daily", False)
     stamps = [stamp for stamp, _close in replay["points"]]
     assert stamps == [epoch_et(f"{et_day(stamp)} 16:00:00") for stamp in stamps], (
         "a daily point is not at its session's 16:00 close")
     assert "2026-01-07" in [et_day(stamp) for stamp in stamps]
-    reached = _reached(stamps, epoch_et(sold))
+    reached = _reached(replay, sold)
     assert et_day(reached) == "2026-01-07", "the sale was reached the next session"
     marks = {row[0]: row for row in replay["marks"]}
     assert marks[reached][2] is not None, "the session of the sale does not hold it"
+
+
+def test_a_daily_bar_fetched_mid_session_is_not_drawn_or_modelled_as_its_close(conn):
+    """A daily bar fetched before its session's settle holds the price of that
+    moment, and the source keeps moving it until the close. Read as the session's
+    16:00 close it draws a close that has not happened and solves a vol at an
+    instant its prices were not printed at, so the replay reads settled sessions."""
+    from optjournal.clock import MARKET_TZ, stamp
+
+    spot, strike, vol = 100.0, 95.0, 0.30
+    expiry = epoch_et("2026-02-20 16:00:00")
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    _daily(conn, days, spot)
+    _closes(conn, "OPT1", strike, "P", expiry, vol, dict.fromkeys(days, spot))
+    conn.execute("UPDATE price_bars SET fetched_at = ? WHERE ts >= ?",
+                 (stamp(datetime(2026, 1, 9, 11, 0, tzinfo=MARKET_TZ)),
+                  epoch_et("2026-01-09 00:00:00")))
+    sold = "2026-01-06 10:15:00"
+    price = bs_price(spot, strike, (expiry - epoch_et(sold)) / _YEAR, vol, "P")
+    replay = _replay(conn, [_leg("OPT1", strike, "P", "2026-02-20", sold, -1, price)])
+
+    assert (replay["bars"], replay["intraday"]) == ("daily", False)
+    assert [et_day(row[0]) for row in replay["points"]] == days[:-1]
+    assert {et_day(row[0]) for row in replay["band"] + replay["marks"]} <= set(days[:-1])
 
 
 @pytest.mark.parametrize(("filled", "spot_then"), [
@@ -666,10 +836,9 @@ def test_a_daily_point_is_stamped_at_its_sessions_close(conn):
 def test_a_fill_is_paired_with_the_spot_either_side_of_it(conn, filled, spot_then):
     """A fill's vol is solved against the underlying AT the fill, not an hour later.
 
-    The chart's points are closes stamped at their bars' opens, and a fill was
-    interpolated between those stamps, so it was paired with a spot an hour after
-    it: measured on the real 7755C at 09:34, 7706.80 against 7688.02, which solved
-    14.1% for an 18.4% contract.
+    Paired with the next bar's close instead, a fill would meet a spot up to an hour
+    after it. On the real 7755C at 09:34 that would be 7706.80 against 7688.02,
+    which solves 14.1% for an 18.4% contract.
     """
     strike, vol = 100.0, 0.40
     expiry = epoch_et("2026-01-09 16:00:00")
@@ -678,8 +847,7 @@ def test_a_fill_is_paired_with_the_spot_either_side_of_it(conn, filled, spot_the
     # Tuesday opened 2 above Monday's close, as a session often does.
     opening = epoch_et("2026-01-06 09:30:00")
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1h", source="yahoo",
-                bars=[Bar(ts=opening, open=102.0, high=104.0, low=102.0, close=104.0,
-                          volume=1)])
+                bars=[Bar(ts=opening, open=102.0, close=104.0)])
     at = epoch_et(filled)
     price = bs_price(spot_then, strike, (expiry - at) / _YEAR, vol, "C")
     replay = _replay(conn, [_leg("OPT1", strike, "C", "2026-01-09", filled, -1, price)])
@@ -702,12 +870,12 @@ def _daily(conn, days: list[str], spot: float) -> None:
 def test_the_band_measures_to_the_legs_held_at_each_bar(conn):
     """After a roll the envelope is the NEW leg's: its expiry and its vol.
 
-    The horizon was the nearest expiry over every leg the lifecycle ever held,
-    and the vol their average, so a roll outward kept measuring to the contract
-    it had just closed. Measured on the real open QCOM position, a short 10/16
-    call rolled into an 11/20 put: the band was 43% too narrow, and it vanished on
-    10/16 while the put was still open. On a bar holding nothing (the context
-    before entry) every leg still alive is the basis, as before.
+    Measured to the nearest expiry over every leg the lifecycle ever held, at the
+    vol of their average, a roll outward would keep measuring to the contract it
+    had just closed. On the real QCOM position, a short 10/16 call rolled into an
+    11/20 put, that band would be 43% too narrow and vanish on 10/16 while the put
+    is still open. On a bar holding nothing (the context before entry) every leg
+    still alive is the basis.
     """
     spot = 100.0
     days = ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08",
@@ -743,7 +911,7 @@ def test_the_band_measures_to_the_legs_held_at_each_bar(conn):
     def want(day, vol, horizon):
         return spot * vol * ((horizon - close(day)) / _YEAR) ** 0.5
 
-    # Before entry nothing is held: both legs are the basis, as they always were.
+    # Before entry nothing is held, so both legs are the basis.
     assert half[close("2026-01-02")] == pytest.approx(
         want("2026-01-02", 0.40, near), abs=1e-4)
     for day in ("2026-01-05", "2026-01-06"):
@@ -759,10 +927,9 @@ def test_after_the_close_the_band_measures_to_what_was_last_held(conn):
     """A roll outward, then a close: the context after the close is measured to
     the leg the position ended on, not to a nearer leg closed days before it.
 
-    With nothing held, every leg still alive was the basis, so the long-closed
-    near call pulled the horizon in: the band tapered to nothing at that call's
-    expiry and then reappeared, measured to the put. Seen on the real AAPL
-    strangle, whose band shrank to zero at legs closed a month earlier.
+    Were every leg still alive the basis once nothing is held, the long-closed
+    near call would pull the horizon in, and the band would taper to nothing at
+    that call's expiry and then reappear, measured to the put.
     """
     spot = 100.0
     days = ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08",
@@ -811,11 +978,11 @@ def _closes(conn, conid, strike, right, expiry, vol, spots: dict[str, float]) ->
 def test_a_held_leg_the_model_cannot_price_yet_books_neither_its_cash_nor_its_value(conn):
     """P&L is cash plus value, so a leg must bring both or neither.
 
-    A leg with no vol yet had its cash booked and its value dropped, so the P&L
-    carried the whole premium as if it had been lost. A LEAP bought at 100.00 for
-    a strike 100 in the money is below the European floor at 4%, so no vol
-    reprices it, and until its first close the covered call it pays for read
-    -$10,000 on the day it was opened.
+    A leg with no vol yet that booked its cash and dropped its value would carry
+    the whole premium in the P&L as if it were lost. A LEAP bought at 100.00 for a
+    strike 100 in the money is below the European floor at 4%, so no vol reprices
+    it, and until its first close the covered call it pays for would read
+    -$10,000 on the day it opens.
     """
     spots = {"2026-01-05": 250.0, "2026-01-06": 250.0, "2026-01-07": 250.0}
     _daily(conn, list(spots), 250.0)
@@ -857,8 +1024,8 @@ def _delta(spot, strike, expiry, day, vol, right):
 def test_a_leg_that_never_prices_still_books_its_cash_once_flat(conn):
     """Flat, a leg's value is zero whatever the model can say, so its cash counts.
 
-    A leg with no solvable vol was skipped whole, even after it was closed, so a
-    lifecycle holding one never ended at what it made.
+    A leg with no solvable vol skipped whole, even after it closes, would keep a
+    lifecycle holding one from ending at what it made.
     """
     spots = {"2026-01-05": 250.0, "2026-01-06": 250.0, "2026-01-07": 250.0}
     _daily(conn, list(spots), 250.0)
@@ -884,9 +1051,9 @@ def test_a_leg_that_never_prices_still_books_its_cash_once_flat(conn):
 def test_an_expired_leg_still_held_is_valued_at_its_settlement(conn):
     """A contract past expiry with no closing fill yet is worth what it settled at.
 
-    A calendar's near short call expired $10 in the money while the far call kept
+    A calendar's near short call expires $10 in the money while the far call keeps
     the series going. Dropped from the value but not from the cash, the near
-    leg's credit stayed in the P&L and its $1,000 settlement never did.
+    leg's credit would stay in the P&L and its $1,000 settlement never reach it.
     """
     spots = {"2026-01-05": 100.0, "2026-01-06": 100.0, "2026-01-07": 110.0,
              "2026-01-08": 110.0, "2026-01-09": 110.0}
@@ -913,3 +1080,426 @@ def test_an_expired_leg_still_held_is_valued_at_its_settlement(conn):
     assert marks[thursday][2] == pytest.approx(
         _delta(110.0, 100.0, far, "2026-01-08", 0.30, "C"), abs=1e-4
     ), "an expired contract has no delta left"
+
+
+def test_the_modelled_pnl_prints_in_the_contracts_currency(conn):
+    """The marks are in the contract's currency, so the replay names it. Unnamed,
+    the readout would print a euro contract's modelled P&L as dollars."""
+    import json
+
+    from conftest import ROOT
+    from test_web import _node_run, _static
+
+    spot, strike, vol = 100.0, 95.0, 0.30
+    expiry = epoch_et("2026-02-20 16:00:00")
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+    _daily(conn, days, spot)
+    _closes(conn, "OPT1", strike, "P", expiry, vol, dict.fromkeys(days, spot))
+    sold = "2026-01-07 10:15:00"
+    price = bs_price(spot, strike, (expiry - epoch_et(sold)) / _YEAR, vol, "P")
+    replay = _replay(conn, [replace(_leg("OPT1", strike, "P", "2026-02-20", sold, -1, price),
+                                    currency="EUR")])
+    assert replay["marks"], "the control: the trade must be modelled at all"
+    shown = _node_run([
+        f"import {{render}} from '{(ROOT / 'tests' / 'frontend' / 'dom.mjs').as_uri()}';",
+        f"import {{S}} from '{_static('state.js')}';",
+        f"import {{replayPanel}} from '{_static('replay-view.js')}';",
+        "S.state = {fx: {base: 'USD', quotes: []}};",
+        f"const doc = render(replayPanel({json.dumps(replay)}, 'Unrealised', ''));",
+        "console.log(JSON.stringify(doc.querySelector('#rread b').textContent));",
+    ])
+    assert shown.lstrip("−+")[0] == "€", shown
+
+
+def test_a_replay_names_its_grid_as_the_panel_says_it(conn):
+    """The panel reads the grid's name and whether a bar sits inside a session off
+    the replay: hourly bars are, and a replay of an underlying the journal does not
+    know names none."""
+    leg = _leg("OPT1", 100.0, "P", "2026-02-20", "2026-01-07 10:15:00", -1, 1.0)
+    _hourly(conn, "U1", _session("2026-01-07", [100.0, 101.0, 102.0]))
+    hourly = _replay(conn, [leg])
+    assert (hourly["bars"], hourly["intraday"]) == ("hourly", True)
+    unknown = _replay(conn, [replace(leg, underlying_symbol="ZZZ", symbol="ZZZ OPT1")])
+    assert (unknown["bars"], unknown["intraday"], unknown["points"]) == ("no", False, [])
+
+
+
+# --------------------------------------------------------------------------
+# A card held from before the archive, through the cards `build_state` draws.
+# --------------------------------------------------------------------------
+
+#: Four sessions of an S&P put's daily bars, one before the trade the card's
+#: record starts with and one after it.
+_SESSIONS = ["2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08"]
+
+
+def _sessions(conn) -> None:
+    """The S&P and its 5900 put at one close a session, each bar stored at its open."""
+    for conid, close in (("^GSPC", 6000.0), ("P1", 6.0)):
+        upsert_bars(conn, conid=conid, symbol=conid, bar_size="1d", source="yahoo",
+                    bars=[_bar(epoch_et(f"{day} 09:30:00"), close) for day in _SESSIONS])
+
+
+def _drawn(conn, *, closed: bool = False) -> tuple[Card, dict]:
+    """The journal's one card, or with `closed` its one closed card, and its replay,
+    as `build_state` builds them."""
+    from optjournal.cards import Books
+    from optjournal.stored import option_book, orders, position_marks
+    from optjournal.strategies import position_groups
+
+    (card,) = [card for card in position_groups(Books(conn)["OPT"].campaigns,
+                                                orders(conn, "OPT"),
+                                                marks=position_marks(conn, "OPT"))
+               if card.is_decided or not closed]
+    charts, _ = replays(conn, [card], option_book(conn),
+                        holdings=[card] if not card.is_decided else [], claims={}, now=_NOW)
+    return card, charts[card.anchor]
+
+
+@pytest.mark.parametrize(("verdict", "sign"), [
+    pytest.param(Verdict.SEEDED, 1, id="sized"),
+    pytest.param(Verdict.BOOK, 1, id="its book"),
+    pytest.param(Verdict.REENTRY, 1, id="a re-entry"),
+    pytest.param(Verdict.NO_BOOK, 1, id="no book"),
+    pytest.param(Verdict.NO_BOOK, -1, id="a long, no book"),
+])
+def test_a_position_held_from_before_the_archive_and_closed_replays_as_that_position(
+        conn, verdict, sign):
+    """A put sold before the first statement has no opening fill on record: its
+    first fill is the buyback. A snapshot sizes it at -1, so the walk starts short
+    and the buyback takes it flat. Where nothing sizes it, the walk cannot, and
+    the buyback closing it says it held what the buyback took, whatever decided it
+    closed: its account's book from before the buyback, a sale to open after it, or
+    no book at all. Its chart is that short: a strike defended from before the
+    chart begins to the buyback, no exposure after it, and a modelled P&L that ends
+    at what the put was sold for less what buying it back cost, which IBKR booked.
+    Walked from flat, the buyback opens a long. A put bought before the archive and
+    sold inside it is the same chart the other way up: a long, not a short the sale
+    opened."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    if verdict is Verdict.SEEDED:
+        add_snapshot(conn, "P1", position=-1, symbol="SPX P1", date="2026-10-01")
+    elif verdict is Verdict.BOOK:
+        add_snapshot(conn, "S1", position=10, symbol="SPY", date="2026-10-01", asset="STK")
+    bought = "2026-10-07 10:30:00"
+    # Sold before the archive at 3.50 and bought back at 3.00, or the other way
+    # round for the long, so IBKR books the 50 between them and the 0.71 the
+    # commission credits.
+    _fill(conn, "c1", "9", bought, conid="P1", qty=sign, open_close="C", underlying="SPX",
+          strike=5900.0, expiry="2026-12-18", proceeds=-300.0 * sign, pnl=50.0 * sign + 0.71)
+    if verdict is Verdict.REENTRY:
+        _fill(conn, "o1", "10", "2026-10-08 10:30:00", conid="P1", underlying="SPX",
+              strike=5900.0, expiry="2026-12-18", proceeds=250.0)
+    _sessions(conn)
+    card, chart = _drawn(conn, closed=True)
+    assert (card.is_decided, card.opened_at) == (True, None), "premise: a closed pre-archive card"
+    assert [episode.verdict for episode in card.episodes] == [verdict], "premise"
+    side = "short" if sign > 0 else "long"
+    assert chart["strikes"] == [{"strike": 5900.0, "put_call": "P", "side": side,
+                                 "frm": None, "to": epoch_et(bought)}]
+    [event] = chart["events"]
+    assert (event["label"], event["held_after"], event["delta_after"]) == (
+        f"{side.title()} put close", False, None)
+    assert event["delta_before"] is not None, "the position was exposed before its close"
+    before, *after = chart["marks"]
+    assert before[1] == pytest.approx(sign * (350.0 - 600.0), abs=0.01), (
+        "held at the 3.50 it was sold or bought for, marked at the put's 6.00 close")
+    assert [row[1:] for row in after] == [[50.0 * sign, None], [50.0 * sign, None]], (
+        "flat after the close, at what it was sold for less what it was bought for")
+
+
+def test_an_add_on_to_a_holding_from_before_the_archive_replays_the_whole_holding(conn):
+    """Two puts held from before the archive, as both snapshots size them, and a
+    third sold inside it: the card holds three, as the book does. Walked from
+    flat, its chart would model the one sold on record. The two are priced at what
+    selling them brought, which IBKR's cost basis of the three less the third's
+    credit leaves."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    add_snapshot(conn, "P1", position=-2, symbol="SPX P1", date="2026-10-01")
+    added = "2026-10-07 10:30:00"
+    _fill(conn, "t1", "1", added, conid="P1", underlying="SPX", strike=5900.0,
+          expiry="2026-12-18", proceeds=400.0)
+    # IBKR's cost basis of the three: the 700 the two brought, and the 400 the
+    # third did with the 0.71 its commission credits.
+    add_snapshot(conn, "P1", position=-3, symbol="SPX P1", date="2026-10-30",
+                 cost_basis=-1100.71)
+    _sessions(conn)
+    card, chart = _drawn(conn)
+    assert (card.is_decided, card.opened_at) == (False, None), "premise: an open pre-archive card"
+    assert chart["strikes"] == [{"strike": 5900.0, "put_call": "P", "side": "short",
+                                 "frm": None, "to": None}]
+    [event] = chart["events"]
+    assert (event["delta_after"] / event["delta_before"]) == pytest.approx(1.5, rel=0.05), (
+        "the add-on takes the short from two puts to three")
+    marks = {row[0]: row[1] for row in chart["marks"]}
+    assert marks[epoch_et("2026-10-06 16:00:00")] == pytest.approx(700.0 - 2 * 600.0, abs=0.01)
+    assert marks[epoch_et("2026-10-08 16:00:00")] == pytest.approx(1100.0 - 3 * 600.0, abs=0.01)
+
+
+@pytest.mark.parametrize(("fills", "books", "before"), [
+    pytest.param([dict(at="2026-10-07 10:30:00", qty=1, open_close="C", proceeds=-300.0,
+                       pnl=50.0)],
+                 [dict(position=-3, date="2026-10-01", cost_basis=-1050.0),
+                  dict(position=-3, date="2026-10-06", cost_basis=-1050.0)],
+                 1050.0 - 3 * 600.0, id="closed in part after the snapshot"),
+    pytest.param([dict(at="2026-10-06 10:30:00", qty=1, open_close="C", proceeds=-300.0,
+                       pnl=50.0)],
+                 [dict(position=-3, date="2026-10-01", cost_basis=-1050.0),
+                  dict(position=-2, date="2026-10-06", cost_basis=-700.0)],
+                 1050.0 - 3 * 600.0, id="closed in part on its day"),
+    pytest.param([dict(at="2026-10-07 10:30:00", proceeds=400.0)],
+                 [dict(position=-2, date="2026-10-01", cost_basis=-700.0),
+                  dict(position=-2, date="2026-10-06", cost_basis=-700.0)],
+                 700.0 - 2 * 600.0, id="added to after the snapshot"),
+    pytest.param([dict(at="2026-10-06 10:30:00", proceeds=400.0),
+                  dict(at="2026-10-07 10:30:00", qty=2, open_close="C", proceeds=-600.0,
+                       pnl=150.0)],
+                 [], 350.0 - 600.0, id="a bare close past flat"),
+    pytest.param([dict(at="2026-10-07 10:30:00", qty=5, open_close="C", proceeds=-1500.0,
+                       pnl=250.0)],
+                 [dict(position=-2, date="2026-10-01", cost_basis=-700.0)],
+                 5 * (350.0 - 600.0), id="a bare close past a seeded holding"),
+])
+def test_a_holding_from_before_the_archive_is_modelled_at_what_ibkr_says_it_held_and_cost(
+        conn, fills, books, before):
+    """Puts sold at 3.50 before the first statement, then closed in part or added to
+    inside it. The bar before the first fill on record models what was held then at
+    what IBKR says it cost: the snapshot's cost basis of what it holds, plus the cash
+    the fills up to that snapshot moved less what IBKR realised. A fill booked after
+    the snapshot, a confirm's, is in no cost basis yet, so it moves nothing: counted,
+    a close after the snapshot priced the puts at 4.67 and an add-on at 1.50. With no
+    snapshot at all, a bare `C` buying back more than the record sold says the rest
+    was held before it: one put more, sold at 3.50, a credit IBKR's realised figure
+    holds. Commission is left out so the arithmetic is plain."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    for n, fill in enumerate(fills, 1):
+        _fill(conn, f"t{n}", str(n), fill.pop("at"), conid="P1", underlying="SPX",
+              strike=5900.0, expiry="2026-12-18", **fill)
+    conn.execute("UPDATE trades SET ib_commission = 0, ib_commission_base = 0")
+    for book in books:
+        add_snapshot(conn, "P1", symbol="SPX P1", **book)
+    _sessions(conn)
+    _card, chart = _drawn(conn)
+    assert chart["marks"][0][1] == pytest.approx(before, abs=0.01)
+
+
+def test_a_card_from_before_the_archive_is_charted_from_its_first_fill_on_record(conn):
+    """Its open date is unknown, but its record is not: the chart is windowed on
+    the first fill on record, with a bar of context either side, rather than
+    drawing every bar stored as a position with no fill does."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    add_snapshot(conn, "P1", position=-1, symbol="SPX P1", date="2026-10-01")
+    _fill(conn, "c1", "9", "2026-10-07 10:30:00", conid="P1", qty=1, open_close="C",
+          underlying="SPX", strike=5900.0, expiry="2026-12-18", proceeds=-300.0, pnl=50.71)
+    _sessions(conn)
+    _card, chart = _drawn(conn)
+    assert [point[0] for point in chart["points"]] == [
+        epoch_et(f"{day} 16:00:00") for day in _SESSIONS[1:]]
+
+
+def test_an_event_holds_what_is_left_once_its_last_fill_is_done(conn):
+    """A strangle bought back leg by leg inside one event is flat once the second
+    leg fills, though the call is still held when the first does: read at the
+    event's first fill, the close would say something is still held."""
+    opened = [_leg("C1", 95.0, "P", "2026-10-16", "2026-10-12 10:00:00", -1, 1.0),
+              _leg("C2", 105.0, "C", "2026-10-16", "2026-10-12 10:00:00", -1, 1.0)]
+    closed = [_leg("C1", 95.0, "P", "2026-10-16", "2026-10-14 10:00:00", 1, 0.5, "C"),
+              _leg("C2", 105.0, "C", "2026-10-16", "2026-10-14 10:05:00", 1, 0.5, "C")]
+    one = _card([*opened, *closed], closed="2026-10-14 10:05:00")
+    orders = [event.orders[0] for event in one.events]
+    card = replace(one, events=(Event("Strangle", "open", tuple(orders[:2])),
+                                Event("Strangle", "close", tuple(orders[2:]))))
+    events = next(iter(_replays(conn, [card])[0].values()))["events"]
+    assert [row["held_after"] for row in events] == [True, False]
+
+
+@pytest.mark.parametrize("path", ["card", "snapshot"])
+def test_a_holding_whose_cost_is_unknown_is_modelled_with_no_pnl(conn, path):
+    """Two puts held from before the archive whose snapshots state no cost: on a
+    card that sold a third inside it, or on the book alone. What the chart can say
+    is their exposure; priced at nothing, its P&L read as if the two were given
+    away, so it models none and says why."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    _sessions(conn)
+    if path == "card":
+        add_snapshot(conn, "P1", position=-2, symbol="SPX P1", date="2026-10-01")
+        _fill(conn, "t1", "1", "2026-10-07 10:30:00", conid="P1", underlying="SPX",
+              strike=5900.0, expiry="2026-12-18", proceeds=400.0)
+        add_snapshot(conn, "P1", position=-3, symbol="SPX P1", date="2026-10-30")
+        _card, chart = _drawn(conn)
+    else:
+        held = replace(_snapshot("P1", -2.0), underlying_symbol="SPX", strike=5900.0,
+                       cost_basis_price=None)
+        chart = replays(conn, [], [held], holdings=[], claims={}, now=_NOW)[0]["pos:U1|P1"]
+    assert chart["marks"], "premise: the puts are modelled"
+    assert [(row[1], row[2] is not None) for row in chart["marks"]] == [
+        (None, True)] * len(chart["marks"]), "exposure, and no P&L"
+    assert chart["cost_unknown"] is True
+
+
+def test_a_bar_with_no_price_yet_for_the_leg_of_unknown_cost_models_no_pnl_either(conn):
+    """Two puts short: one held from before the archive at a cost no statement
+    states, which has no close of its own on the first day, and one sold that day
+    and priced throughout. The first day's bar leaves the unpriced put out, as a
+    bar leaves out any leg it cannot price, and the P&L it would draw is the other
+    put's alone: what the position made is unknown on every bar."""
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+    opens = [epoch_et(f"{day} 09:30:00") for day in days]
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(stamp, 100.0) for stamp in opens])
+    expiry = epoch_et("2026-02-20 16:00:00")
+    for conid, strike, first in (("A", 90.0, 1), ("B", 95.0, 0)):
+        for day in days[first:]:
+            years = (expiry - epoch_et(f"{day} 16:00:00")) / _YEAR
+            _option_close(conn, conid, day, bs_price(100.0, strike, years, 0.3, "P"))
+    sold = epoch_et("2026-01-05 10:30:00")
+    held = ReplayLeg(conid="A", strike=90.0, right="P", expiry="2026-02-20", opened=None,
+                     closed=None, sold=True, basis=Basis(-2.0, None))
+    priced = ReplayLeg(conid="B", strike=95.0, right="P", expiry="2026-02-20", opened=sold,
+                       closed=None, sold=True, basis=None, fills=((sold, -1.0, bs_price(
+                           100.0, 95.0, (expiry - sold) / _YEAR, 0.3, "P")),))
+    _band, marks = replay_model(conn, [held, priced], [(stamp, 100.0) for stamp in opens],
+                                underlying_conid="U1", bar_size=BarSize.DAILY)
+    assert [(row[1], row[2] is not None) for row in marks] == [(None, True)] * len(days)
+
+
+_PUT = {"underlying": "SPX", "strike": 5900.0, "expiry": "2026-12-18"}
+_SOLD, _BOUGHT, _AGAIN = "2026-10-05 10:30:00", "2026-10-06 10:30:00", "2026-10-07 10:30:00"
+
+
+def _rolled(conn, *, back: bool = True) -> None:
+    """The 5900 put sold and rolled to the 5800 a session later, and with `back`,
+    rolled back to the 5900 the session after."""
+    from test_strategies import _fill
+
+    other = {**_PUT, "strike": 5800.0}
+    _fill(conn, "t1", "1", _SOLD, conid="P1", **_PUT)
+    _fill(conn, "t2", "2", _BOUGHT, conid="P1", qty=1, open_close="C", proceeds=-50.0,
+          pnl=65.0, **_PUT)
+    _fill(conn, "r1", "2", _BOUGHT, conid="P2", **other)
+    if back:
+        _fill(conn, "r2", "3", _AGAIN, conid="P2", qty=1, open_close="C", proceeds=-50.0,
+              pnl=65.0, **other)
+        _fill(conn, "t3", "3", _AGAIN, conid="P1", **_PUT)
+
+
+@pytest.mark.parametrize("joined", ["rolled", "linked"])
+def test_a_contract_closed_and_opened_again_on_one_card_is_drawn_held_only_while_held(
+        conn, joined):
+    """A put sold, bought back, and sold again later, all on one card: rolled out to
+    another put and back, or joined by hand. Its two round trips are two segments
+    of one strike, and between them it is not held: drawn as one, the strike would
+    span the roll's other put, and the hand-joined card would read as still
+    holding something after its first close."""
+    from test_strategies import _fill
+
+    from optjournal import journal
+
+    if joined == "rolled":
+        _rolled(conn)
+    else:
+        _fill(conn, "t1", "1", _SOLD, conid="P1", **_PUT)
+        _fill(conn, "t2", "2", _BOUGHT, conid="P1", qty=1, open_close="C", proceeds=-50.0,
+              pnl=65.0, **_PUT)
+        _fill(conn, "t3", "3", _AGAIN, conid="P1", **_PUT)
+        journal.link(conn, "t:t1", "t:t3")
+    _sessions(conn)
+    card, chart = _drawn(conn)
+    assert len(card.episodes) == (3 if joined == "rolled" else 2), "premise: one card"
+    assert [(row["frm"], row["to"]) for row in chart["strikes"] if row["strike"] == 5900.0] == [
+        (epoch_et(_SOLD), epoch_et(_BOUGHT)), (epoch_et(_AGAIN), None)]
+    if joined == "linked":
+        assert [event["held_after"] for event in chart["events"]] == [True, False, True]
+
+
+@pytest.mark.parametrize("shared", ["reversal", "re-entry"])
+def test_an_order_two_round_trips_on_one_card_took_is_drawn_on_each_as_its_share(
+        conn, shared):
+    """One order ends a round trip in the 5900 put and begins the next, and the two
+    are joined on one card by hand: a long of two sold three times in one fill,
+    which IBKR marks `C;O`, or a short held from before the archive bought back
+    twice, one execution closing it and the next opening a long. Each round trip's
+    leg holds only what it took of that order. Given all of it, the long would end
+    short after its close, and the short would be bought back into a long it never
+    held."""
+    from test_strategies import _fill
+
+    from optjournal import journal
+
+    if shared == "reversal":
+        # Bought at 6.00 and sold at 6.50, so the close of two makes 100 and the
+        # short of one is bought back at 6.00 for 50.
+        _fill(conn, "t1", "1", _SOLD, conid="P1", qty=2, proceeds=-1200.0, **_PUT)
+        _fill(conn, "t2", "2", _BOUGHT, conid="P1", qty=-3, open_close="C;O",
+              proceeds=1950.0, pnl=100.0, **_PUT)
+        _fill(conn, "t3", "3", _AGAIN, conid="P1", qty=1, open_close="C", proceeds=-600.0,
+              pnl=50.0, **_PUT)
+        journal.link(conn, "t:t1", "t:t2")
+        trips = [("long", _SOLD, _BOUGHT), ("short", _BOUGHT, _AGAIN)]
+        marks = [(0.0, "long"), (150.0, "short"), (150.0, None), (150.0, None)]
+    else:
+        # Sold before the archive at 3.50 and bought back at 3.00, the long bought
+        # at 3.00 and sold at 3.50: 50 each.
+        reentered = "2026-10-06 10:31:00"
+        _fill(conn, "c1", "9", _BOUGHT, conid="P1", qty=1, open_close="C", proceeds=-300.0,
+              pnl=50.71, **_PUT)
+        _fill(conn, "o1", "9", reentered, conid="P1", qty=1, proceeds=-300.0, **_PUT)
+        _fill(conn, "x1", "10", _AGAIN, conid="P1", qty=-1, open_close="C", proceeds=350.0,
+              pnl=48.58, **_PUT)
+        journal.link(conn, "t:c1", "t:o1")
+        trips = [("short", None, _BOUGHT), ("long", reentered, _AGAIN)]
+        marks = [(350.0 - 600.0, "short"), (50.0 + 600.0 - 300.0, "long"), (100.0, None),
+                 (100.0, None)]
+    _sessions(conn)
+    card, chart = _drawn(conn)
+    assert len(card.episodes) == 2, "premise: both round trips on one card"
+    assert sorted(chart["strikes"], key=lambda row: row["to"]) == [
+        {"strike": 5900.0, "put_call": "P", "side": side,
+         "frm": opened and epoch_et(opened), "to": epoch_et(closed)}
+        for side, opened, closed in trips]
+    # A put's delta is negative held long and positive held short.
+    assert [(row[1], None if row[2] is None else "short" if row[2] > 0 else "long")
+            for row in chart["marks"]] == [(pytest.approx(pnl, abs=0.01), held)
+                                           for pnl, held in marks]
+
+
+def test_a_contract_held_twice_on_a_card_counts_once_in_the_band_before_it_opens(
+        conn, tmp_path):
+    """Before the first fill nothing is held, and the band is measured to every
+    contract the card draws. The 5900 put rolled out and back is drawn twice, for
+    its two round trips, and weighs in the vol averaged there once, as on a card
+    that only rolled out: twice, the band would lean to the 5900's vol."""
+    once = connect_migrated(tmp_path / "once.db")
+    add_statement(once)
+    for journal_, back in ((conn, True), (once, False)):
+        _rolled(journal_, back=back)
+        _sessions(journal_)
+        before = epoch_et("2026-10-02 09:30:00")
+        for conid, close in (("^GSPC", 6000.0), ("P1", 6.0), ("P2", 1.5)):
+            upsert_bars(journal_, conid=conid, symbol=conid, bar_size="1d", source="yahoo",
+                        bars=[_bar(before, close)])
+        upsert_bars(journal_, conid="P2", symbol="P2", bar_size="1d", source="yahoo",
+                    bars=[_bar(epoch_et(f"{day} 09:30:00"), 1.5) for day in _SESSIONS])
+    bands = [_drawn(journal_)[1]["band"][0] for journal_ in (conn, once)]
+    assert bands[0][0] == epoch_et("2026-10-02 16:00:00"), "premise: a bar before entry"
+    assert bands[0] == bands[1]
+
+
+def test_a_card_drawing_a_contract_none_of_its_episodes_holds_is_refused_by_name(conn):
+    """A leg's position facts are its episode's, so a card whose legs name a
+    contract none of its episodes holds has nothing to chart that leg by: the
+    replay says which card and contract rather than failing on a missing key."""
+    card = replace(_card([_leg("C1", 105.0, "P", "2026-10-16", "2026-10-12 10:00:00", -1,
+                                2.5)]), episodes=())
+    with pytest.raises(ValueError, match="card 1 draws C1, which none of its episodes holds"):
+        _replays(conn, [card])

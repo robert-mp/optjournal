@@ -1,19 +1,18 @@
 /* The 0DTE calculator's arithmetic: the strike ladder a same-day seller reads.
  *
- * A leaf on the seam every other module here sits on (see tests/test_frontend.py):
- * plain numbers in, plain data out, no DOM and no globals, so `node --test` runs
- * every figure on this tab. It lives in JavaScript rather than in Python -- where
- * it started life as `zdte.py` -- because the two inputs are TYPED. A seller
- * checks the ladder against a moving tape and overrides the close or the VIX by
- * hand, so the numbers are recomputed on a keystroke; a server round trip per
- * character, or a second copy of these formulas in the page, were the two worse
- * answers. The payload now carries only the two readings the feed supplies, and
- * this module is the one place that turns them into levels.
+ * One of the page's pure modules (`MODULES` in tests/test_frontend.py): plain
+ * numbers in, plain data out, no DOM and no globals, so `node --test` runs
+ * every figure on this tab. It lives in JavaScript rather than in Python because
+ * the two inputs are TYPED. A seller checks the ladder against a moving tape and
+ * overrides the close or the VIX by hand, so the numbers are recomputed on a
+ * keystroke; a server round trip per character, or a second copy of these
+ * formulas in the page, are the two worse answers. The payload carries only the
+ * two readings the feed supplies, and this module is the one place that turns
+ * them into levels.
  *
- * Nothing here is modelled in the pricing sense (see the pricing quarantine in
- * docs/design-notes.md): every figure is the close times a percentage. The
- * percentages are either FIXED -- the 1% to 5% rails a 0DTE desk quotes as habit
- * -- or VIX read as exactly what it already is.
+ * Nothing here is modelled in the pricing sense: every figure is the close times
+ * a percentage. The percentages are either FIXED -- the 1% to 5% rails a 0DTE
+ * desk quotes as habit -- or VIX read as exactly what it already is.
  *
  * WHY `VIX / 16`, AND NOT `VIX / sqrt(252)`. VIX is an annualised standard
  * deviation in percent, and volatility scales with the square root of time, so the
@@ -47,6 +46,8 @@
  * check.
  */
 
+import { level, pct } from "./format.js";
+
 /** The desk divisor that turns annualised VIX into a one-session move. */
 export const VIX_DIVISOR = 16;
 
@@ -59,189 +60,7 @@ export const RAIL_PCTS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5];
 export const STRIKE_STEP = 5;
 
 /** Rows per side in the opening view, counted from the 1σ outward. */
-export const ROWS_PER_SIDE = 5;
-
-/* ---- the session's releases -------------------------------------------------
- *
- * The tab's other policy, and it is here rather than in the page for the reason
- * everything else on this seam is: it is a rule that can be wrong while the markup
- * renders perfectly. It also has nothing to do with the ladder, so it is fenced
- * off below rather than woven into it.
- *
- * WHAT IT IS FOR. This tab sells SPX, and the journal's calendar feed is
- * worldwide: 23 entries on an ordinary Wednesday, most of them a Swiss rate
- * decision, a British retail print and four speeches by the same central bank. All
- * of it as chips was six rows of noise above the two readings. The Market tab is
- * the diary and shows every country; this is a warning light.
- *
- * THE FOUR SPEAKERS ARE ONE EVENT, which is the whole reason this is a function
- * and not a filter. A feed that lists "FOMC Member Williams Speaks", "FOMC Member
- * Barkin Speaks", "FOMC Member Hammack Speaks" and "FOMC Member Paulson Speaks" as
- * four Low-impact rows has described one thing four times, and a strip capped at
- * four chips then shows nothing else. Merged, they read as the day's actual shape
- * -- and the reference implementation, whose calendar is curated by a language
- * model rather than a feed, names that same day "Fed speakers (Barkin, others)".
- * This gets there from the feed alone.
- */
-
-/** The only country whose releases move this index. The feed's own key, the same
- * one `events.DEFAULT_COUNTRIES` and the Market tab's chips use, so there is no
- * second spelling of "American" anywhere. */
-export const SESSION_COUNTRY = "USD";
-
-/** Chips before the strip starts counting instead. */
-export const SESSION_CHIPS = 4;
-
-/** The feed's three grades, highest first. An unknown grade sorts LAST rather than
- * first, so a feed that invents a fourth cannot push an FOMC print off the strip. */
-const GRADES = ["High", "Medium", "Low"];
-
-const grade = (impact) => {
-  const at = GRADES.indexOf(impact);
-  return at === -1 ? GRADES.length : at;
-};
-
-/* WHAT MOVES THE S&P, IN THIS JOURNAL'S OWN JUDGEMENT -- and it is the journal's,
- * which is why the page attributes it as such and prints the feed's grade beside
- * it. The feed is a general economic calendar and grades for a general audience;
- * on this account's own data it calls CPI, PCE, the FOMC statement, payrolls and
- * the unemployment rate High, which is right, and then grades EVERY Fed speaker Low
- * -- level with Natural Gas Storage, the Current Account and New Home Sales. That
- * is the one thing an index seller cannot accept: four regional presidents talking
- * into an FOMC meeting is the dominant event risk on a day with no print, and a
- * gas-storage number has never moved a same-day SPX range.
- *
- * So each row gets a TIER, the strip sorts on it, and the feed's grade breaks ties
- * inside a tier. Three tiers, because a longer scale would be a judgement nobody
- * can check:
- *
- *   1  the session is about this -- policy and the inflation/labour prints
- *   2  moves the open, or the range -- second-tier data, and anyone at the Fed
- *      with a microphone
- *   3  background -- housing, trade, inventories, weekly energy
- *
- * MATCHED ON THE FEED'S OWN TITLES, which are stable ("Core PCE Price Index m/m",
- * "FOMC Member Barkin Speaks"), and the patterns are deliberately loose about the
- * suffixes it appends. An UNMATCHED title is tier 2 when the feed grades it High
- * and tier 3 otherwise: a release nobody here has seen before must not be buried
- * because this table has not met it, and must not lead the strip on the strength of
- * a name alone. */
-const TIERS = [
-  [1, new RegExp([
-    "FOMC (Statement|Press Conference|Meeting Minutes|Economic Projections)",
-    "Federal Funds Rate", "Interest Rate Decision",
-    // Anchored, because ADP's private estimate is titled "ADP Non-Farm
-    // Employment Change" and would otherwise be read as the payrolls report.
-    "\\bCPI\\b", "\\bPCE\\b", "^\\s*Non-Farm Employment", "Unemployment Rate",
-    "Fed Chair(man|woman)? \\w+ Speaks", "Payrolls Revision",
-    // The listing ahead's (`ahead.py`) spelling of the payrolls report, anchored
-    // for ADP's reason: Nasdaq also lists "Private Nonfarm Payrolls".
-    "^\\s*Nonfarm Payrolls",
-  ].join("|"), "i")],
-  [2, new RegExp([
-    "Unemployment Claims", "Initial Jobless Claims", "Retail Sales", "\\bPPI\\b",
-    "\\bGDP\\b", "Michigan Consumer Sentiment", "Philadelphia Fed Manufacturing",
-    "ISM (Manufacturing|Services) PMI", "Consumer Confidence",
-    "UoM (Consumer Sentiment|Inflation Expectations)", "ADP Non-Farm",
-    "JOLTS", "Average Hourly Earnings", "Durable Goods", "Philly Fed",
-    // Everyone at the Fed with a microphone, plus the two other podiums whose
-    // remarks move a US index -- the feed grades all of them Low.
-    "Speaks", "Fed speakers", "Treasury (Note|Bond|Bill) Auction",
-  ].join("|"), "i")],
-  [3, new RegExp([
-    "Home Sales", "Building Permits", "Housing Starts", "House Price",
-    "Current Account", "Trade Balance", "Inventories", "Natural Gas Storage",
-    "Baker Hughes", "Mortgage", "Redbook", "Factory Orders", "Wholesale",
-  ].join("|"), "i")],
-];
-
-/** The journal's tier for one release, 1 (highest) to 3. */
-function tier(title, impact) {
-  for (const [rank, pattern] of TIERS) {
-    if (pattern.test(String(title))) return rank;
-  }
-  return grade(impact) === 0 ? 2 : 3;
-}
-
-/* The feed's verb for a speech, which is how a speaker's surname is found. */
-const SPEAKS = /\bspeaks\b/i;
-
-/* A central banker with a microphone: anyone at the Fed, speaking.
- * Matched on the feed's own titles, "FOMC Member Barkin Speaks" and "Fed Chair
- * Powell Speaks", which are the same kind of event, and on the listing ahead's
- * (`ahead.py`), which also writes "Fed Waller Speaks" and "Fed Governor Cook
- * Speaks". Applied only AFTER the country filter, so an MPC or SNB speaker never
- * reaches it.
- *
- * DELIBERATELY NARROW, in two directions. "FOMC Statement", "FOMC Press
- * Conference" and a rate decision do not match, and must not: those are the day's
- * main event, and folding one into a group captioned "speakers" would bury the
- * only release that reprices the whole curve. And a speaker who is not at the Fed
- * does not match either: "President Trump Speaks" merged into the group once and
- * captioned it "Fed speakers (Trump, +3)". Those rows keep their own chip. */
-const FED_SPEAKER = /\b(FOMC Member|Fed)\b.*\bspeaks\b/i;
-
-/* "FOMC Member Barkin Speaks" -> "Barkin". The surname is what a reader
- * recognises, and the feed's phrasing is stable enough to take the word before
- * the verb. Falls back to the whole title when it is phrased some other way,
- * which keeps an unfamiliar row readable instead of blank. */
-function speaker(title) {
-  const words = String(title).trim().split(/\s+/);
-  const at = words.findIndex((word) => SPEAKS.test(word));
-  return at > 0 ? words[at - 1] : String(title);
-}
-
-/** The releases to show for one session: `{shown, hidden}`.
- *
- * `shown` is chip-ready -- `{at, title, impact, tier, count}`, ranked by the
- * journal's own `tier` with the feed's grade and then the clock breaking ties, and
- * `count > 1` on a merged row. `hidden` is how many US releases the strip is not
- * showing, so the page can account for the rest rather than silently dropping it.
- */
-export function sessionEvents(events, options) {
-  const { country = SESSION_COUNTRY, chips = SESSION_CHIPS } = options || {};
-  const mine = (events || []).filter((event) => event.country === country);
-  const talks = mine.filter((event) => FED_SPEAKER.test(event.title));
-  const rest = mine.filter((event) => !FED_SPEAKER.test(event.title));
-  const chip = (event, title, count) => ({
-    at: event.at,
-    title: title == null ? event.title : title,
-    impact: event.impact,
-    tier: tier(event.title, event.impact),
-    count: count == null ? 1 : count,
-  });
-  const rows = rest.map((event) => chip(event));
-  if (talks.length === 1) {
-    /* One speaker is not a group, so the feed's own title stands verbatim: the
-       journal invents no wording it was not given. */
-    rows.push(chip(talks[0]));
-  } else if (talks.length > 1) {
-    const order = [...talks].sort((a, b) => String(a.at).localeCompare(String(b.at)));
-    /* The FIRST speaker names the group, and the group carries that speaker's
-       time, so the two halves of the chip describe one event. Which of four
-       regional presidents matters most is a judgement the feed does not carry:
-       the reference implementation's calendar says "Barkin" because a language
-       model chose him, and inventing that here would be this journal asserting
-       something it cannot know. */
-    const first = speaker(order[0].title);
-    /* The group takes the BEST of everything its members carry -- grade and tier
-       both. A Chair speaking at an inflation conference is not a Low because three
-       regional presidents spoke that morning, and it is not tier 2 either. */
-    const led = order.reduce(
-      (held, event) => (grade(event.impact) < grade(held.impact) ? event : held),
-      order[0],
-    );
-    const merged = chip(led, `Fed speakers (${first}, +${order.length - 1})`,
-      order.length);
-    merged.at = order[0].at;
-    merged.tier = Math.min(...order.map((event) => tier(event.title, event.impact)));
-    rows.push(merged);
-  }
-  rows.sort((a, b) => a.tier - b.tier
-    || grade(a.impact) - grade(b.impact)
-    || String(a.at).localeCompare(String(b.at)));
-  return { shown: rows.slice(0, chips), hidden: Math.max(0, rows.length - chips) };
-}
+const ROWS_PER_SIDE = 5;
 
 /* ---- scoring the rails, once the session has closed -------------------------
  *
@@ -269,7 +88,7 @@ export function sessionEvents(events, options) {
  * band was drawn from keeps the rails as the single definition of where they are.
  *
  * ONE HONEST LIMIT, AND IT IS IN THE DATA RATHER THAN HERE. The live tab reads the
- * CURRENT VIX against the prior close (see `serialize.odte_context_data`), and a
+ * CURRENT VIX against the prior close (see `odte.odte_context_data`), and a
  * daily bar history cannot reproduce an intraday reading -- the only settled VIX
  * available before a session opens is the previous session's close. So a score is
  * what the rails would have said drawn from the last settled readings, which is
@@ -284,64 +103,42 @@ export const SIGMA_LABEL = "1σ";
 
 /** How often each rail held, over sessions that have settled.
  *
- * Takes `{date, prev_close, vix, close}` per session -- the close the band was
- * drawn from, the VIX it was drawn at, and what the index actually did -- and
- * returns `{sessions, rails}`. `rails` is one row per rail, the 1σ first and the
- * fixed ladder after it, each `{label, tested, held, rate}`. `rails` is empty when
- * no session was usable, rather than a table of zeros claiming every rail failed.
- * `sessions` carries the per-day detail so the page can
- * show the misses rather than only the ratio: a rail that holds 65% of the time is
- * a different story depending on whether the third day is a near miss or a gap.
+ * Takes `{prev_close, vix, close}` per session (the close the band was drawn
+ * from, the VIX it was drawn at, and what the index actually did) and returns one
+ * row per rail, the 1σ first and the fixed ladder after it, each
+ * `{label, tested, held, rate}`: none when there is no session, rather than a
+ * table of zeros claiming every rail failed.
  *
- * A session the readings cannot support is SKIPPED rather than counted as a miss.
- * A missing VIX is an absence, and scoring it as a broken band would quietly make
- * every rail look worse than it is.
+ * Each session is one `odte.odte_scoring_data` found usable, by the rule each
+ * series has there, so every session is scored and no reading is checked again
+ * here: this module checks only what the reader types.
  */
 export function railScores(sessions) {
   const tally = new Map();
-  const scored = [];
-  for (const session of sessions || []) {
+  for (const session of sessions) {
     const move = expectedMove(session.prev_close, session.vix);
-    const from = parseNumber(session.prev_close);
-    const close = parseNumber(session.close);
-    if (!move || from == null || close == null || close <= 0) continue;
-    const points = Math.abs(close - from);
-    const pct = points / from * 100;
+    const pct = Math.abs(session.close - session.prev_close) / session.prev_close * 100;
     const rails = [
       { label: SIGMA_LABEL, pct: move.pct },
       ...RAIL_PCTS.map((rail) => ({ label: `${rail}%`, pct: rail })),
     ];
-    const held = {};
     for (const rail of rails) {
       /* Inclusive: a close that lands exactly ON the rail is inside it. The rail
          is where the move stops being expected, not where it starts. */
       const inside = pct <= rail.pct;
-      held[rail.label] = inside;
       const row = tally.get(rail.label)
         || { label: rail.label, tested: 0, held: 0 };
       row.tested += 1;
       if (inside) row.held += 1;
       tally.set(rail.label, row);
     }
-    scored.push({
-      date: session.date,
-      from,
-      close,
-      vix: parseNumber(session.vix),
-      points,
-      pct,
-      sigmaPct: move.pct,
-      held,
-    });
   }
   /* Every rail in the tally was tested by the session that put it there, so a
-     rate is always available: there is no "scored nothing" rail to guard against,
-     only an empty table when no session was usable. */
-  const rails = [...tally.values()].map((row) => ({
+     rate is always available: there is no "scored nothing" rail to guard against. */
+  return [...tally.values()].map((row) => ({
     ...row,
     rate: row.held / row.tested,
   }));
-  return { sessions: scored, rails };
 }
 
 /** A finite number from a typed string, or null. Never NaN, which is the value a
@@ -364,14 +161,18 @@ export function parseNumber(text) {
  * dropped, so "7,706.03" and "7.706,03" read alike, typed or pasted. The first
  * separator left is the point; any after it are dropped.
  *
- * `key` names the field. In a level field (any key but "vix") a whole number
- * grouped in threes, "7,780" or "1,234,567", is that number: an index level is
- * above 1000, so 7.78 is never what it means, while "7780.125" keeps its point.
- * A VIX is never quoted in thousands, so there "18.250" stays 18.25.
+ * `grouped` is the field's to choose, and it has no default. In an index level
+ * (`grouped: true`) a whole number grouped in threes, "7,780" or "1,234,567", is
+ * that number: a level is above 1000, so 7.78 is never what it means, while
+ * "7780.125" keeps its point. A VIX (`grouped: false`) is never quoted in
+ * thousands, so there "18.250" stays 18.25.
+ *
+ * @param {string|null} text
+ * @param {{grouped: boolean}} mode
  */
-export function sanitizeLevel(text, key) {
+export function sanitizeLevel(text, { grouped }) {
   const kept = String(text ?? "").replace(/[^\d.,]/g, "");
-  if (key !== "vix" && /^\d{1,3}([.,])\d{3}(?:\1\d{3})*$/.test(kept)) {
+  if (grouped && /^\d{1,3}([.,])\d{3}(?:\1\d{3})*$/.test(kept)) {
     return kept.replace(/[.,]/g, "");
   }
   const cleaned = kept.replace(/[.,](?=\d{3}[.,])/g, "").replace(/,/g, ".");
@@ -386,8 +187,8 @@ export function sanitizeLevel(text, key) {
  * A level exactly between two strikes resolves AWAY from the money: up for a
  * "call", down for a "put", the further of the two contracts a seller could
  * mean. `Math.round` alone sends every half up, which is away from the money for
- * a call and toward it for a put, so the two sides of one ladder broke ties in
- * opposite directions. Any other `side` rounds a tie up, as a call does.
+ * a call and toward it for a put, so the two sides of one ladder would break ties
+ * in opposite directions. Any other `side` rounds a tie up, as a call does.
  */
 export function strikeNear(level, side) {
   const value = parseNumber(level);
@@ -442,7 +243,6 @@ function rowAt(close, exact, base, side) {
 function dedupe(rows) {
   const best = new Map();
   for (const row of rows) {
-    if (row.strike == null) continue;
     const held = best.get(row.strike);
     if (!held || beats(row, held)) best.set(row.strike, row);
   }
@@ -480,10 +280,9 @@ function shown(rows, showAll) {
  * `hidden` counts the rows a fuller view would add, so the page can label the
  * toggle honestly rather than always offering more.
  */
-export function ladderRows(spx, vix, options) {
+export function ladderRows(spx, vix, { showAll, desc }) {
   const read = readings(spx, vix);
   if (!read) return { rows: [], hidden: 0 };
-  const { showAll = false, desc = false } = options || {};
   const { close } = read;
   const rails = [
     { pct: read.vix / VIX_DIVISOR, base: true },
@@ -518,7 +317,7 @@ export function ladderRows(spx, vix, options) {
  * `pad` ("call" or "put") names the pad the level was typed into. The strike is
  * rounded by ITS side, as the ladder's line is (`scratchLines`), so an
  * in-the-money level exactly between two strikes names the same one in both
- * places. Without it the side is inferred from where the level sits.
+ * places.
  */
 export function scratchRead(spx, level, pad) {
   const close = parseNumber(spx);
@@ -529,9 +328,38 @@ export function scratchRead(spx, level, pad) {
     level: entry,
     points,
     pct: points / close * 100,
-    strike: strikeNear(entry, pad || (entry < close ? "put" : "call")),
+    strike: strikeNear(entry, pad),
     side: entry > close ? "above" : entry < close ? "below" : "at",
   };
+}
+
+/** A scratch pad's three figures for `zs` (a `scratchRead`, or null), as
+ * `[label, text]` pairs: how far out the level is in points, the same distance as
+ * a percentage (which is what compares to the expected move), and the listed
+ * contract it is. A dash in each when there is no read. The 0DTE tab and the
+ * Broker Companion both print these, so the window floated over a broker's
+ * ticket cannot disagree with the tab it was opened from. */
+export function padReads(zs) {
+  return [
+    ["Points from SPX", zs ? level(zs.points) : "—"],
+    ["Percent from SPX", zs ? pct(zs.pct, 2) : "—"],
+    [`Closest $${STRIKE_STEP} strike`, zs ? level(zs.strike, 0) : "—"],
+  ];
+}
+
+/** The Broker Companion's whole vocabulary: three levels and the theme it is drawn
+ * in, under the same four keys in the window's hash (which the tab opens it with,
+ * and the window then keeps itself) and in every message the tab posts into it. */
+export const COMPANION_KEYS = ["spx", "call", "put", "theme"];
+
+/** The companion's hash for `levels`, keyed by `COMPANION_KEYS`. An empty level
+ * and the default theme stay out, as every default stays out of the page's own. */
+export function companionHash(levels, defaultTheme) {
+  const hs = new URLSearchParams();
+  for (const key of COMPANION_KEYS) {
+    if (levels[key] && !(key === "theme" && levels[key] === defaultTheme)) hs.set(key, levels[key]);
+  }
+  return hs.toString();
 }
 
 /** Where a sold level falls in the ladder, as a decoration per row.
@@ -549,10 +377,9 @@ export function scratchRead(spx, level, pad) {
  * nearest call.
  */
 export function scratchLines(rows, callLevel, putLevel) {
-  const list = rows || [];
-  const lines = list.map(() => ({ call: "", put: "" }));
+  const lines = rows.map(() => ({ call: "", put: "" }));
   for (const [side, level] of [["call", callLevel], ["put", putLevel]]) {
-    const mark = edgeFor(list, side, level);
+    const mark = edgeFor(rows, side, level);
     if (mark) lines[mark.index][side] = mark.edge;
   }
   return lines;

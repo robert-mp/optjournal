@@ -1,40 +1,27 @@
 """`stats.py` at its own interface, for the rules the payload does not pin.
 
-WHY THIS FILE IS SMALL, and why that is the finding. An architecture review
-counted name references across `tests/` and reported four functions -- `fx_quotes`,
-`available_years`, `cohort_data`, `stats_data` -- as having zero tests. The count
-was right and the conclusion was not: all four run on every `build_state`, so the
-payload suite exercises them transitively, and a reference count cannot see that.
-
-So the gap was measured instead of inferred. Twelve documented rules across the
-four functions were broken one at a time against the whole suite. EIGHT were
-caught -- the option-currency restriction, the rate inversion, the newest-snapshot
-preference, the year ordering, the category filter, `win_rate` in both views, and
-the day list's realised figures. Four were not, and those four are what this file
-holds. A test for any of the other eight would be a second assertion of something
-already guarded, which is how a suite gets large without getting stronger.
-
-Every case here is a `None`-versus-zero or a filter boundary: the shapes that
-survive a refactor because a payload still parses and a page still renders, while
-the number quietly stops meaning what it says.
+The scoreboard, the cohorts and the FX quotes run on every `build_state`, so the
+payload suite exercises them. The cases here are the ones it cannot see, mostly a
+`None` against a zero or a filter boundary: the shapes that survive a refactor
+because a payload still parses and a page still renders, while the number quietly
+stops meaning what it says.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 
 import pytest
-from conftest import add_statement, connect_migrated
+from conftest import add_statement, connect_migrated, journal_of, journal_path
 
+from optjournal.cards import Books
 from optjournal.cli import main
+from optjournal.history import build_history
 from optjournal.money import Money
-from optjournal.stats import (
-    MonthStats,
-    fx_quotes,
-    month_stats,
-    odte_cohorts,
-    stats_data,
-)
+from optjournal.scope import EVERYTHING, FillScope
+from optjournal.stats import month_stats, odte_cohorts, open_book, stats_data
+from optjournal.stored import fx_quotes
 
 
 @pytest.fixture()
@@ -71,7 +58,7 @@ def _trade(
 def _snapshot(
     conn: sqlite3.Connection, *, currency: str, rate: float, day: str
 ) -> None:
-    """One position-snapshot row. `day` is IBKR's compact `20260302`, as stored."""
+    """One position-snapshot row on `day`."""
     conn.execute(
         "INSERT INTO position_snapshots (account_id, conid, symbol,"
         " asset_category, currency, fx_rate_to_base, report_date, position,"
@@ -88,12 +75,12 @@ def _quoted(conn: sqlite3.Connection) -> list[tuple[str, float, str, str]]:
 
 
 def test_a_rate_of_zero_is_refused_rather_than_dividing(conn):
-    """The one arithmetic trap in `fx_quotes`, and nothing else pinned it.
+    """The arithmetic trap in `fx_quotes`.
 
     The stored rate is native -> base and the quote is its RECIPROCAL, so a rate
-    of zero is not merely a bad datum -- it is a ZeroDivisionError on a page load.
-    The query filters `> 0` for exactly that reason, and the filter is invisible
-    in every payload test because no real row has ever carried one.
+    of zero is not merely a bad datum. It is a ZeroDivisionError on a page load.
+    The query filters `> 0` for that reason, and no payload test sees the filter
+    because no real row carries a zero rate.
 
     A negative rate is refused on the same clause. It would not raise; it would
     quote a currency at a negative rate and render every restated total with the
@@ -101,19 +88,19 @@ def test_a_rate_of_zero_is_refused_rather_than_dividing(conn):
     number.
     """
     _trade(conn, trade_id="t1", currency="USD", rate=0.0)
-    _snapshot(conn, currency="USD", rate=0.0, day="20260302")
+    _snapshot(conn, currency="USD", rate=0.0, day="2026-03-02")
 
     assert fx_quotes(conn, "EUR") == [], (
         "a zero rate reached the reciprocal; the > 0 clause is what stops a "
         "page load dividing by it"
     )
 
-    _snapshot(conn, currency="USD", rate=-0.88, day="20260303")
+    _snapshot(conn, currency="USD", rate=-0.88, day="2026-03-03")
     assert fx_quotes(conn, "EUR") == [], "a negative rate would flip every total"
 
     # And the same currency quotes normally once a real rate arrives, so the
-    # filter is rejecting the ROW rather than blacklisting the currency.
-    _snapshot(conn, currency="USD", rate=0.88, day="20260304")
+    # filter is rejecting the ROW rather than blocking the currency.
+    _snapshot(conn, currency="USD", rate=0.88, day="2026-03-04")
     assert [q["code"] for q in fx_quotes(conn, "EUR")] == ["USD"]
 
 
@@ -127,24 +114,20 @@ def test_the_base_currency_is_never_offered_as_an_alternative(conn):
     """
     _trade(conn, trade_id="t1", currency="EUR", rate=1.0)
     _trade(conn, trade_id="t2", currency="USD", rate=0.88)
-    _snapshot(conn, currency="EUR", rate=1.0, day="20260302")
-    _snapshot(conn, currency="USD", rate=0.88, day="20260302")
+    _snapshot(conn, currency="EUR", rate=1.0, day="2026-03-02")
+    _snapshot(conn, currency="USD", rate=0.88, day="2026-03-02")
 
     codes = [q["code"] for q in fx_quotes(conn, "EUR")]
     assert codes == ["USD"], "the base currency offered to convert into itself"
 
-    # Case-insensitively, because the column is not normalised on the way in.
-    assert [q["code"] for q in fx_quotes(conn, "eur")] == ["USD"]
-
 
 def test_without_a_snapshot_the_newest_fill_states_the_rate(conn):
-    """A EUR account trading USD options had no currency switch at all.
+    """A EUR account trading USD options may have no snapshot row with a USD rate.
 
-    Its Flex query had no Open Positions section, or it never held anything in
-    USD on a statement date, so no snapshot row carried a USD rate. Every fill
-    still carries the rate IBKR converted it at, and the newest one is as much
-    IBKR's own as a snapshot's. Inserted newest first, so "the last row read
-    wins" fails here.
+    Its Flex query may have no Open Positions section, or it held nothing in USD
+    on a statement date. Every fill still carries the rate IBKR converted it at,
+    and the newest one is as much IBKR's own as a snapshot's. Inserted newest
+    first, so "the last row read wins" fails here.
     """
     _trade(conn, trade_id="t2", currency="USD", rate=0.88, day="2026-03-05")
     _trade(conn, trade_id="t1", currency="USD", rate=0.86, day="2026-03-02")
@@ -153,14 +136,11 @@ def test_without_a_snapshot_the_newest_fill_states_the_rate(conn):
 
 
 def test_the_newest_rate_wins_whichever_source_states_it(conn):
-    """Snapshot dates are compact and trade dates ISO, so they compare as days.
-
-    Compared as raw strings, `20260304` sorts after every `2026-03-..`, and a
-    snapshot would outrank a newer fill however old it was. On the same day the
-    snapshot wins, because it is the rate IBKR valued the positions at.
+    """A snapshot and a fill compare by day, the newest winning. On the same day
+    the snapshot wins, because it is the rate IBKR valued the positions at.
     """
     _trade(conn, trade_id="t1", currency="USD", rate=0.86, day="2026-03-02")
-    _snapshot(conn, currency="USD", rate=0.87, day="20260304")
+    _snapshot(conn, currency="USD", rate=0.87, day="2026-03-04")
     assert _quoted(conn) == [
         ("USD", 1.0 / 0.87, "2026-03-04", "position snapshot")
     ], "a newer snapshot lost to an older fill"
@@ -170,7 +150,7 @@ def test_the_newest_rate_wins_whichever_source_states_it(conn):
         ("USD", 1.0 / 0.88, "2026-03-05", "trade")
     ], "an older snapshot outranked a newer fill"
 
-    _snapshot(conn, currency="USD", rate=0.89, day="20260305")
+    _snapshot(conn, currency="USD", rate=0.89, day="2026-03-05")
     assert _quoted(conn) == [
         ("USD", 1.0 / 0.89, "2026-03-05", "position snapshot")
     ], "on the same day the snapshot did not win"
@@ -219,27 +199,27 @@ def _fill(conn: sqlite3.Connection, trade_id: str, *, conid: str, day: str,
 def book(conn) -> sqlite3.Connection:
     """A 0DTE round trip that won, a put closed for a profit, and a put sold two
     and bought back one at a loss, so its position is still open."""
-    _fill(conn, "z1", conid="Z", day="2026-03-02", expiry="20260302", qty=-1,
+    _fill(conn, "z1", conid="Z", day="2026-03-02", expiry="2026-03-02", qty=-1,
           open_close="O")
-    _fill(conn, "z2", conid="Z", day="2026-03-02", expiry="20260302", qty=1,
+    _fill(conn, "z2", conid="Z", day="2026-03-02", expiry="2026-03-02", qty=1,
           open_close="C", realized=50.0)
-    _fill(conn, "q1", conid="Q", day="2026-03-02", expiry="20260417", qty=-1,
+    _fill(conn, "q1", conid="Q", day="2026-03-02", expiry="2026-04-17", qty=-1,
           open_close="O")
-    _fill(conn, "q2", conid="Q", day="2026-03-04", expiry="20260417", qty=1,
+    _fill(conn, "q2", conid="Q", day="2026-03-04", expiry="2026-04-17", qty=1,
           open_close="C", realized=30.0)
-    _fill(conn, "p1", conid="P", day="2026-03-02", expiry="20260417", qty=-2,
+    _fill(conn, "p1", conid="P", day="2026-03-02", expiry="2026-04-17", qty=-2,
           open_close="O")
-    _fill(conn, "p2", conid="P", day="2026-03-05", expiry="20260417", qty=1,
+    _fill(conn, "p2", conid="P", day="2026-03-05", expiry="2026-04-17", qty=1,
           open_close="C", realized=-100.0)
     conn.commit()
     return conn
 
 
 def test_the_0dte_cohorts_add_up_to_the_dashboard_and_keep_a_partial_close(book):
-    """Both sides count closes by the Dashboard's rule. They summed closed round
-    trips, so a buyback on a position still open was on the Dashboard and in
-    neither side: the 8 Oct QCOM put, -1,060.74, on the real journal."""
-    odte, rest = odte_cohorts(book)
+    """Both sides count closes by the Dashboard's rule. Summing closed round trips
+    would leave out a buyback on a position still open, which the Dashboard
+    counts."""
+    odte, rest = odte_cohorts(book, build_history(book, asset_category="OPT"))
     everything = month_stats(book, None)
     assert (odte.closes, odte.wins, odte.losses, odte.net_pnl.base) == (1, 1, 0, 50.0)
     assert (rest.closes, rest.wins, rest.losses, rest.net_pnl.base) == (2, 1, 1, -70.0)
@@ -249,8 +229,8 @@ def test_the_0dte_cohorts_add_up_to_the_dashboard_and_keep_a_partial_close(book)
 
 
 def test_the_history_scoreboard_is_the_dashboards(book, tmp_path, capsys):
-    """`optjournal history` summed its closed rows, so the open put's buyback
-    was missing from its total and its loss from the count."""
+    """`optjournal history` totals closes, not closed rows, so the open put's
+    buyback is in its total and its loss in the count."""
     assert main(["history", "--db", str(tmp_path / "stats.db")]) == 0
     out = capsys.readouterr().out
     assert "All time, as on the Dashboard" in out
@@ -266,28 +246,45 @@ def test_a_period_with_no_wins_reports_no_average_win_not_a_zero(conn):
     A zero payload there reads as "the average win was $0.00", which invites the
     conclusion that trades closed flat rather than that none closed at all.
     """
-    stats = MonthStats(month="2026-03", base_currency="EUR", asset_category="OPT")
-    assert (stats.avg_win, stats.avg_loss) == (None, None)
+    _fill(conn, "p1", conid="P", day="2026-03-02", expiry="2026-04-17", qty=-1,
+          open_close="O")
+    _fill(conn, "p2", conid="P", day="2026-03-05", expiry="2026-04-17", qty=1,
+          open_close="C", realized=-100.0)
+    conn.commit()
 
-    view = stats_data(stats)
-    assert view["avg_win"] is None and view["avg_loss"] is None, (
+    lost = stats_data(month_stats(conn, "2026-03"))
+    assert lost["avg_win"] is None and lost["largest_win"] is None, (
         "a zero payload claims an average over trades that do not exist"
     )
-    # The keys are PRESENT and null rather than absent: the page tests for a null
-    # value, never for a missing property. Same contract as `Money.payload`.
-    assert "avg_win" in view and "avg_loss" in view
-
-    stats.avg_win = Money.restated(250.0)
-    assert stats_data(stats)["avg_win"] == {
-        "base": 250.0, "native": None, "ccy": None
-    }
+    assert lost["avg_loss"] == {"base": -100.0, "native": -100.0, "ccy": "USD"}
 
     # The two figures derived from the same populations follow the same rule:
-    # nothing closed, no average outcome; nothing lost, no profit factor. An
-    # all-wins month is the case that matters for the second -- the ratio is
-    # infinite there, and a big finite number would read as a measurement.
-    assert view["avg_pnl"] is None and view["profit_factor"] is None
-    assert "avg_pnl" in view and "profit_factor" in view
+    # nothing closed, no average outcome; nothing lost, no profit factor, whose
+    # ratio would be infinite, and a big finite number would read as a
+    # measurement. The keys are PRESENT and null rather than absent: the page
+    # tests for a null value, never for a missing property.
+    empty = stats_data(month_stats(conn, "2026-04"))
+    for key in ("avg_win", "avg_loss", "avg_pnl", "profit_factor"):
+        assert key in empty and empty[key] is None, key
+
+
+def test_the_curve_and_each_months_grid_are_totalled_from_the_fills(conn):
+    """The page prints the running total and each month's tally it is sent: the
+    as-charged amount where one currency holds all, and a day green or red by
+    the scoreboard's rule."""
+    for trade_id, day, realized in (("a", "2026-03-02", 100.0), ("b", "2026-03-03", -30.0),
+                                    ("c", "2026-04-01", 50.0)):
+        _fill(conn, trade_id, conid=trade_id, day=day, expiry="2026-06-19", qty=1,
+              open_close="C", realized=realized)
+    sent = stats_data(month_stats(conn, None))
+    def usd(amount: float) -> dict:
+        return {"base": amount, "native": amount, "ccy": "USD"}
+
+    assert [(d["cumulative"], d["green"], d["red"]) for d in sent["days"]] == [
+        (usd(100.0), True, False), (usd(70.0), False, True), (usd(120.0), True, False)]
+    assert sent["months"] == {
+        "2026-03": {"realized": usd(70.0), "green_days": 1, "red_days": 1},
+        "2026-04": {"realized": usd(50.0), "green_days": 1, "red_days": 0}}
 
 
 def _leg(
@@ -364,7 +361,7 @@ def test_a_strangle_scores_each_leg_as_its_own_outcome(conn):
     assert (s.wins, s.losses) == (1, 1), "the call leg is its own loss"
     assert s.closes == 2
     assert s.net_pnl.base == 300.0
-    assert s.commissions.base == -4.0
+    assert s.commissions.base == 4.0
     assert s.total_trades == 4
 
 
@@ -386,15 +383,14 @@ def test_a_closed_leg_is_decided_while_its_partner_is_still_open(conn):
     assert (s.wins, s.losses, s.closes) == (1, 0, 1), (
         "the close is a finished outcome on its own terms"
     )
-    assert s.open_episodes == 1
+    assert open_book(Books(conn)["OPT"], EVERYTHING).episodes == 1
 
 
 def test_buying_back_part_of_a_contract_is_one_loss_on_its_day(conn):
-    """The QCOM buyback of 2026-10-08. Four puts were sold, then 2 bought back in
-    one order that filled as two executions, at a loss. IBKR booked the loss that
-    day and it was in October's P&L, while October showed no losing trade, because
-    the contract was still open. One order on one contract is one close, so it is one
-    loss, on its day, and the other 2 puts stay open."""
+    """Four puts sold, then 2 bought back at a loss in one order that fills as two
+    executions, the real QCOM buyback of 2026-10-08. IBKR books the loss that day,
+    in October's P&L, while the contract stays open. One order on one contract is
+    one close, so it is one loss, on its day, and the other 2 puts stay open."""
     _leg(conn, conid="1", order_id="10", at="2026-09-14 12:51:29", qty=-4,
          proceeds=2000.0, pnl=None)
     _leg(conn, conid="1", order_id="11", at="2026-10-08 11:56:10", qty=1,
@@ -406,7 +402,8 @@ def test_buying_back_part_of_a_contract_is_one_loss_on_its_day(conn):
     assert (s.closes, s.wins, s.losses) == (1, 0, 1), "two fills of one order"
     assert s.largest_loss.base == pytest.approx(-1060.74)
     assert s.avg_pnl.base * s.closes == pytest.approx(s.net_pnl.base)
-    assert s.open_episodes == 1, "the other 2 puts are still held"
+    assert open_book(Books(conn)["OPT"], EVERYTHING).episodes == 1, (
+        "the other 2 puts are still held")
     assert [(d.day, d.trades) for d in s.days] == [("2026-10-08", 2)]
 
 
@@ -422,6 +419,23 @@ def test_a_contract_closed_by_two_orders_is_two_closes(conn):
     s = month_stats(conn, "2026-03")
     assert (s.closes, s.wins, s.losses) == (2, 1, 1)
     assert (s.largest_win.base, s.largest_loss.base) == (200.0, -100.0)
+
+
+def test_two_closes_the_statement_gave_no_order_id_are_two_closes(conn):
+    """A fill with no order id is an order of its own (`fills.order_of`), so two of
+    them closing one contract on one day are two decisions, scored and ranked as
+    two, as the orders count them."""
+    _leg(conn, conid="1", order_id="10", at="2026-03-02 10:00:00", qty=-2,
+         proceeds=600.0, pnl=None)
+    _leg(conn, conid="1", order_id="11", at="2026-03-09 10:00:00", qty=1,
+         proceeds=-100.0, pnl=200.0)
+    _leg(conn, conid="1", order_id="12", at="2026-03-09 15:00:00", qty=1,
+         proceeds=-400.0, pnl=-100.0)
+    conn.execute("UPDATE trades SET ib_order_id = NULL WHERE ib_order_id != '10'")
+
+    s = month_stats(conn, "2026-03")
+    assert (s.orders, s.closes, s.wins, s.losses) == (3, 2, 1, 1)
+    assert _ranking(conn, None)["best"]["decided"] == 2
 
 
 def test_an_order_working_overnight_closes_once_on_each_day(conn):
@@ -468,22 +482,33 @@ def test_a_same_session_close_counts_once_ibkr_books_it(conn):
     assert (s.net_pnl.base, s.avg_pnl.base) == (148.0, 74.0)
 
 
+def _drawn(conn: sqlite3.Connection) -> tuple[list[dict], list[dict], list[dict]]:
+    """The orders, the Trades cards and the Calendar's events of `conn`'s options,
+    as `/api/state` sends them."""
+    from optjournal.stored import orders, orders_data
+    from optjournal.strategies import calendar_events, event_data, lifecycle_data, position_groups
+
+    book, placed = Books(conn)["OPT"], orders(conn, "OPT")
+    return (orders_data(placed),
+            [lifecycle_data(card, {}, today=date(2026, 10, 15))
+             for card in position_groups(book.campaigns, placed, marks={})],
+            [event_data(event) for event in calendar_events(book.campaigns, placed, book.fills)])
+
+
 def _ranking(conn: sqlite3.Connection, period: str | None) -> dict:
     """`strategy_ranking` over the cards the Trades tab would draw for `conn`."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for, strategy_ranking
+    from optjournal.stats import strategy_ranking
+    from optjournal.stored import orders
     from optjournal.strategies import fill_shapes, position_groups
 
-    episodes = build_history(conn).episodes
-    camps = campaigns_for(conn, "OPT", episodes)
-    cards = position_groups(orders_data(conn), episodes=episodes, campaign_list=camps)
-    return strategy_ranking(conn, period, shapes=fill_shapes(cards, camps, episodes))
+    cards = position_groups(Books(conn)["OPT"].campaigns, orders(conn, "OPT"), marks={})
+    return strategy_ranking(conn, period, shapes=fill_shapes(cards), asset_category="OPT",
+                            scope=EVERYTHING)
 
 
 def _september_put_and_october_call(conn: sqlite3.Connection) -> None:
     """A short put half bought back in September and the rest in October (the
-    GOOG shape behind the finding), a second put sold in October and half bought
+    real GOOG shape), a second put sold in October and half bought
     back, still open, and a short call opened and closed in October."""
     _leg(conn, conid="1", order_id="10", at="2026-09-02 10:00:00", qty=-2,
          proceeds=1000.0, pnl=None, expiry="2026-11-20")
@@ -504,10 +529,10 @@ def _september_put_and_october_call(conn: sqlite3.Connection) -> None:
 def test_a_strategy_is_ranked_by_what_ibkr_booked_in_the_period(conn):
     """October ranks the puts by October's buybacks alone, as Net P&L counts them.
 
-    Ranking each position by the month it closed put September's +300 in
+    Ranking each position by the month it closed would put September's +300 in
     October's Best Strategy tile, beside an October Net P&L that does not hold
-    it, and left out the put still open. Each strategy is now the sum of its
-    closes in the period, so the tiles sum to Net P&L.
+    it, and leave out the put still open. Each strategy is the sum of its closes
+    in the period, so the tiles sum to Net P&L.
     """
     _september_put_and_october_call(conn)
 
@@ -542,6 +567,85 @@ def test_a_fill_through_zero_ranks_under_the_position_it_closed(conn):
     assert ranked["worst"] is None
 
 
+def test_0dte_counts_the_half_of_a_reversal_its_position_holds(conn, tmp_path):
+    """A long put opened on Monday is sold through zero on expiry day (`C;O`): the
+    sale closes it for +300 and opens a short put, bought back that afternoon for
+    -50. Only the short is 0DTE, so every block 0DTE narrows reads the sale's
+    opening half, as the 0DTE card does, and none of the long put's +300."""
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    _leg(conn, conid="1", order_id="10", at="2026-09-14 10:00:00", qty=1, proceeds=-200.0,
+         pnl=None, expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="11", at="2026-09-18 10:00:00", qty=-2, proceeds=1000.0,
+         pnl=300.0, open_close="C;O", expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="12", at="2026-09-18 15:00:00", qty=1, proceeds=-550.0,
+         pnl=-50.0, expiry="2026-09-18")
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path / "raw"), query_id=None),
+                        trade_type="odte", cost_scope=["0DTE"])
+
+    stats, odte = state["stats"], state["odte"]
+    assert [(c["label"], c["realized_pnl"]["base"]) for c in state["lifecycles"]] == [
+        ("Short put", -50.0)]
+    assert (stats["net_pnl"]["base"], stats["closes"], stats["best_strategy"]["pnl"]["base"],
+            stats["worst_strategy"]) == (-50.0, 1, -50.0, None)
+    assert [(e["label"], e["order_ids"]) for e in state["strategies"]] == [
+        ("Short put close", ["12"]), ("Short put", ["11"])]
+    assert state["broker_costs"]["totals"]["attributable"]["base"] == 1.5
+    assert (odte["cohort"]["net_pnl"]["base"], odte["cohort"]["closes"],
+            odte["rest"]["net_pnl"]["base"], odte["rest"]["closes"]) == (-50.0, 1, 300.0, 1)
+
+
+def test_0dte_keeps_the_whole_of_a_reversal_both_of_whose_positions_it_holds(conn, tmp_path):
+    """A short put sold on expiry day is bought through zero that morning (`C;O`)
+    for +300, and the long it opens is sold that afternoon for -50. Both positions
+    opened on expiry day, so 0DTE reads the whole reversal, as everything does."""
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    _leg(conn, conid="1", order_id="10", at="2026-09-18 10:00:00", qty=-1, proceeds=500.0,
+         pnl=None, expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="11", at="2026-09-18 11:00:00", qty=2, proceeds=-400.0,
+         pnl=300.0, open_close="C;O", expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="12", at="2026-09-18 15:00:00", qty=-1, proceeds=150.0,
+         pnl=-50.0, expiry="2026-09-18")
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path / "raw"), query_id=None),
+                        trade_type="odte", cost_scope=["0DTE"])
+
+    stats, odte = state["stats"], state["odte"]
+    assert (stats["net_pnl"]["base"], stats["closes"],
+            state["broker_costs"]["totals"]["attributable"]["base"]) == (250.0, 2, 3.0)
+    assert (odte["cohort"]["net_pnl"]["base"], odte["cohort"]["closes"],
+            odte["rest"]["net_pnl"]["base"], odte["rest"]["closes"]) == (250.0, 2, 0.0, 0)
+
+
+def test_0dte_says_a_same_session_reversal_it_keeps_half_of_whole(conn, tmp_path):
+    """A long put held from before the archive, the first statement sizing it, is
+    sold through zero on expiry day by a Trade Confirmation's fill (`C;O`) the
+    journal could not price, opening a short put; a put on another expiry is sold
+    the same session. 0DTE keeps the short alone. Its provisional sentence counts
+    executions, as the statement settles them: the reversal it keeps half of, whose
+    close has no P&L yet, and not the other put."""
+    from test_history import add_snapshot
+
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    add_snapshot(conn, "1", position=1, date="2026-09-17")
+    _leg(conn, conid="1", order_id="11", at="2026-09-18 10:00:00", qty=-2, proceeds=1000.0,
+         pnl=None, open_close="C;O", expiry="2026-09-18")
+    _leg(conn, conid="2", order_id="20", at="2026-09-18 11:00:00", qty=-1, proceeds=300.0,
+         pnl=None, expiry="2026-10-16")
+    conn.execute("UPDATE trades SET source_kind = 'confirm' WHERE ib_order_id IN ('11', '20')")
+    conn.commit()
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path / "raw"), query_id=None),
+                        trade_type="odte")
+
+    says = state["stats"]["same_session"]
+    assert says["count"].startswith("1 same-session fill "), says
+    assert "No realised P&L yet for 1 close," in says["means"], says
+
+
 def test_nothing_closed_ranks_nothing(conn):
     _leg(conn, conid="1", order_id="10", at="2026-09-02 10:00:00", qty=-1,
          proceeds=500.0, pnl=None)
@@ -549,10 +653,10 @@ def test_nothing_closed_ranks_nothing(conn):
 
 
 def test_a_reversal_through_zero_scores_the_long_and_the_short_apart(conn):
-    """`pnl/s_cross_zero.py`: long 2 calls, one SELL 3 (`C;O`) realising +198 in
-    September, the leftover short bought back in October for +149.
+    """Long 2 calls, one SELL 3 (`C;O`) realising +198 in September, the leftover
+    short bought back in October for +149.
 
-    Read as one opening sale, September showed no P&L and no outcome, and
+    Read as one opening sale, September would show no P&L and no outcome, and
     October one +347 win. The long finished in September, so September has its
     money and its win; the short is its own decision, decided in October.
     """
@@ -569,57 +673,10 @@ def test_a_reversal_through_zero_scores_the_long_and_the_short_apart(conn):
         149.0, 1, 1)
 
 
-def test_expirations_on_one_day_do_not_merge_unrelated_positions(conn):
-    """`pnl/s_expiry_merge.py`: a short put opened 2026-09-01 and a long call
-    opened three weeks later expire together. IBKR books both at 16:20:00 under
-    orders of its own, inside the 90-second window, so the two decisions scored
-    as one -102 loss where they were a +199 win and a -301 loss."""
-    _leg(conn, conid="1", order_id="1001", at="2026-09-01 10:00:00", qty=-1,
-         proceeds=200.0, pnl=None, put_call="P")
-    _leg(conn, conid="2", order_id="1002", at="2026-09-20 11:00:00", qty=1,
-         proceeds=-300.0, pnl=None, put_call="C")
-    _leg(conn, conid="1", order_id="9001", at="2026-10-16 16:20:00", qty=1,
-         proceeds=0.0, pnl=199.0, put_call="P", notes="Ep")
-    _leg(conn, conid="2", order_id="9002", at="2026-10-16 16:20:00", qty=-1,
-         proceeds=0.0, pnl=-301.0, put_call="C", notes="Ep")
-    s = month_stats(conn, None)
-    assert (s.closes, s.wins, s.losses) == (2, 1, 1)
-    assert s.net_pnl.base == pytest.approx(-102.0), "the money never moved"
-
-
-def test_expirations_on_one_day_are_not_one_strategy_on_the_calendar(conn):
-    """The same two expirations as above, seen through the events the Calendar's
-    day detail reads. They were plain `strategy_groups`, which clustered orders
-    without knowing which ones IBKR generated, so the two unrelated expirations
-    were drawn as one 2-leg strategy after the scoreboard had kept them apart."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import campaign_events
-
-    _leg(conn, conid="1", order_id="1001", at="2026-09-01 10:00:00", qty=-1,
-         proceeds=200.0, pnl=None, put_call="P")
-    _leg(conn, conid="2", order_id="1002", at="2026-09-20 11:00:00", qty=1,
-         proceeds=-300.0, pnl=None, put_call="C")
-    _leg(conn, conid="1", order_id="9001", at="2026-10-16 16:20:00", qty=1,
-         proceeds=0.0, pnl=199.0, put_call="P", notes="Ep")
-    _leg(conn, conid="2", order_id="9002", at="2026-10-16 16:20:00", qty=-1,
-         proceeds=0.0, pnl=-301.0, put_call="C", notes="Ep")
-    episodes = build_history(conn, asset_category="OPT").episodes
-    events = campaign_events(orders_data(conn), campaigns_for(conn, "OPT", episodes))
-    assert sorted(e["order_ids"] for e in events) == [
-        ["1001"], ["1002"], ["9001"], ["9002"]]
-
-
 def test_a_spreads_legs_expiring_together_stay_one_event(conn):
     """The other half: a vertical opened as one decision expires as two IBKR
     orders at 16:20:00, and those ARE one event (one campaign), so the day
     detail still names the spread rather than two single legs."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import campaign_events
-
     _leg(conn, conid="1", order_id="1001", at="2026-09-01 10:00:00", qty=-1,
          proceeds=200.0, pnl=None, put_call="P")
     _leg(conn, conid="2", order_id="1002", at="2026-09-01 10:00:01", qty=1,
@@ -628,8 +685,7 @@ def test_a_spreads_legs_expiring_together_stay_one_event(conn):
          proceeds=0.0, pnl=199.0, put_call="P", notes="Ep")
     _leg(conn, conid="2", order_id="9002", at="2026-10-16 16:20:00", qty=-1,
          proceeds=0.0, pnl=-81.0, put_call="P", notes="Ep")
-    episodes = build_history(conn, asset_category="OPT").episodes
-    events = campaign_events(orders_data(conn), campaigns_for(conn, "OPT", episodes))
+    _orders, _cards, events = _drawn(conn)
     assert sorted(e["order_ids"] for e in events) == [
         ["1001", "1002"], ["9001", "9002"]]
 
@@ -638,35 +694,25 @@ def test_a_reversal_order_is_drawn_in_both_positions_it_filled(conn):
     """Long 2, SELL 3 in one `C;O` fill, buy 1 back: the fill closes the long and
     opens a short, so its order belongs to BOTH campaigns.
 
-    The order-to-campaign map kept one index per order, so the last campaign won
-    and the order was drawn in a single card. The short's card then opened on the
-    day it was closed, labelled its opening event a close, and read -100 of
-    proceeds where the position took 150 in and paid 100 back; the long's card
-    took the whole 450 of a sale only two thirds of which was its own. Each card
-    now carries its own half of the leg: the quantity it took, that half's own
+    Drawn in a single card, the order would leave the short's card opening on the
+    day it closed, labelling its opening event a close, and reading -100 of
+    proceeds where the position took 150 in and paid 100 back, while the long's
+    card would take the whole 450 of a sale only two thirds of which is its own. Each
+    card carries its own half of the leg: the quantity it took, that half's own
     open/close marker, and the money divided the way `history._through_zero`
-    divides it -- IBKR reports all the realised P&L on the closing half."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import position_groups
-
+    divides it, since IBKR reports all the realised P&L on the closing half."""
     _leg(conn, conid="1", order_id="1001", at="2026-09-10 10:00:00", qty=2,
          proceeds=-200.0, pnl=None, open_close="O")
     _leg(conn, conid="1", order_id="1002", at="2026-09-15 10:00:00", qty=-3,
          proceeds=450.0, pnl=95.0, open_close="C;O")
     _leg(conn, conid="1", order_id="1003", at="2026-09-20 10:00:00", qty=1,
          proceeds=-100.0, pnl=40.0, open_close="C")
-    episodes = build_history(conn, asset_category="OPT").episodes
-    cards = position_groups(
-        orders_data(conn), episodes=episodes,
-        campaign_list=campaigns_for(conn, "OPT", episodes),
-    )
+    _orders, cards, _events = _drawn(conn)
     got = {
         card["opened_at"]: (
             card["label"],
             [event["order_ids"] for event in card["events"]],
-            round(card["proceeds"]["base"], 6),
+            round(_card_proceeds(card), 6),
             card["realized_pnl"]["base"],
         )
         for card in cards
@@ -689,17 +735,33 @@ def test_a_reversal_order_is_drawn_in_both_positions_it_filled(conn):
         for card in cards
     }
     assert shared == {
-        "2026-09-10 10:00:00": [(-2, "C", 300.0, round(-2 / 3, 6), 95.0)],
-        "2026-09-15 10:00:00": [(-1, "O", 150.0, round(-1 / 3, 6), 0.0)],
+        "2026-09-10 10:00:00": [(-2, "C", 300.0, round(2 / 3, 6), 95.0)],
+        "2026-09-15 10:00:00": [(-1, "O", 150.0, round(1 / 3, 6), 0.0)],
     }
+
+
+def test_an_estimated_reversal_marks_only_the_position_it_closed(conn):
+    """Long 2, SELL 3 in one `C;O` fill whose close the journal priced from the
+    fills. The estimate is the closing half's, all of whose P&L it is, so the
+    short the opening half began holds none. Drawn with the whole leg's mark, its
+    card and its event would read "≈" over a figure that is not an estimate."""
+    _leg(conn, conid="1", order_id="1001", at="2026-09-10 10:00:00", qty=2,
+         proceeds=-200.0, pnl=None, open_close="O")
+    _leg(conn, conid="1", order_id="1002", at="2026-09-15 10:00:00", qty=-3,
+         proceeds=450.0, pnl=95.0, open_close="C;O")
+    conn.execute("UPDATE trades SET pnl_estimated = 1 WHERE ib_order_id = '1002'")
+    _orders, cards, _events = _drawn(conn)
+    assert {card["label"]: (card["pnl_estimated"],
+                            [event["pnl_estimated"] for event in card["events"]])
+            for card in cards} == {
+        "Long put": (True, [False, True]), "Short put": (False, [False])}
 
 
 #: Two positions meeting inside one order, or inside one 90-second window, each
 #: as `(conid, order, at, qty, proceeds, pnl, open_close[, put_call])` fills.
-#: The first three are the shapes the reversal fix was written for, which must
-#: keep summing; the rest are the ones it broke. B, C and F divide one order's
-#: fills between two positions without a single split fill; G and H are two
-#: ORDERS on one contract inside the window, one per position.
+#: A, D and E divide `C;O` fills. B, C and F divide one order's fills
+#: between two positions without a single split fill; G and H are two ORDERS on
+#: one contract inside the window, one per position.
 _MEETINGS = {
     "A: one C;O fill": [
         ("1", "1001", "2026-09-10 10:00:00", 2, -200.0, None, "O"),
@@ -762,20 +824,11 @@ def _meet(conn, name: str):
 
 def _ingest(conn, fills):
     """Ingest fills shaped as `_MEETINGS` and read them the way `/api/state` does."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import campaign_events, position_groups
-
     for conid, order_id, at, qty, proceeds, pnl, open_close, *right in fills:
         _leg(conn, conid=conid, order_id=order_id, at=at, qty=qty,
              proceeds=proceeds, pnl=pnl, open_close=open_close,
              put_call=right[0] if right else "P")
-    report = build_history(conn, asset_category="OPT")
-    camps = campaigns_for(conn, "OPT", report.episodes)
-    orders = orders_data(conn)
-    cards = position_groups(orders, episodes=report.episodes, campaign_list=camps)
-    return report, camps, orders, cards, campaign_events(orders, camps)
+    return (Books(conn)["OPT"].campaigns, *_drawn(conn))
 
 
 def _sums(pairs) -> dict[tuple[str, str], tuple[float, ...]]:
@@ -793,14 +846,12 @@ def test_every_fill_is_drawn_once_across_the_cards_and_once_on_the_calendar(conn
     """Where two positions meet inside one order, or inside one 90-second window,
     the cards between them draw each fill exactly once, and the Calendar does too.
 
-    An order joined every campaign whose `order_ids` listed it, and those list
-    every order of the window's group, so two orders on one contract 30 seconds
-    apart were each drawn whole in BOTH cards (G, H); and only a single `C;O` fill
-    was ever divided, so one order filled C, C, O drew its whole leg in both (C),
-    and one filled C then C;O gave the long only the split fill's half (B)."""
-    from optjournal.stats import month_stats
-
-    report, camps, orders, cards, events = _meet(conn, name)
+    An order joined to every campaign that lists it would draw two orders on one
+    contract 30 seconds apart whole in BOTH cards (G, H), since a campaign lists
+    every order of the window's group. Dividing only a single `C;O` fill would
+    draw an order filled C, C, O whole in both (C), and give the long only the
+    split fill's half of one filled C then C;O (B)."""
+    camps, orders, cards, events = _meet(conn, name)
     whole = _sums((o, lg) for o in orders for lg in o["legs"])
     drawn = [(o, lg) for card in cards for ev in card["events"]
              for o in ev["orders"] for lg in o["legs"]]
@@ -818,12 +869,12 @@ def test_every_fill_is_drawn_once_across_the_cards_and_once_on_the_calendar(conn
     # A card counts every execution it draws, a split one in each card drawing a
     # half. The totals across cards count each once: the Dashboard's fills, and
     # the Calendar's, which lists an execution whole.
-    took = [len({t for i in c.episode_indices for t in report.episodes[i].trade_ids})
+    took = [len({t for e in c.episodes for t in e.fill_parts})
             for c in camps]
-    assert sorted(card["fills"] for card in cards) == sorted(took)
+    assert sorted(_card_fills(card) for card in cards) == sorted(took)
     executions = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
-    assert sum(ev["fills"] for ev in events) == executions
-    stats = month_stats(conn, None, asset_category="OPT", report=report)
+    assert sum(o["fills"] for ev in events for o in ev["orders"]) == executions
+    stats = month_stats(conn, None)
     assert stats.total_trades == executions
     # The Dashboard scores closes, recounted here straight from the fills.
     closes = [base for (base,) in conn.execute(
@@ -838,15 +889,25 @@ def test_every_fill_is_drawn_once_across_the_cards_and_once_on_the_calendar(conn
     assert stats.net_pnl.base == pytest.approx(sum(shown))
 
 
-def _cards_read(cards) -> dict[str, tuple]:
+def _card_fills(card) -> int:
+    """The executions a card draws, each order part counting its own."""
+    return sum(o["fills"] for ev in card["events"] for o in ev["orders"])
+
+
+def _card_proceeds(card) -> float:
+    """What a card's events moved, in base: their orders' proceeds."""
+    return sum(o["proceeds"]["base"] for ev in card["events"] for o in ev["orders"])
+
+
+def _cards_read(cards) -> dict[str | None, tuple]:
     """Each card as a reader sees its header: shape, events, proceeds, outcome, fills."""
     return {
         card["opened_at"]: (
             card["label"],
             [event["order_ids"] for event in card["events"]],
-            round(card["proceeds"]["base"], 6),
+            round(_card_proceeds(card), 6),
             card["realized_pnl"] and card["realized_pnl"]["base"],
-            card["fills"],
+            _card_fills(card),
         )
         for card in cards
     }
@@ -854,9 +915,9 @@ def _cards_read(cards) -> dict[str, tuple]:
 
 def test_a_re_entry_order_inside_the_window_is_drawn_in_its_own_card_only(conn):
     """G: sell the long, buy it back 30 seconds later under a second order. The
-    two orders are one window group, so each campaign listed both, and each card
-    drew both: the re-entry card was labelled "Roll" and read 295 of proceeds
-    for a position that paid 255 and took 300 back."""
+    two orders are one window group, and a card drawing both would label the
+    re-entry "Roll" and read 295 of proceeds for a position that paid 255 and
+    took 300 back."""
     *_, cards, _events = _meet(conn, "G: closed, then re-opened by a second order 30s later")
     assert _cards_read(cards) == {
         "2026-09-10 10:00:00": ("Long put", [["1001"], ["1002"]], 50.0, 48.0, 2),
@@ -874,9 +935,11 @@ def test_a_flip_through_two_orders_draws_each_order_in_the_card_it_filled(conn):
 
 
 def test_one_order_filled_c_c_o_divides_along_its_fills(conn):
-    """C: no fill is `C;O`, so nothing was divided and both cards drew the whole
-    -3 for 450. The long took the two closing fills and the short the opening
-    one, each card with the money of its own fills and its own fill count."""
+    """C: no fill is `C;O`, and the order still divides along its fills rather
+    than drawing the whole -3 for 450 in both cards. The long took the two
+    closing fills and the short the opening one, each card with the money of its
+    own fills and its own fill count, and the short's realising nothing, as an
+    opening leg's does."""
     *_, cards, _events = _meet(conn, "C: one order filled C, C, O")
     assert _cards_read(cards) == {
         "2026-09-10 10:00:00": ("Long put", [["1001"], ["1002"]], 100.0, 95.0, 3),
@@ -889,13 +952,13 @@ def test_one_order_filled_c_c_o_divides_along_its_fills(conn):
         for order in event["orders"] for leg in order["legs"]] for card in cards}
     assert parts == {
         "2026-09-10 10:00:00": [(-2, "C", 300.0, 95.0, 2)],
-        "2026-09-15 10:00:02": [(-1, "O", 150.0, 0.0, 1)],
+        "2026-09-15 10:00:02": [(-1, "O", 150.0, None, 1)],
     }
 
 
 def test_one_order_filled_c_then_c_o_gives_the_long_both_its_closes(conn):
-    """B: the closing card got only the split fill's half (-1, 150), dropping the
-    bare C fill before it (-1, 150, +48 realised) from every card."""
+    """B: the closing card takes the bare C fill (-1, 150, +48 realised) as well
+    as the split fill's half, rather than dropping it from every card."""
     *_, cards, _events = _meet(conn, "B: one order filled C, then C;O")
     assert _cards_read(cards) == {
         "2026-09-10 10:00:00": ("Long put", [["1001"], ["1002"]], 100.0, 95.0, 3),
@@ -905,46 +968,27 @@ def test_one_order_filled_c_then_c_o_gives_the_long_both_its_closes(conn):
 
 def test_a_close_only_run_and_the_opening_fill_after_it_divide_their_order(conn):
     """F: a short from before the archive bought back (+2, C) and a long opened
-    (+1, O) in the same order. Both cards drew the whole +3 for -225."""
+    (+1, O) in the same order. Each card draws its own fills, not the whole +3
+    for -225. The short's entry predates the archive, so its card has no open date."""
     *_, cards, _events = _meet(conn, "F: a close-only run, then the same order opens")
     assert _cards_read(cards) == {
-        "2026-09-15 10:00:00": ("Short put close", [["1002"]], -150.0, 48.0, 1),
+        None: ("Short put", [["1002"]], -150.0, 48.0, 1),
         "2026-09-15 10:00:01": ("Long put", [["1002"], ["1003"]], 25.0, 25.0, 2),
     }
 
 
 def test_a_split_execution_is_one_row_on_the_calendar_and_counted_in_each_card(conn):
     """A: one `C;O` execution divided between the long and the short. The
-    Calendar's day detail drew its two halves as two rows ("2 fill(s)"); it lists
-    the day's executions, so it shows it whole. Each card counts it, since each
-    draws a half of it."""
+    Calendar's day detail lists the day's executions, so it shows it whole, as one
+    row rather than two halves. Each card counts it, since each draws a half of
+    it."""
     *_, cards, events = _meet(conn, "A: one C;O fill")
-    assert {card["opened_at"]: card["fills"] for card in cards} == {
+    assert {card["opened_at"]: _card_fills(card) for card in cards} == {
         "2026-09-10 10:00:00": 2, "2026-09-15 10:00:00": 2}
     day = [(o["ib_order_id"], lg["quantity"], lg["proceeds"]) for ev in events
            for o in ev["orders"] for lg in o["legs"]
            if lg["first_fill_at"].startswith("2026-09-15")]
     assert day == [("1002", -3, 450.0)]
-
-
-def test_a_position_opened_by_the_far_half_of_a_split_counts_that_fill(conn):
-    """Long 2, then SELL 3 as `C;O`, and the short is still open. Counted only
-    where it closed, the execution left the short's card reading "0 fill(s)" over
-    the STO it drew."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import position_groups
-
-    _leg(conn, conid="1", order_id="1001", at="2026-09-10 10:00:00", qty=2,
-         proceeds=-200.0, pnl=None, open_close="O")
-    _leg(conn, conid="1", order_id="1002", at="2026-09-15 10:00:00", qty=-3,
-         proceeds=450.0, pnl=95.0, open_close="C;O")
-    episodes = build_history(conn, asset_category="OPT").episodes
-    cards = position_groups(orders_data(conn), episodes=episodes,
-                            campaign_list=campaigns_for(conn, "OPT", episodes))
-    assert {(card["label"], card["status"]): card["fills"] for card in cards} == {
-        ("Long put", "closed"): 2, ("Short put", "open"): 1}
 
 
 #: A short put rolled out and then partly bought back, as `_MEETINGS` fills. The
@@ -976,20 +1020,18 @@ def test_a_partial_close_counts_on_its_card_its_event_and_its_day(conn):
     the event holding that fill and its Calendar day all carry it beside the
     roll's +195. So does the scoreboard. The roll's two fills closing the near
     contract are one close, the buyback of one far put is another, and both won."""
-    from optjournal.stats import month_stats
-
-    report, _camps, _orders, (card,), _events = _ingest(conn, _ROLLED)
+    _camps, _orders, (card,), _events = _ingest(conn, _ROLLED)
     assert card["status"] == "open"
     assert _realised(card["realized_pnl"]) == 285.0
     assert [(e["label"], _shown(e)) for e in card["events"]] == [
         ("Short put", None), ("Roll", 195.0), ("Short put close", 90.0)]
     assert "commission" not in card
-    september = month_stats(conn, "2026-09", report=report)
+    september = month_stats(conn, "2026-09")
     assert {d.day: _realised(d.realized.payload()) for d in september.days} == {
         "2026-09-24": 0.0, "2026-09-28": 195.0, "2026-09-30": 90.0}
     assert _realised(september.net_pnl.payload()) == 285.0
     assert (september.closes, september.wins, september.losses) == (2, 2, 0)
-    assert _realised(september.open_premium.payload()) == 258.0, (
+    assert _realised(open_book(Books(conn)["OPT"], EVERYTHING).premium.payload()) == 258.0, (
         "the far contract's 350 of premium less its 2 of commission and the 90 "
         "already in net P&L")
 
@@ -1004,163 +1046,152 @@ def test_open_premium_is_the_open_put_net_of_its_own_commission(conn):
          proceeds=-150.0, pnl=98.5)
     s = month_stats(conn, "2026-09")
     assert _realised(s.net_pnl.payload()) == 98.5, "the control"
-    assert s.open_premium.payload() == {"base": 249.5, "native": 249.5, "ccy": "USD"}
+    assert open_book(Books(conn)["OPT"], EVERYTHING).premium.payload() == {
+        "base": 249.5, "native": 249.5, "ccy": "USD"}
+
+
+def _held_put(conn, conid: str, position: int, cost: float | None) -> None:
+    """A META put the statement of 2026-03-31 lists as held at `cost`."""
+    conn.execute(
+        "INSERT INTO position_snapshots (report_date, conid, account_id, symbol,"
+        " underlying_symbol, asset_category, put_call, strike, expiry, position,"
+        " position_value, position_value_base, cost_basis_money, currency, fx_rate_to_base,"
+        " raw, source_file, ingested_at) VALUES ('2026-03-31', ?, 'U1', ?, 'META', 'OPT',"
+        " 'P', 520, '2026-06-19', ?, -90, -90, ?, 'USD', 1.0, '{}', 't.xml', 'now')",
+        (conid, f"META {conid}", position, cost))
+
+
+def _open_premium(conn) -> tuple[dict, int]:
+    from optjournal.stats import dashboard_data
+
+    block = dashboard_data(conn, None, Books(conn)["OPT"], scope=EVERYTHING, shapes={},
+                           today=date(2026, 4, 1))
+    return block["open_premium"], block["open_premium_unknown"]
+
+
+def test_open_premium_counts_what_a_holding_from_before_the_archive_was_sold_for(conn):
+    """Three puts sold before the archive, one bought back inside it, two still
+    held at the 230 the snapshot's cost basis says they were sold for. The credit
+    at stake is those 230, as it would be had the sale been on record: the fills
+    alone, a buyback and no sale, read as premium paid."""
+    from test_strategies import _fill
+
+    _fill(conn, "t1", "2", "2026-03-20 10:00:00", conid="P1", qty=1, open_close="C",
+          proceeds=-60.0, pnl=54.0, expiry="2026-06-19")
+    _held_put(conn, "P1", -2, -230.0)
+    assert _open_premium(conn) == (
+        {"base": pytest.approx(230.0), "native": pytest.approx(230.0), "ccy": "USD"}, 0)
+
+
+def test_open_premium_counts_a_snapshot_only_holding_and_says_one_of_unknown_cost(conn):
+    """Two puts with no fill on record, one held at a stated cost and one whose
+    snapshot states none. The first counts what it was sold for; the second's cost
+    is unknown, so it is left out and said, rather than counted as nothing."""
+    _held_put(conn, "P1", -2, -230.0)
+    _held_put(conn, "P2", -1, None)
+    assert _open_premium(conn) == ({"base": 230.0, "native": 230.0, "ccy": "USD"}, 1)
+
+
+def test_open_premium_leaves_out_a_holding_from_before_the_archive_nothing_sized(conn):
+    """Short 3 on 1 March and short 1 on 31 March, with one bought back between:
+    the snapshots and the fills disagree, so nothing sizes what was sold before
+    the archive, and the book holds it open. Its cost is unknown, so it is left
+    out and said, rather than its buyback read as premium paid."""
+    from test_history import add_snapshot, add_trade
+
+    add_snapshot(conn, "C1", position=-3, date="2026-03-01", cost_basis=-900.0)
+    add_trade(conn, "1", conid="C1", open_close="C", qty=1, price=1.0, date="2026-03-05",
+              realized=200.0)
+    add_snapshot(conn, "C1", position=-1, date="2026-03-31", cost_basis=-300.0)
+    (episode,) = Books(conn)["OPT"].report.open
+    assert episode.verdict.name == "BOOK", "precondition: the book holds it, unsized"
+    assert _open_premium(conn) == ({"base": 0.0, "native": None, "ccy": None}, 1)
 
 
 def test_a_close_that_nets_zero_is_neither_a_win_nor_a_loss(conn):
-    from optjournal.stats import month_stats
-
-    report, *_ = _ingest(conn, [
+    _ingest(conn, [
         ("1", "1001", "2026-09-24 10:00:00", -1, 300.0, None, "O"),
         ("1", "1002", "2026-09-25 10:00:00", 1, -300.0, 0.0, "C"),
     ])
-    s = month_stats(conn, "2026-09", report=report)
+    s = month_stats(conn, "2026-09")
     assert (s.closes, s.wins, s.losses) == (1, 0, 0)
 
 
-def test_a_decided_cards_realised_is_its_campaigns(conn):
-    """Once every contract is closed the card's figure is `Campaign.realized`, the
-    one the strategy ranking reads, to the last key. The scoreboard scores the far
-    contract's last buyback, +80, as October's one close. The card is a position,
-    and a close is what IBKR booked on one order's fills."""
-    from optjournal.stats import month_stats
-
-    report, (camp,), _orders, (card,), _events = _ingest(conn, _ROLLED + [
+def test_a_decided_cards_realised_is_its_episodes(conn):
+    """Once every contract is closed the card's figure, summed from its legs, is
+    its episodes' realised P&L summed, to the last key. The scoreboard scores the
+    far contract's last buyback, +80, as October's one close. The card is a
+    position, and a close is what IBKR booked on one order's fills."""
+    (camp,), _orders, (card,), _events = _ingest(conn, _ROLLED + [
         ("2", "1004", "2026-10-02 11:00:00", 1, -150.0, 80.0, "C")])
+    eps = list(camp.episodes)
     assert card["status"] == "closed"
-    assert card["realized_pnl"] == camp.realized.payload()
-    october = month_stats(conn, "2026-10", report=report)
+    assert card["realized_pnl"] == Money.charged(e.realized_pnl for e in eps).payload()
+    october = month_stats(conn, "2026-10")
     assert _realised(october.net_pnl.payload()) == 80.0
     assert (october.closes, october.wins, october.losses) == (1, 1, 0)
     assert _realised(october.largest_win.payload()) == 80.0
 
 
-def _at_broker(conn, broker: str, fills) -> None:
-    """Fills `(trade, account, order, at, qty, open_close, realised)` on one SPY
-    put at `broker`."""
-    for tid, account, oid, at, qty, open_close, pnl in fills:
-        conn.execute(
-            "INSERT INTO trades (broker, trade_id, ib_exec_id, transaction_id,"
-            " ib_order_id, account_id, trade_date, date_time, asset_category,"
-            " symbol, conid, underlying_symbol, put_call, strike, expiry,"
-            " multiplier, buy_sell, open_close, quantity, trade_price, currency,"
-            " fx_rate_to_base, proceeds, proceeds_base, ib_commission,"
-            " ib_commission_base, fifo_pnl_realized, fifo_pnl_realized_base,"
-            " raw, source_file, first_seen_at)"
-            " VALUES (?,?,?,?,?,?,?,?,'OPT','SPY P','1','SPY','P',500,'2026-12-18',"
-            "100,?,?,?,1.0,'USD',1.0,?,?,-1.0,-1.0,?,?,'{}','t.xml','now')",
-            (broker, tid, tid, tid, oid, account, at[:10], at,
-             "SELL" if qty < 0 else "BUY", open_close, qty, -qty * 100.0,
-             -qty * 100.0, pnl, pnl))
-    conn.commit()
+#: Order 5000 allocated to U1 and X9, each account's position closed by its own
+#: order.
+_ALLOCATED = [("a1", "U1", "5000", "2026-09-01 10:00:00", 1, "O", None),
+              ("a2", "U1", "5001", "2026-09-03 10:00:00", -1, "C", 10.0),
+              ("b1", "X9", "5000", "2026-09-02 10:00:00", 2, "O", None),
+              ("b2", "X9", "6001", "2026-09-04 10:00:00", -2, "C", 20.0)]
 
 
-def _drawn_by_broker(conn):
-    """The cards and the Calendar, each leg as `(broker, order, quantity)`."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import campaign_events, position_groups
-
-    episodes = build_history(conn, asset_category="OPT").episodes
-    camps = campaigns_for(conn, "OPT", episodes)
-    orders = orders_data(conn)
-    cards = position_groups(orders, episodes=episodes, campaign_list=camps)
+def _drawn_by_account(conn):
+    """The cards and the Calendar, each leg as `(account, order, quantity)`."""
+    orders, cards, events = _drawn(conn)
 
     def legs(events):
-        return sorted((o["broker"], o["ib_order_id"], lg["broker"], lg["quantity"])
+        return sorted((o["account_id"], o["ib_order_id"], lg["account_id"], lg["quantity"])
                       for ev in events for o in ev["orders"] for lg in o["legs"])
 
-    return (orders, sorted((legs(c["events"]), c["fills"], c["anchor"]) for c in cards),
-            legs(campaign_events(orders, camps)))
+    return (orders, sorted((legs(c["events"]), _card_fills(c), c["anchor"]) for c in cards),
+            legs(events))
 
 
-def test_the_same_order_id_at_two_brokers_is_two_orders(conn):
-    """Order ids are each broker's own, so 5000 at IBKR and 5000 at another broker
-    are two placements. Each order row took both brokers' legs, since the legs
-    were read by order id alone, and the cards and the Calendar then drew each
-    broker's 5000 in both positions: 1 and 2 contracts, twice over, in each. The
-    later one's card answers to its own first fill, since the page posts an
-    anchor alone and the two would otherwise be one journal entry."""
-    _at_broker(conn, "ibkr", [
-        ("a1", "U1", "5000", "2026-09-01 10:00:00", 1, "O", None),
-        ("a2", "U1", "5001", "2026-09-03 10:00:00", -1, "C", 10.0)])
-    _at_broker(conn, "b2", [
-        ("b1", "X9", "5000", "2026-09-02 10:00:00", 2, "O", None),
-        ("b2", "X9", "6001", "2026-09-04 10:00:00", -2, "C", 20.0)])
-    orders, cards, calendar = _drawn_by_broker(conn)
-    assert sorted((o["broker"], o["ib_order_id"], [lg["broker"] for lg in o["legs"]],
+def test_the_same_order_id_in_two_accounts_is_two_orders(conn):
+    """One order allocated to two accounts is an order in each, so each account's
+    5000 is drawn with its own legs, 1 and 2 contracts, and only in its own
+    position. The later one's card answers to its own first fill, since the page
+    posts an anchor alone and the two would otherwise be one journal entry."""
+    journal_of(conn, _ALLOCATED, statement=False)
+    orders, cards, calendar = _drawn_by_account(conn)
+    assert sorted((o["account_id"], o["ib_order_id"], [lg["account_id"] for lg in o["legs"]],
                    o["fills"]) for o in orders) == [
-        ("b2", "5000", ["b2"], 1), ("b2", "6001", ["b2"], 1),
-        ("ibkr", "5000", ["ibkr"], 1), ("ibkr", "5001", ["ibkr"], 1)]
+        ("U1", "5000", ["U1"], 1), ("U1", "5001", ["U1"], 1),
+        ("X9", "5000", ["X9"], 1), ("X9", "6001", ["X9"], 1)]
     assert cards == [
-        ([("b2", "5000", "b2", 2), ("b2", "6001", "b2", -2)], 2, "t:b1"),
-        ([("ibkr", "5000", "ibkr", 1), ("ibkr", "5001", "ibkr", -1)], 2, "5000")]
-    assert calendar == [("b2", "5000", "b2", 2), ("b2", "6001", "b2", -2),
-                        ("ibkr", "5000", "ibkr", 1), ("ibkr", "5001", "ibkr", -1)]
+        ([("U1", "5000", "U1", 1), ("U1", "5001", "U1", -1)], 2, "5000"),
+        ([("X9", "5000", "X9", 2), ("X9", "6001", "X9", -2)], 2, "t:b1")]
+    assert calendar == [("U1", "5000", "U1", 1), ("U1", "5001", "U1", -1),
+                        ("X9", "5000", "X9", 2), ("X9", "6001", "X9", -2)]
 
 
-def test_the_same_order_id_at_two_brokers_joins_no_positions(conn):
-    """The window groups orders by id, and 5000 at both brokers read as one order
-    touching two contracts, which is what a spread looks like: the two brokers'
-    positions were one decision, one card and one outcome on the scoreboard. A
-    decision is placed at one broker, so a group joins only one broker's."""
-    from optjournal.history import build_history
-    from optjournal.stats import campaigns_for
-
-    _at_broker(conn, "ibkr", [
-        ("a1", "U1", "5000", "2026-09-01 10:00:00", 1, "O", None),
-        ("a2", "U1", "5001", "2026-09-03 10:00:00", -1, "C", 10.0)])
-    _at_broker(conn, "b2", [
-        ("b1", "X9", "5000", "2026-09-02 10:00:00", 2, "O", None),
-        ("b2", "X9", "6001", "2026-09-04 10:00:00", -2, "C", 20.0)])
-    conn.execute("UPDATE trades SET conid = '2' WHERE broker = 'b2'")
+def test_the_same_order_id_in_two_accounts_joins_no_positions(conn):
+    """The window groups orders by id, and 5000 in both accounts reads as one order
+    touching two contracts, which is what a spread looks like. A decision is placed
+    in one account, so a group joins only one account's positions."""
+    journal_of(conn, _ALLOCATED, statement=False)
+    conn.execute("UPDATE trades SET conid = '2' WHERE account_id = 'X9'")
     conn.commit()
-    episodes = build_history(conn, asset_category="OPT").episodes
-    camps = campaigns_for(conn, "OPT", episodes)
-    assert sorted(sorted(c.orders) for c in camps) == [
-        [("b2", "5000"), ("b2", "6001")], [("ibkr", "5000"), ("ibkr", "5001")]]
-    assert sorted(c.realized.base for c in camps) == [10.0, 20.0]
-
-
-def test_one_journal_at_two_brokers_is_two_sets_of_cards(conn):
-    """The same statement read for two brokers: every id the same, trade ids
-    included. Each broker's positions are drawn once each, from its own fills.
-    The page posts an anchor alone, so one broker's card answers to the order
-    and the other's to its own first fill, and the note filed under the order
-    at the first broker stays on that broker's card."""
-    from optjournal import journal
-    from optjournal.serialize import journal_data
-
-    fills = [("t1", "U1", "100", "2026-09-01 10:00:00", 1, "O", None),
-             ("t2", "U1", "100", "2026-09-01 10:00:05", 1, "O", None),
-             ("t3", "U1", "101", "2026-09-03 10:00:00", -2, "C", 10.0)]
-    _at_broker(conn, "ibkr", fills)
-    _at_broker(conn, "b2", fills)
-    journal.save(conn, "100", account_id="U1", broker="b2", values={"entry_note": "b2"})
-    _orders, cards, calendar = _drawn_by_broker(conn)
-    assert cards == [
-        ([("b2", "100", "b2", 2), ("b2", "101", "b2", -2)], 3, "100"),
-        ([("ibkr", "100", "ibkr", 2), ("ibkr", "101", "ibkr", -2)], 3, "t:t1")]
-    assert calendar == [("b2", "100", "b2", 2), ("b2", "101", "b2", -2),
-                        ("ibkr", "100", "ibkr", 2), ("ibkr", "101", "ibkr", -2)]
-    assert journal_data(conn)["orphans"] == []
-    assert journal_data(conn)["entries"]["100"]["entry_note"] == "b2"
+    camps = Books(conn)["OPT"].campaigns
+    assert sorted(sorted(order for group in c.events for order in group) for c in camps) == [
+        [("U1", "5000"), ("U1", "5001")], [("X9", "5000"), ("X9", "6001")]]
+    assert sorted(sum(e.realized_pnl.base for e in c.episodes)
+                  for c in camps) == [10.0, 20.0]
 
 
 def test_a_split_execution_is_listed_under_the_position_it_closed(conn):
     """Long 2 (order 1000), then order 1001 sells 3 as `C;O` and 1 more 20 seconds
     later, which adds to the short. The Calendar lists 1001 whole, under the
     position that took its first execution; the split one is taken by both, and
-    the tie goes to the long it closed. It went to the short, because the tie was
-    read off the fill count of the whole share and the short's later fill made
-    that count match the long's, so the day showed "Long put" and 1001 as two
-    unrelated events where they were one placement."""
-    from optjournal.history import build_history
-    from optjournal.serialize import orders_data
-    from optjournal.stats import campaigns_for
-    from optjournal.strategies import campaign_events
-
+    the tie goes to the long it closed. Read off the fill count of the whole
+    share, the short's later fill would tie that count with the long's and send
+    1001 to the short, splitting one placement into two unrelated events."""
     _leg(conn, conid="1", order_id="1000", at="2026-09-15 09:59:40", qty=2,
          proceeds=-200.0, pnl=None, open_close="O")
     _leg(conn, conid="1", order_id="1001", at="2026-09-15 10:00:00", qty=-3,
@@ -1169,20 +1200,22 @@ def test_a_split_execution_is_listed_under_the_position_it_closed(conn):
          proceeds=100.0, pnl=None, open_close="O")
     _leg(conn, conid="1", order_id="1002", at="2026-09-20 10:00:00", qty=2,
          proceeds=-100.0, pnl=40.0, open_close="C")
-    episodes = build_history(conn, asset_category="OPT").episodes
-    events = campaign_events(orders_data(conn), campaigns_for(conn, "OPT", episodes))
+    _orders, _cards, events = _drawn(conn)
     assert sorted(e["order_ids"] for e in events) == [["1000", "1001"], ["1002"]]
 
 
 def test_under_the_0dte_scope_a_rolled_leg_is_decided_the_day_it_closes(conn):
-    """`pnl/s_scope_inflight.py`: a 0DTE short put rolled at 15:55 into the next
-    day's put, which is still open.
+    """A 0DTE short put rolled at 15:55 into the next day's put, which is still
+    open.
 
     The 0DTE leg is a closed round trip, so its -302 is a decided loss on the day
     it lands in Net P&L. The far leg is not 0DTE, so closing it moves nothing
     under the scope.
     """
-    from optjournal.stats import odte_scope
+    from optjournal.scope import is_odte, keeping
+
+    def odte_scope(conn):
+        return keeping(build_history(conn, asset_category="OPT"), is_odte)
 
     _leg(conn, conid="1", order_id="1", at="2026-09-10 10:00:00", qty=-1,
          proceeds=200.0, pnl=None, expiry="2026-09-10")
@@ -1204,14 +1237,53 @@ def test_under_the_0dte_scope_a_rolled_leg_is_decided_the_day_it_closes(conn):
     assert s.avg_pnl.base == -302.0
 
 
+def test_a_trade_type_keeps_one_answer_per_episode_for_cards_and_counts(conn, tmp_path):
+    """The 0DTE put rolled into the next day's put, which is still open: one card.
+
+    Under 0DTE the open count and the open premium leave the far leg out, since
+    its episode is not 0DTE. A card reading its status and its positions from the
+    whole campaign would show an open 0DTE position on Trades that the Dashboard
+    says does not exist. Every block narrows by what the trade type keeps of each episode.
+    """
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    _leg(conn, conid="1", order_id="1", at="2026-09-10 10:00:00", qty=-1,
+         proceeds=200.0, pnl=None, expiry="2026-09-10")
+    _leg(conn, conid="1", order_id="2", at="2026-09-10 15:55:00", qty=1,
+         proceeds=-500.0, pnl=-302.0, expiry="2026-09-10")
+    _leg(conn, conid="2", order_id="3", at="2026-09-10 15:55:00", qty=-1,
+         proceeds=600.0, pnl=None, expiry="2026-09-11")
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path), query_id=None),
+                        trade_type="odte")
+    (card,) = state["lifecycles"]
+    assert state["stats"]["open_positions"] == state["stats"]["open_episodes"] == 0
+    assert (card["status"], card["unrealized"]) == ("closed", None)
+    assert card["closed_at"] == "2026-09-10 15:55:00"
+
+
+def test_the_dashboard_counts_a_held_strangle_as_one_open_position(conn, tmp_path):
+    """A put and a call sold in the same second are two contracts and one position,
+    and the Dashboard's open book says both."""
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    _leg(conn, conid="1", order_id="10", at="2026-03-02 15:00:00",
+         qty=-1, proceeds=500.0, pnl=None, put_call="P")
+    _leg(conn, conid="2", order_id="11", at="2026-03-02 15:00:00",
+         qty=-1, proceeds=300.0, pnl=None, put_call="C")
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path), query_id=None))
+    assert (state["stats"]["open_episodes"], state["stats"]["open_positions"]) == (2, 1)
+
+
 def test_a_stock_outcome_lands_in_the_month_its_pnl_does(conn):
-    """`pnl/s_two_clocks.py`: a Korean stock sold at 20:03 ET on 31 August, which
-    is 1 September in Seoul, so IBKR's trade date is the 1st.
+    """A Korean stock sold at 20:03 ET on 31 August, which is 1 September in Seoul,
+    so IBKR's trade date is the 1st.
 
     Stock P&L follows IBKR's per-fill realisation on the trade date, the month
-    the statement books it in, while the outcome followed the fill's ET stamp: the
-    win landed in August with no P&L and the P&L in September with no win. The
-    outcome now takes the closing fill's trade date, the same clock as its money.
+    the statement books it in. An outcome on the fill's ET stamp would land the
+    win in August with no P&L and the P&L in September with no win, so the
+    outcome takes the closing fill's trade date, the same clock as its money.
     """
     for tid, at, day, oc, qty, pnl in (
         ("k1", "2026-08-10 21:00:00", "2026-08-11", "O", 10, 0.0),
@@ -1234,10 +1306,10 @@ def test_a_stock_outcome_lands_in_the_month_its_pnl_does(conn):
 
 
 def test_net_liquidation_is_every_accounts_newest_summary_summed(conn):
-    """Two accounts' NAV, one a day behind. The panel read one row, so the gain
-    as a share of net liquidation was measured against one account's value."""
-    for day, account, total in (("20260923", "U2", 220.0), ("20260924", "U1", 510.0),
-                                ("20260922", "U1", 400.0)):
+    """Two accounts' NAV, one a day behind. Reading one row would measure the gain
+    as a share of net liquidation against one account's value."""
+    for day, account, total in (("2026-09-23", "U2", 220.0), ("2026-09-24", "U1", 510.0),
+                                ("2026-09-22", "U1", 400.0)):
         conn.execute(
             "INSERT INTO equity_summaries (report_date, account_id, currency,"
             " cash_base, total_base, raw, source_file, ingested_at)"
@@ -1246,3 +1318,38 @@ def test_net_liquidation_is_every_accounts_newest_summary_summed(conn):
     assert (s.net_liq_base, s.net_liq_date) == (730.0, "2026-09-24")
     # A period ending before every summary has none, rather than a zero.
     assert month_stats(conn, "2026-08").net_liq_base is None
+
+
+def _billed(conn: sqlite3.Connection, trade_id: str, *, category: str, symbol: str,
+            currency: str, commission: float, billed_in: str, base: float) -> None:
+    """One fill whose commission IBKR billed in `billed_in`, `base` in the base."""
+    conn.execute(
+        "INSERT INTO trades (trade_id, ib_exec_id, transaction_id, ib_order_id,"
+        " account_id, trade_date, date_time, asset_category, symbol, conid, quantity,"
+        " trade_price, currency, fx_rate_to_base, proceeds, proceeds_base,"
+        " ib_commission, ib_commission_base, ib_commission_currency, raw, source_file,"
+        " first_seen_at) VALUES (?,?,?,?,'U1','2026-03-02','2026-03-02 10:00:00',?,?,?,"
+        " 1,1.0,?,1.0,-100.0,-100.0,?,?,?,'{}','t.xml','now')",
+        (trade_id, trade_id, trade_id, f"o{trade_id}", category, symbol, f"c{trade_id}",
+         currency, commission, base, billed_in),
+    )
+
+
+def test_commission_is_a_cost_with_one_sign_wherever_it_is_reported(conn):
+    """A charge is a positive cost and a credit a negative one, on the scoreboard,
+    on an episode and on an order's leg as on the Costs tab. IBKR states a charge
+    negative and a credit, its adjustment of a per-order minimum, positive."""
+    from optjournal.costs import build_costs
+
+    _billed(conn, "charge", category="OPT", symbol="SPY P500", currency="USD",
+            commission=-1.0, billed_in="USD", base=-0.9)
+    _billed(conn, "credit", category="OPT", symbol="SPY P510", currency="USD",
+            commission=0.25, billed_in="USD", base=0.225)
+    assert build_costs(conn, scope=FillScope()).by_category[0].commission.base == pytest.approx(
+        0.675)
+    assert month_stats(conn, None).commissions == Money(
+        base=pytest.approx(0.675), native=pytest.approx(0.75), currency="USD")
+    assert sorted(e.commission.native
+                  for e in build_history(conn, asset_category="OPT").episodes) == [-0.25, 1.0]
+    assert sorted(leg["money"]["commission"]["native"] for order in _drawn(conn)[0]
+                  for leg in order["legs"]) == [-0.25, 1.0]

@@ -1,99 +1,104 @@
-"""Command line entry point.
+"""Command line entry point, wiring only.
 
-Structure: this module is wiring only. Data extraction lives in the domain
-modules, presentation in `render.py`, so every command can emit a human
-table or `--json` from one source of truth.
+Data extraction lives in the domain modules and presentation in `render.py`,
+so a command's human table and its `--json` come from one source.
 """
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
+import io
 import json
 import logging
 import os
 import re
-import sqlite3
+import shlex
 import sys
-import tempfile
-from contextlib import ExitStack
-from datetime import UTC, datetime, timedelta
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from py_ibkr import FlexError, FlexLockoutError, FlexRateLimitError
-
-from optjournal import __version__, browser, install, logs, settings
-from optjournal.ahead import SOURCE as AHEAD
-from optjournal.ahead import refresh_calendar
-from optjournal.archive import newest_statement, prune_archive
-from optjournal.bars import backfill_bars, bars_manifest
-from optjournal.clock import MARKET_TZ, parse_day
-from optjournal.compat import unknown_codes, unknown_values
+from optjournal import clock, demo, ibkr, install, logs, settings, watchlist
+from optjournal.archive import (
+    COLLECT,
+    NO_STATEMENTS,
+    Holding,
+    holding,
+    newest_statement,
+    prune_archive,
+    prune_data,
+    statement_files,
+    statements_data,
+)
+from optjournal.barplan import bars_manifest, window_data
+from optjournal.cards import Books
 from optjournal.config import (
-    DEFAULT_ARCHIVE,
-    DEFAULT_DB,
-    DEFAULT_DEMO_DB,
-    DEFAULT_DEMO_DIR,
+    CONFIRM_QUERY_ID_ENV,
+    QUERY_ID_ENV,
     ROOT,
+    Home,
+    Refused,
+    current_version,
+    default_home,
 )
-from optjournal.costs import CostScope, build_costs
-from optjournal.db import connect, open_journal
-from optjournal.events import (
-    DEFAULT_COUNTRIES,
-    DEFAULT_IMPACTS,
-    EventFetchError,
-    EventRateLimited,
-    default_scope,
-    upcoming,
+from optjournal.costs import broker_costs_data, build_costs
+from optjournal.db import SCHEMA_VERSION, is_busy, open_journal, read, write
+from optjournal.envelope import (
+    DEFAULT_PORT,
+    PORT_ENV,
+    PORT_FLAG,
+    PREPARE,
+    RESTART,
+    SERVE,
 )
-from optjournal.flex import (
-    FETCH_LOCK_TIMEOUT_S,
+from optjournal.events import upcoming_data
+from optjournal.flex import fetch
+from optjournal.history import build_history
+from optjournal.ingest import ingest_data, ingest_files
+from optjournal.jobs import FIRST_COLLECTION, Context, Role, cause_of, job_for
+from optjournal.keychain import (
     KEYRING_SERVICE,
-    FetchCooldown,
-    FetchLockTimeout,
-    StatementUnreadable,
-    TokenMissing,
-    TokenRejected,
-    TokenWriteRefused,
-    fetch,
-    fetch_confirms,
-    load,
+    keyring_account,
     read_token,
     write_token,
 )
-from optjournal.history import build_history, journal_base_currency
-from optjournal.ingest import (
-    ASSET_FILTER_ALL,
-    ingest_confirms,
-    ingest_file,
-)
-from optjournal.jobs import (
-    CONFIRM_COOLDOWN_S,
-    record_manual_sync,
-    record_run,
-)
 from optjournal.locks import LockTimeout
+from optjournal.outcome import Cause
 from optjournal.render import (
+    render_backfill,
+    render_bars_manifest,
+    render_confirms,
+    render_demo,
     render_friction,
     render_history,
+    render_ingest,
+    render_market,
     render_orders,
     render_positions,
+    render_prune,
     render_statements,
     render_summary,
+    render_sync,
     render_watchlist,
 )
-from optjournal.serialize import (
-    broker_costs_data,
-    history_data,
+from optjournal.runner import in_order, run_job
+from optjournal.scope import FillScope
+from optjournal.statement import (
+    StatementSummary,
+    StatementUnreadable,
+    read_statement,
+    summary_data,
+)
+from optjournal.stats import history_data
+from optjournal.stored import (
+    book_data,
+    orders,
     orders_data,
     positions_data,
-    statements_data,
-    summary_data,
-    watchlist_data,
+    provisional,
 )
-from optjournal.stats import month_stats
-from optjournal.sync import sync_journal
+from optjournal.sync import SyncResult, fold_unread
+from optjournal.updates import UpdateFailed, fast_forward
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -102,36 +107,35 @@ EXIT_NO_DATA = 3
 #: IBKR asked us to back off. Distinct from EXIT_ERROR so a scheduled caller can
 #: stay silent on throttling and only alert on a genuine failure.
 EXIT_THROTTLED = 4
-#: Gave up waiting for a lock OTHER than the fetch lock: the migration's or the
-#: settings file's, which guard work taking milliseconds, so something is wedged.
-#: Not EXIT_ERROR (a failure of the work itself) and not EXIT_THROTTLED ("try
-#: later"): a wedged lock needs a person, whichever command met it.
+#: Gave up waiting for a lock OTHER than the fetch lock. Each guards work far
+#: shorter than the wait, so something is wedged. Not EXIT_ERROR (a failure of
+#: the work itself) and not EXIT_THROTTLED ("try later"): a wedged lock needs a
+#: person, whichever command met it.
 EXIT_LOCKED = 5
-#: `serve` stopped so the launcher can start it again: an update or a journal
-#: import is waiting, or the page asked (see `launcher/app.py`). 75 is sysexits'
-#: EX_TEMPFAIL.
-EXIT_RESTART = 75
+#: `serve` stopped so the launcher can start it again (`envelope.RESTART`).
+EXIT_RESTART = RESTART
 
-EPILOG = """\
+EPILOG = f"""\
 examples:
-  optjournal fetch 1591754                 download the configured Flex query
-  optjournal fetch 1591754 --from 20250801 --to 20260731
-  optjournal sync 1591754                  fetch + ingest + report what is new
+  optjournal fetch 1234567                 download the configured Flex query
+  optjournal fetch 1234567 --from 20250801 --to 20260731
+  optjournal sync 1234567                  fetch + ingest + report what is new
   optjournal statements                    what is archived, and ingested
   optjournal ingest                        fold all archived statements into the DB
-  optjournal ingest --assets OPT           options only (narrower than the default)
   optjournal orders                        option orders, partial fills collapsed
   optjournal positions                     current option book
   optjournal history                       closed-position P&L, round trip by round trip
   optjournal friction                      what the broker cost, whole journal
   optjournal friction --assets OPT CASH    options and conversions only
-  optjournal serve --query-id 1591754      local web UI with a Sync now button
+  optjournal serve --query-id 1234567      local web UI with a Sync button
   optjournal demo                          synthetic data in a scratch archive and DB
   optjournal serve --demo                  serve that synthetic data instead
 
-path arguments default to the most recently archived statement.
-exit codes: 0 ok, 1 error, 2 config, 3 no data, 4 throttled or busy (try
-later), 5 a lock held elsewhere for too long.
+`show` reads the most recently archived statement unless given a path.
+exit codes: {EXIT_OK} ok, {EXIT_ERROR} error, {EXIT_CONFIG} config, {EXIT_NO_DATA} no data, \
+{EXIT_THROTTLED} throttled or busy (try
+later), {EXIT_LOCKED} a lock held elsewhere for too long, {EXIT_RESTART} serve stopped for a
+restart.
 """
 
 
@@ -142,24 +146,22 @@ def _emit(data: Any, text: str, as_json: bool) -> None:
         print(text)
 
 
-def _resolve_path(args) -> Path | None:
-    """Explicit path, else the newest archived statement."""
-    if getattr(args, "path", None):
-        return args.path
-    return newest_statement(args.archive)
+#: The empty tuple means "every category", which is why it needs a name:
+#: `()` at a call site reads as "nothing".
+ASSET_FILTER_ALL: tuple[str, ...] = ()
 
 
 def _asset_filter(raw: str) -> tuple[str, ...]:
-    """Decode a `--assets` value into the tuple `ingest` and `serve` expect.
+    """Decode a `--assets` value into the tuple `friction` scopes by.
 
     "ALL" is a sentinel rather than a category, so it becomes
     `ASSET_FILTER_ALL`; anything else is a comma list of IBKR category codes,
     upper-cased because the codes are (`OPT`, `STK`) and a lower-case `opt`
     would silently match nothing.
 
-    One decoder because three subcommands took the same option and each spelled
-    the same four lines out -- the kind of copy where a fix to the parsing lands
-    in one command and not the others.
+    One decoder for every command that takes the option, through `_Assets` and
+    `_one_category`: a copy per command is where a fix to the parsing lands in one
+    command and not the others.
     """
     return (
         ASSET_FILTER_ALL
@@ -168,111 +170,109 @@ def _asset_filter(raw: str) -> tuple[str, ...]:
     )
 
 
-# ------------------------------------------------------------------- commands
+class _Assets(argparse.Action):
+    """`--assets OPT,STK` or `--assets OPT STK`, stored decoded by `_asset_filter`.
+
+    A value that is not a category's letters is refused at the parser, because the
+    list runs on to the next flag: `friction --assets OPT 2026` would otherwise take
+    the year for a category, which matches nothing, and report options alone.
+    """
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        assets = _asset_filter(",".join(values))
+        if bad := [a for a in assets if not a.isalpha()]:
+            raise argparse.ArgumentError(
+                self, f"{bad[0]!r} is not an asset category like OPT or STK")
+        setattr(namespace, self.dest, assets)
+
+
+def _one_category(text: str) -> str | None:
+    """`history --assets`: one position category (`ibkr.POSITION_CATEGORIES`), or
+    ALL (None), refused at the parser otherwise. A history is one category's
+    episodes, or all of theirs, so a list would match nothing and read as "no
+    data" (exit 3) instead of a typo, and any other category would report what
+    ALL leaves out."""
+    assets = _asset_filter(text)
+    if len(assets) > 1:
+        raise argparse.ArgumentTypeError(
+            f"{text!r}: history reports one asset category at a time, or ALL")
+    if assets and assets[0] not in ibkr.POSITION_CATEGORIES:
+        raise argparse.ArgumentTypeError(
+            f"history reports {' or '.join(ibkr.POSITION_CATEGORIES)}, one at a time, "
+            f"or ALL, not {assets[0]!r}")
+    return assets[0] if assets else None
+
+
+def _query_id(args, home: Home) -> str | None:
+    """The Flex query id in force for `home` (`settings.read`), or None once it
+    has said how to set one."""
+    query_id = settings.read(home, query_id=args.query_id).query_id.value
+    if not query_id:
+        print(_STOPS[Cause.NOT_CONFIGURED][1], file=sys.stderr)
+    return query_id
+
+
+class SyncReport(SyncResult):
+    """What `optjournal sync --json` publishes: the sync (`sync.SyncResult`), and
+    that it is one."""
+
+    ok: Literal[True]
+    kind: Literal["synced"]
+
+
+class FetchSummary(StatementSummary):
+    """What `optjournal fetch` reports: the statement it fetched and where it went."""
+
+    raw_path: str
+    raw_bytes: int
+
+
+class ShownSummary(StatementSummary):
+    """What `optjournal show` reports: the statement and the file it read."""
+
+    source_file: str
 
 
 def cmd_fetch(args) -> int:
+    query_id = _query_id(args, Home(default_home().journal, args.archive))
+    if not query_id:
+        return EXIT_CONFIG
     result = fetch(
-        args.query_id,
+        query_id,
         archive_dir=args.archive,
         from_date=args.from_date,
         to_date=args.to_date,
         force=args.force,
-        # A command line waits its turn behind another fetch rather than giving up.
-        lock_timeout_s=FETCH_LOCK_TIMEOUT_S,
+        interactive=True,
     )
-    data = summary_data(load(result.raw_path), result.raw_path)
-    data["raw_path"] = str(result.raw_path)
-    data["raw_bytes"] = result.raw_bytes
+    try:
+        stmt = read_statement(result.raw_path)
+    except StatementUnreadable as exc:
+        return _unreadable(exc)
+    data: FetchSummary = {**summary_data(stmt),
+                          "raw_path": str(result.raw_path), "raw_bytes": result.raw_bytes}
     header = f"{result.raw_bytes:,} bytes -> {result.raw_path}"
     _emit(data, f"{header}\n{render_summary(data)}", args.json)
     return EXIT_OK
 
 
 def cmd_statements(args) -> int:
-    conn = connect(args.db) if args.db.exists() else None
-    data = statements_data(args.archive, conn)
+    with open_journal(args.db) if args.db.exists() else nullcontext() as conn:
+        data = statements_data(args.archive, conn)
     # The daily sync adds roughly one distinct statement per trading day, so the
-    # full list stops being readable within weeks. JSON is never truncated,
-    # because a machine consumer wants the whole set.
-    limit = 0 if (args.all or args.json) else args.limit
-    _emit(data, render_statements(data, limit=limit), args.json)
+    # full list stops being readable within weeks.
+    limit = 0 if args.all else args.limit
+    _emit(data, render_statements(data, limit=limit, again=_again(args)), args.json)
     return EXIT_OK if data else EXIT_NO_DATA
 
 
 def cmd_prune(args) -> int:
     """Collapse byte-identical archive duplicates. Dry run unless --apply."""
-    # `ExitStack` rather than a bare `with`, because pruning an archive with no
-    # journal beside it is a supported run: `prune_archive` takes None and skips
-    # the provenance re-pointing. The stack closes the connection when there is
-    # one and holds nothing when there is not, so both paths get the same
-    # rollback-on-exit guarantee without a second spelling of the open.
-    with ExitStack() as stack:
-        conn = (
-            stack.enter_context(open_journal(args.db)) if args.db.exists() else None
-        )
-        result = prune_archive(args.archive, conn, apply=args.apply)
-
-    data = {
-        "applied": result.applied,
-        "files_removed": result.files_removed,
-        "bytes_reclaimed": result.bytes_reclaimed,
-        "statement_rows_removed": result.statement_rows_removed,
-        "rows_repointed": result.rows_repointed,
-        "groups": [
-            {
-                "digest": g.digest[:12],
-                "keep": g.keep.name,
-                "redundant": [p.name for p in g.redundant],
-            }
-            for g in result.groups
-        ],
-        "subsumed": [
-            {"file": inner, "covered_by": outer} for inner, outer in result.subsumed
-        ],
-    }
-
-    verb = "Removed" if result.applied else "Would remove"
-    lines: list[str] = []
-    if not result.groups:
-        lines.append("No byte-identical duplicates in the archive.")
-    else:
-        lines.append(
-            f"{verb} {result.files_removed} duplicate file(s), "
-            f"{result.bytes_reclaimed:,} bytes"
-        )
-        for g in result.groups:
-            lines.append(f"  keep {g.keep.name}  (sha {g.digest[:12]})")
-            for path in g.redundant:
-                lines.append(f"    drop {path.name}")
-        if result.applied and result.rows_repointed:
-            moved = ", ".join(
-                f"{k}={v}" for k, v in sorted(result.rows_repointed.items())
-            )
-            lines.append(f"  provenance re-pointed to the retained copy: {moved}")
-            lines.append(
-                f"  statement rows removed: {result.statement_rows_removed}"
-            )
-        if not result.applied:
-            lines.append("  dry run -- pass --apply to delete")
-
-    if result.subsumed:
-        lines.append("")
-        lines.append(
-            f"{len(result.subsumed)} file(s) have a period fully inside another "
-            f"statement:"
-        )
-        for inner, outer in result.subsumed:
-            lines.append(f"  {inner}  covered by  {outer}")
-        lines.append(
-            "  Not deleted. A wider date range does not prove a superset of the"
-        )
-        lines.append(
-            "  data -- a template with fewer sections would cover more days with"
-        )
-        lines.append("  less content. Remove by hand if you are sure.")
-
-    _emit(data, "\n".join(lines), args.json)
+    # Pruning an archive with no journal beside it is a supported run:
+    # `prune_archive` takes None and skips the provenance re-pointing.
+    data = prune_data(prune_archive(args.archive, args.db if args.db.exists() else None,
+                                    apply=args.apply))
+    _emit(data, render_prune(data, again=_again(args)), args.json)
     return EXIT_OK
 
 
@@ -283,197 +283,92 @@ def _unreadable(exc: StatementUnreadable) -> int:
 
 
 def cmd_show(args) -> int:
-    path = _resolve_path(args)
+    path = args.path or newest_statement(args.archive)
     if path is None:
-        return _no_statements(args)
+        return _no_statements()
     try:
-        response = load(path)
+        stmt = read_statement(path)
     except StatementUnreadable as exc:
         return _unreadable(exc)
-    data = summary_data(response, path)
-    data["source_file"] = path.name
+    data: ShownSummary = {**summary_data(stmt), "source_file": path.name}
     _emit(data, render_summary(data), args.json)
     return EXIT_OK
 
 
 def cmd_demo(args) -> int:
-    """Generate a synthetic statement and ingest it into a scratch database.
-
-    Kept away from `raw/` and `journal.db` by `assert_not_real`: the archive is
-    the provenance root for every report and a statement costs an IBKR request
-    to replace, so a fake one landing there would be indistinguishable from a
-    real one afterwards.
-    """
-    from optjournal.demo import (
-        QUERY_NAME,
-        reset_demo_rows,
-        write_demo_bars,
-        write_demo_journal,
-        write_demo_statement,
-        write_demo_watchlist,
-    )
-
-    out, db = args.out, args.db
-    path = write_demo_statement(out, db)
-    with open_journal(db) as conn:
-        # Replace rather than add to. Trades dedupe on identifiers the generator
-        # derives deterministically, so a changed contract would arrive under an
-        # existing trade_id and be ignored, leaving the database describing a
-        # statement it was not built from.
-        reset_demo_rows(conn)
-        result = ingest_file(conn, path, reingest=True)
-        # Computed from whatever UNDERLYING bars are already stored, so this is
-        # a no-op on a fresh database and fills in once `bars` has run. Ordered
-        # after the ingest because the contracts it prices come from it.
-        option_bars = write_demo_bars(conn)
-        # Watched rows, so the Watchlist tab has something to render in
-        # `serve --demo` and in every sweep run. Additive and outside
-        # `reset_demo_rows`: `watchlist` is the user-input table, so a re-run must
-        # not be able to delete a symbol a reader added to their demo database.
-        watched = write_demo_watchlist(conn)
-        # The write-ups, for the same reason as the watchlist: without a
-        # seeded entry the journal layer has no rendered state anywhere, so
-        # the badge, the form and the adherence vocabulary are drawn by
-        # nothing that runs. Two of nine cards, deliberately -- see
-        # `DEMO_JOURNAL` on why the un-written state has to be on screen too.
-        journalled = write_demo_journal(conn)
-
-    payload = {
-        "query_name": QUERY_NAME, "statement": str(path), "db": str(db),
-        "trades": result.trades_inserted, "cash": result.cash_inserted,
-        "positions": result.positions_written,
-        "option_bars": option_bars,
-        "watched": watched,
-        "journalled": journalled,
-    }
-    lines = [
-        f"wrote {path.name}  ({path.stat().st_size:,} bytes)",
-        f"  {result.trades_inserted} fills, {result.cash_inserted} cash rows,"
-        f" {result.positions_written} open positions,"
-        f" {result.equity_summaries_written} NAV rows",
-        f"  database: {db}",
-    ]
-    lines += [
-        f"  {option_bars} synthetic option bar(s), priced off the stored"
-        " underlying series"
-        if option_bars else
-        "  0 synthetic option bars: no underlying series stored yet. Run"
-        f" `optjournal bars --db {db}` for the real NVDA/SPY history, then"
-        " re-run this to price the options against it."
-    ]
-    lines += [
-        f"  {journalled} write-up(s) seeded on the Trades tab"
-        if journalled else
-        "  0 write-ups seeded: the demo already holds them (a re-run never "
-        "overwrites a note you wrote)",
-    ]
-    lines += [
-        f"  {watched} watched symbol(s) added"
-        if watched else
-        "  watchlist already seeded (a re-run never removes a symbol you added)"
-    ]
-    lines += [
-        "",
-        "synthetic data -- closed round trips, a vertical spread, a roll, an",
-        "expiry, an assignment, a 0DTE trade and a credited multi-fill order.",
-        "",
-        "  optjournal serve --demo --port 8792"
-        + ("" if (out, db) == (DEFAULT_DEMO_DIR, DEFAULT_DEMO_DB)
-           else f"  # or: --db {db} --archive {out}"),
-    ]
-    _emit(payload, "\n".join(lines), args.json)
+    data = demo.build_data(demo.build(args.out, args.db))
+    _emit(data, render_demo(data), args.json)
     return EXIT_OK
 
 
 def cmd_ingest(args) -> int:
-    assets = _asset_filter(args.assets)
-    paths = args.paths or sorted(args.archive.glob("activity-*.xml"))
+    paths = args.paths or statement_files(args.archive)
     if not paths:
-        return _no_statements(args)
+        return _no_statements()
 
-    results = []
-    # SKIPPED, not fatal: one unreadable file used to stop every run at that
-    # file, so nothing archived after it was ever ingested. Named in the summary
-    # and in the exit code, so a skip never reads as a clean run.
-    unreadable: list[dict[str, str]] = []
+    results, unreadable = ingest_files(args.db, paths, reingest=args.reingest)
     with open_journal(args.db) as conn:
-        for p in paths:
-            try:
-                results.append(
-                    ingest_file(conn, p, assets=assets, reingest=args.reingest))
-            except StatementUnreadable as exc:
-                unreadable.append({"file": Path(p).name, "reason": str(exc)})
-        totals = {
-            t: conn.execute(f"SELECT COUNT(*) AS n FROM {t}").fetchone()["n"]
-            for t in ("trades", "cash_transactions", "position_snapshots", "securities")
-        }
-
-    data = {
-        "db": str(args.db),
-        "assets": ",".join(assets) or "ALL",
-        "files": [dataclasses.asdict(r) for r in results],
-        "unreadable": unreadable,
-        "totals": totals,
-    }
-    lines = [f"Ingesting {len(paths)} statement(s) -> {args.db}"
-             f"  [assets={data['assets']}]"]
-    for r in results:
-        if r.already_ingested:
-            lines.append(f"  {r.source_file}: unchanged, skipped")
-            continue
-        # Superseded rows are named only when there are any. Every statement
-        # archived before Trade Confirmations existed reports zero, and a counter
-        # that reads 0 on every line of every run teaches the eye to skip the line.
-        settled = (f" settled {r.trades_superseded}," if r.trades_superseded else "")
-        lines.append(
-            f"  {r.source_file}: trades +{r.trades_inserted}"
-            f" ({settled}dup {r.trades_skipped_existing},"
-            f" filtered {r.trades_filtered_out})"
-            f"  cash +{r.cash_inserted} (dup {r.cash_skipped_existing})"
-            f"  positions {r.positions_written}"
-            f"  securities {r.securities_written}"
-        )
-        for w in r.warnings:
-            lines.append(f"    ! {w}")
-    for u in unreadable:
-        lines.append(f"  {u['file']}: UNREADABLE, skipped")
-        lines.append(f"    ! {u['reason']}")
-    lines.append("  totals: " + ", ".join(f"{k}={v}" for k, v in totals.items()))
-    if unreadable:
-        lines.append(f"  {len(unreadable)} file(s) could not be read; see above")
-    _emit(data, "\n".join(lines), args.json)
+        data = ingest_data(conn, args.db, results, unreadable)
+    _emit(data, render_ingest(data), args.json)
     return EXIT_ERROR if unreadable else EXIT_OK
+
+
+def _again(args, command: str | None = None) -> str:
+    """`command`, by default the one `args` ran, as advice names it: with each
+    `--db`, `--archive` and `--days` it takes that this run gave a value other
+    than its default, so the run advised reads the journal and the days this one
+    read."""
+    command = command or args.cmd
+    defaults = vars(build_parser().parse_args([command]))
+    given = [token for name in ("db", "archive", "days") if name in defaults
+             and (value := getattr(args, name, None)) not in (None, defaults[name])
+             for token in (f"--{name}", str(value))]
+    return shlex.join(["optjournal", command, *given])
+
+
+def _remedy(conn, args) -> str | None:
+    """What an empty report of the journal on `conn` says fills it, by where its
+    Activity Statements are (`holding`), as a server's start reads them for its
+    first collection: nothing once it holds one, the ingest of what the run's
+    archive holds into its journal, which asks IBKR nothing, else the first
+    collection. A confirmation is no Activity Statement, so one changes none of
+    these."""
+    return {Holding.JOURNAL: None, Holding.ARCHIVED: f"Run `{_again(args, 'ingest')}`",
+            Holding.NONE: COLLECT}[holding(conn, args.archive)]
 
 
 def cmd_orders(args) -> int:
     with open_journal(args.db) as conn:
-        data = orders_data(conn)
-    _emit(data, render_orders(data), args.json)
+        data = orders_data(orders(conn, ibkr.OPT))
+        pending = provisional(conn, today=clock.today(), categories=(ibkr.OPT,))
+        remedy = _remedy(conn, args)
+    _emit(data, render_orders(data, pending, remedy=remedy), args.json)
     return EXIT_OK if data else EXIT_NO_DATA
 
 
 def cmd_positions(args) -> int:
     with open_journal(args.db) as conn:
-        data = positions_data(conn)
-    _emit(data, render_positions(data), args.json)
+        data, book, remedy = positions_data(conn), book_data(conn), _remedy(conn, args)
+    _emit(data, render_positions(data, book, remedy=remedy), args.json)
     return EXIT_OK if data else EXIT_NO_DATA
 
 
 def cmd_history(args) -> int:
-    scope = None if args.assets.strip().upper() == "ALL" else args.assets.strip().upper()
+    """One position category's history, or for ALL each one's, summed."""
     with open_journal(args.db) as conn:
-        report = build_history(conn, asset_category=scope)
-        totals = month_stats(conn, None, asset_category=scope, report=report)
-    data = history_data(report, totals)
-    _emit(data, render_history(data), args.json)
-    return EXIT_OK if report.episodes else EXIT_NO_DATA
+        data = history_data(conn, [build_history(conn, asset_category=category) for category in
+                                   ([args.assets] if args.assets else ibkr.POSITION_CATEGORIES)],
+                            today=clock.today())
+        remedy = _remedy(conn, args)
+    _emit(data, render_history(data, remedy=remedy, again=_again(args)), args.json)
+    return EXIT_OK if data["closed"] or data["open"] else EXIT_NO_DATA
 
 
 def _month_or_year(text: str) -> str:
     """`friction --month`: `2026-08` or `2026`, refused at the parser otherwise.
 
-    The period is a prefix match on stored ISO dates, so anything else matched
-    nothing and read as "no data" (exit 3) instead of a typo.
+    The period is a prefix match on stored ISO dates, so anything else would
+    match nothing and read as "no data" (exit 3) instead of a typo.
     """
     if re.fullmatch(r"\d{4}(-(0[1-9]|1[0-2]))?", text):
         return text
@@ -484,27 +379,26 @@ def _month_or_year(text: str) -> str:
 def cmd_friction(args) -> int:
     """What the broker cost, from the DATABASE rather than one statement.
 
-    Every ingested fill, narrowable to a set of asset categories and a period,
-    which is what the web page shows.
-
-    Emits JSON through the same serializer the page reads, so `--json` here and
-    the tab cannot disagree about a figure.
+    Every ingested fill, narrowable to a set of asset categories and a period.
+    The Costs tab reads the same report through the same serializer, so a scope
+    both can select reads alike, but they differ on purpose: this defaults to
+    every category and takes a period, the tab opens on options
+    (`scope.DEFAULT_COSTS`), takes no period and offers 0DTE.
     """
-    scope = CostScope.of(_asset_filter(",".join(args.assets or ())))
+    scope = FillScope.of(args.assets)
     with open_journal(args.db) as conn:
         report = build_costs(conn, scope=scope, period=args.month)
+        remedy = _remedy(conn, args)
     data = broker_costs_data(report)
-    _emit(data, render_friction(data), args.json)
-    # Rows, not a sum: a fee and its refund net to zero, and a period holding only
-    # dividend withholding has neither fills nor fees, yet both have lines to show.
-    return EXIT_OK if report.fills or report.fees or report.withholding else EXIT_NO_DATA
+    _emit(data, render_friction(data, remedy=remedy), args.json)
+    return EXIT_NO_DATA if report.is_empty else EXIT_OK
 
 
 def cmd_watch(args) -> int:
     """Manage and show the watchlist.
 
     `add`/`rm` mutate, a bare `watch` shows. Subcommand-free on purpose: three
-    sibling commands for one three-row table would be more surface than the
+    sibling commands for one small table would be more surface than the
     feature has, and `watch AAPL` reading as "add AAPL" is the shape a reader
     already expects from `git branch`.
 
@@ -515,82 +409,36 @@ def cmd_watch(args) -> int:
     name the count each dash is waiting on -- `optjournal bars` is what fills them
     in.
 
-    TWO FIELDS ARE TYPED, and they take the same key-present semantics as the
-    endpoint (`web._watchlist_write`), for the same reason: a flag not passed leaves
-    the stored value alone, while `--clear-note` and `--earnings ''` write NULL.
-    Absence and emptiness are different requests -- collapsing them is how a note
-    became impossible to clear -- and on a CLI the flag's presence is what says
-    which one this is. `--note` and `--clear-note` are mutually exclusive at the
-    parser, since a command carrying both is asking for two things at once.
-
-    A malformed `--earnings` is refused rather than stored: a format check only,
-    through the same `clock.parse_day` the endpoint uses, so the two surfaces cannot
-    disagree about what a date is.
+    The TYPED fields go through `watchlist`, the page's own writer, so a flag not
+    passed leaves the stored value alone, while `--clear-note`, `--earnings ''` and
+    an alert flag given '' write NULL. On a CLI the flag's presence is what says
+    which request this is. A refused value writes nothing, for any of the symbols
+    named.
     """
-    # Stripped before anything looks at it, so the two surfaces agree: a value
-    # emptied to spaces clears rather than storing whitespace the reader can neither
-    # see nor delete, and `--earnings '  2026-08-27 '` is the date it looks like.
-    earnings = None if args.earnings is None else args.earnings.strip()
-    if earnings and parse_day(earnings) is None:
-        print(
-            f"\n--earnings wants a YYYY-MM-DD day; {args.earnings!r} is not one."
-            f" (An earnings date is typed, so it is checked for spelling rather"
-            f" than against a calendar this journal does not have.)",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
-    # The endpoint's rule, so the page can remove whatever this adds.
-    from optjournal.web import watch_symbol
-
-    adding: list[str] = []
-    for typed in args.add or []:
-        symbol = watch_symbol(typed)
-        if symbol is None:
-            print(f"\n{typed.strip().upper()!r} is not a symbol: letters, digits, dot"
-                  f" and dash, like BRK.B.", file=sys.stderr)
-            return EXIT_CONFIG
-        adding.append(symbol)
-    # Which fields this invocation is writing, decided before the loop so the SQL
-    # is built once. A flag absent from the command line is absent from here, which
-    # is what leaves the stored value alone.
-    fields: dict[str, str | None] = {}
+    typed: dict[str, str | None] = {}
     if args.clear_note:
-        fields["note"] = None
+        typed["note"] = None
     elif args.note is not None:
-        fields["note"] = args.note.strip() or None
-    if earnings is not None:
-        fields["earnings_on"] = earnings or None
-    if fields and not args.add:
-        print(
-            "\nNothing to write to: name the symbol as well, e.g."
-            " `optjournal watch NVDA --earnings 2026-08-27`.",
-            file=sys.stderr,
-        )
+        typed["note"] = args.note
+    for column, flag in (("earnings_on", args.earnings), ("alert_above", args.alert_above),
+                         ("alert_below", args.alert_below)):
+        if flag is not None:
+            typed[column] = flag
+    adding = [watchlist.symbol(text) for text in args.add or []]
+    removing = [watchlist.symbol(text) for text in args.rm or []]
+    fields = watchlist.fields(typed)
+    if fields and not adding:
+        print("\nNothing to write to: name the symbol as well, e.g."
+              " `optjournal watch NVDA --earnings 2026-08-27`.", file=sys.stderr)
         return EXIT_CONFIG
-
-    with open_journal(args.db) as conn:
-        now = datetime.now(UTC).isoformat(timespec="seconds")
-        # Only the fields this invocation named are assigned on conflict, so a bare
-        # re-add is a no-op rather than a blanking -- the endpoint's rule, spelled
-        # the same way, because both write the same row.
-        updates = ", ".join(f"{column}=excluded.{column}" for column in fields)
+    # A unit only to write: a bare `watch` reads, and waits on no writer.
+    with write(args.db) if adding or removing else read(args.db) as conn:
         for symbol in adding:
-            conn.execute(
-                "INSERT INTO watchlist (symbol, note, earnings_on, added_at)"
-                " VALUES (:symbol, :note, :earnings_on, :added_at)"
-                " ON CONFLICT(symbol) DO "
-                + (f"UPDATE SET {updates}" if updates else "NOTHING"),
-                {"symbol": symbol, "added_at": now,
-                 "note": fields.get("note"),
-                 "earnings_on": fields.get("earnings_on")},
-            )
-        for symbol in (args.rm or []):
-            conn.execute("DELETE FROM watchlist WHERE symbol = ?", (symbol.strip().upper(),))
-        if args.add or args.rm:
-            conn.commit()
-
-        rows = watchlist_data(conn)
-    _emit(rows, render_watchlist(rows), args.json)
+            watchlist.write(conn, symbol, fields)
+        for symbol in removing:
+            watchlist.remove(conn, symbol)
+        rows = watchlist.watchlist_data(conn, Books(conn)[ibkr.OPT].campaigns)
+    _emit(rows, render_watchlist(rows, watchlist.rules_data()), args.json)
     return EXIT_OK
 
 
@@ -604,78 +452,28 @@ def cmd_market(args) -> int:
 
     Defaults to `events.DEFAULT_COUNTRIES` / `DEFAULT_IMPACTS` -- USD plus the
     feed's global rows, High and Medium -- which is the slice that moves an
-    options book, measured against a real week. Named from those constants rather
-    than spelled out here, so this and the web view cannot describe different
-    filters. `--all` is there because the table holds ten countries and the
-    default should narrow the VIEW, never the STORE (the same rule ingest learned
-    the hard way).
+    options book, measured against a real week. What it prints names the slice
+    from those constants (`events.default_scope`), so this and the web view
+    cannot describe different filters. `--all` is there because the table holds
+    every country the feed lists: the default narrows the VIEW, never the STORE.
     """
     with open_journal(args.db) as conn:
-        result: dict[str, object] = {}
-        lines: list[str] = []
-
+        refreshed = None
         if args.fetch:
-            done = refresh_calendar(conn, now=datetime.now(UTC))
-            record_run(conn, "market", status=done.status, detail=done.detail,
-                       done=done.stored, total=done.fetched)
+            outcome = run_job(job_for(Role.CALENDAR), ctx=Context(
+                Home(args.db, args.archive), interactive=True))
+            refreshed = outcome.value
             # The days ahead get no exit code of their own: the exit code is
             # ForexFactory's week, the calendar the rest is judged by.
-            if isinstance(done.ahead, EventFetchError):
-                print(f"calendar ahead failed: {done.ahead}", file=sys.stderr)
-                result["ahead_error"] = str(done.ahead)
-            else:
-                result["ahead"] = done.ahead.stored
-                lines.append(f"ahead {done.ahead.stored} listed by {AHEAD}")
-            if isinstance(done.error, EventRateLimited):
-                # EXIT_THROTTLED, not EXIT_ERROR: the same distinction the IBKR
-                # path draws, so a scheduled caller stays silent on a back-off and
-                # alerts only on something that actually changed.
-                print(f"calendar: {done.error}", file=sys.stderr)
-                return EXIT_THROTTLED
-            if done.error is not None:
-                print(f"calendar fetch failed: {done.error}", file=sys.stderr)
-                return EXIT_ERROR
-            result["fetched"] = done.fetched
-            result["stored"] = done.stored
-            noun = "event" if done.fetched == 1 else "events"
-            lines.insert(0, f"calendar {done.fetched} {noun} -> {done.stored} stored")
-
-        now = datetime.now(UTC)
-        start = int(now.timestamp())
-        end = int((now + timedelta(days=args.days)).timestamp())
-        countries = () if args.all_events else DEFAULT_COUNTRIES
-        impacts = () if args.all_events else DEFAULT_IMPACTS
-        events = upcoming(conn, start=start, end=end,
-                          countries=countries, impacts=impacts)
-        result["events"] = events
-
-    # From the shared helper rather than spelled out, because this line said
-    # "USD high-impact" while DEFAULT_IMPACTS held two grades -- a label that
-    # narrates a filter it no longer applies is worse than no label.
-    scope = "all" if args.all_events else default_scope()
-    lines.append(f"\nNext {args.days} day(s), {scope}: {len(events)} event(s)")
-    if not events:
-        lines.append("  (none stored -- run `optjournal market --fetch`)")
-    for event in events:
-        when = datetime.fromtimestamp(event["starts_at"], MARKET_TZ)
-        # The feed's judgement, attributed. Same rule as the AutoFX markup: an
-        # estimate presented as ours would read as a measurement.
-        figures = " ".join(
-            f"{label} {event[key]}"
-            for label, key in (("fc", "forecast"), ("prev", "previous"))
-            if event[key]
-        )
-        lines.append(
-            f"  {when:%a %b %-d %H:%M} {event['country']:<4}"
-            f" {event['impact']:<7} {event['title']}"
-            + (f"   [{figures}]" if figures else "")
-        )
-    if events:
-        lines.append("\n  impact is the feed's assessment, not this journal's"
-                     + (f", except rows listed ahead by {AHEAD}, which this journal"
-                        " graded" if any(e["source"] == AHEAD for e in events) else ""))
-
-    _emit(result, "\n".join(lines), args.json)
+            if refreshed.ahead_error:
+                print(f"calendar ahead failed: {refreshed.ahead_error}", file=sys.stderr)
+            if outcome.cause is not None and outcome.stop is not None:
+                code, says = _STOPS[outcome.cause]
+                print(says.format(exc=refreshed.said), file=sys.stderr)
+                return code
+        data = upcoming_data(conn, now=clock.now(), days=args.days,
+                             everything=args.all_events, refreshed=refreshed)
+    _emit(data, render_market(data, again=_again(args)), args.json)
     return EXIT_OK
 
 
@@ -687,212 +485,53 @@ def cmd_bars(args) -> int:
     prints the derived windows without spending a request, which is the way to
     see what a run would ask for before it asks.
     """
+    if args.dry_run:
+        with open_journal(args.db) as conn:
+            windows = [window_data(r) for r in bars_manifest(conn)]
+        _emit(windows, render_bars_manifest(windows), args.json)
+        return EXIT_OK if windows else EXIT_NO_DATA
 
-    def day(epoch: int) -> str:
-        return datetime.fromtimestamp(epoch, UTC).date().isoformat()
-
-    with open_journal(args.db) as conn:
-        if args.dry_run:
-            requests = bars_manifest(conn)
-            dry_run_data = [dataclasses.asdict(r) for r in requests]
-            lines = [f"{len(requests)} window(s) derived, nothing fetched"]
-            lines += [
-                f"  {r.kind:<10} {r.symbol:<20} {r.bar_size}  "
-                f"{day(r.start)} -> {day(r.end)}"
-                for r in requests
-            ]
-            _emit(dry_run_data, "\n".join(lines), args.json)
-            return EXIT_OK if requests else EXIT_NO_DATA
-
-        outcome = backfill_bars(conn)
-        data = dataclasses.asdict(outcome)
-        lines = [
-            f"{outcome.written} bar(s) stored across {outcome.requested} window(s)"
-            + (f", {outcome.skipped} with no bars at that granularity"
-               if outcome.skipped else "")
-        ]
-        lines += [f"  FAILED: {failure}" for failure in outcome.failures]
-        _emit(data, "\n".join(lines), args.json)
-        # Three statuses where the old ledger had one: `failed` when a window
-        # failed, `nothing` when the run was legitimately empty, `ok` when bars
-        # landed. That distinction is the whole point -- the old MeshClaw cron
-        # read `ok` for two days while this command wrote no bars at all.
-        record_run(
-            conn, "bars_daily",
-            status=("failed" if outcome.failures
-                    else "ok" if outcome.written else "nothing"),
-            detail=("; ".join(outcome.failures)[:400] if outcome.failures
-                    else f"{outcome.written} bar(s), {outcome.skipped} empty"),
-            done=outcome.written, total=outcome.requested,
-        )
-    if outcome.failures:
-        return EXIT_ERROR
+    run = run_job(job_for(Role.PRICES), ctx=Context(
+        Home(args.db, args.archive), interactive=True))
+    outcome = run.value
+    stored = outcome.payload()
+    _emit(stored, render_backfill(stored), args.json)
+    # Stricter than the ledger, which calls a run that wrote bars `ok`: this code
+    # is for a person at a terminal, who should see that a window failed.
+    if run.cause is not None:
+        return _STOPS[run.cause][0]
     return EXIT_OK if outcome.written else EXIT_NO_DATA
-
-
-def cmd_sweep(args) -> int:
-    """Render every page both journals can show and assert what each must hold.
-
-    Deliberately not part of `pytest`: it launches a browser once per page, so
-    it costs a minute or two where the suite costs ten seconds. The checks
-    themselves ARE in the suite -- `tests/test_sweep.py` feeds each one a
-    broken fragment and asserts it fails -- so what runs here is trusted
-    machinery over real data rather than unvalidated assertions.
-
-    Both journals by default, because they cover different ground: the real one
-    is the only source of true rates and mixed currencies, and the demo is the
-    only one holding closed round trips, rolls, spreads and a commission
-    credit.
-    """
-    from optjournal import sweep as sweep_mod
-
-    if not browser.browsers():
-        print(
-            "\nNo Chrome/Chromium found. The sweep needs a browser engine to"
-            " render the page; `pytest` covers everything that does not.",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
-
-    journals: list[tuple[str, Path, Path, str | None]] = []
-    if not args.demo_only:
-        journals.append(("real", args.db or DEFAULT_DB,
-                         args.archive or DEFAULT_ARCHIVE, args.query_id))
-    if not args.real_only:
-        journals.append(("demo", DEFAULT_DEMO_DB, DEFAULT_DEMO_DIR, None))
-
-    results = []
-    with tempfile.TemporaryDirectory(prefix="optj-sweep-") as tmp:
-        for name, db, archive_dir, query_id in journals:
-            if not Path(db).exists():
-                print(f"skipping {name}: no journal at {db}", file=sys.stderr)
-                continue
-            results.append(sweep_mod.sweep_journal(
-                name=name, db_path=Path(db), archive_dir=Path(archive_dir),
-                profile=Path(tmp) / f"profile-{name}", query_id=query_id,
-            ))
-
-    if not results:
-        return _no_statements(args) if hasattr(args, "archive") else EXIT_NO_DATA
-
-    payload = [
-        {"journal": journal, "page": label,
-         "checks": {n: {"status": v.status, "detail": v.detail} for n, v in checks}}
-        for r in results for journal, label, checks in r.pages
-    ]
-    _emit(payload, sweep_mod.format_report(results), args.json)
-    return EXIT_ERROR if any(r.failures for r in results) else EXIT_OK
-
-
-def cmd_mutate(args) -> int:
-    """Inject known defects and report which tests notice each.
-
-    Deliberately not part of `pytest`, for the same reason as `sweep`: it clones
-    the repo and runs the whole suite once per mutant, so it costs minutes where
-    the suite costs seconds.
-
-    What it answers is not "what is covered" but "what would a real bug cost". A
-    defect caught by nothing is an unguarded invariant -- that is how a 0.4-share
-    residual booking a partial close as a closed round trip was found, having
-    passed 579 tests. A defect caught by fifteen tests means fourteen are coupled
-    to something they are not about.
-
-    Judge equivalence before believing an uncaught result: some changes have no
-    observable effect, and for those "no test caught it" says nothing.
-    """
-    from optjournal import mutate
-
-    outcomes = mutate.run_all(
-        source=ROOT, workdir=args.workdir, only=tuple(args.only or ()),
-        jobs=args.jobs,
-    )
-    data = [
-        {"defect": o.mutant.key, "module": o.mutant.module,
-         "breaks": o.mutant.breaks, "status": o.status,
-         "failed": o.failed, "tests": list(o.tests), "detail": o.detail}
-        for o in outcomes
-    ]
-    _emit(data, mutate.format_report(outcomes), args.json)
-    # A mutant nothing caught, or a measurement that could not be trusted, is
-    # what a human needs to look at. Exit 1 so a scripted run can say so.
-    if any(o.status != "measured" or o.failed == 0 for o in outcomes):
-        return EXIT_ERROR
-    return EXIT_OK
 
 
 def cmd_serve(args) -> int:
     """Run the local web UI. Blocks until interrupted."""
-    from optjournal.web import serve
+    from optjournal.web import BindFailed, serve
 
-    assets = _asset_filter(args.assets)
-    # --db and --archive default to None on this subcommand, so an explicit path
-    # always wins over --demo rather than being silently redirected.
-    db = args.db or (DEFAULT_DEMO_DB if args.demo else DEFAULT_DB)
-    archive_dir = args.archive or (DEFAULT_DEMO_DIR if args.demo else DEFAULT_ARCHIVE)
-    if args.demo and args.query_id:
-        # Sync writes the fetched statement into the served archive and ingests
-        # it into the served database. Pointed at the demo pair, one click would
-        # spend an IBKR request to put real trades in the same tables as
-        # synthetic ones -- after which no figure in the journal means anything,
-        # and the archive holds a real statement in a gitignored directory.
-        raise ValueError(
-            "--demo cannot be combined with --query-id: a sync would fetch real"
-            " trades into the synthetic database. Serve the demo without a query"
-            " id, or serve the real journal without --demo."
-        )
-    # THE SAME FALLBACK `sync` HAS, and its absence here was a real outage rather
-    # than an inconsistency: `serve` now HOLDS THE SCHEDULER, so a query id that
-    # only the CLI could see meant the supervised process ran `jobs._sync` with
-    # `query_id=None` on every due tick, and the ledger filled with `failed -- no
-    # Flex query id configured` while `optjournal sync` in a shell worked fine.
-    # The query id is an identifier, not the secret -- the TOKEN is in the OS
-    # keyring (`flex.read_token`). So the environment is a channel `serve` can share
-    # with the CLI rather than a place to hide something.
-    #
-    # READ AFTER the `--demo` check, deliberately: the guard above is about an
-    # EXPLICIT flag, so a developer who exports the variable and then serves the
-    # demo gets the demo, not a refusal and not a real fetch into synthetic tables.
-    # `settings.query_id` holds the precedence (argument, environment, stored
-    # file) so `serve` and `sync` cannot each carry their own version
-    # of it -- and the STORED step is the one a launchd agent can actually see,
-    # which the environment channel above never was.
-    #
-    # ONLY THE OVERRIDE is handed over, never the stored step. Resolving the whole
-    # precedence here froze the stored id into the server and the scheduler for
-    # the life of the process: an id saved in Settings later never reached the Run
-    # button or the scheduled sync, and the page called the startup id an
-    # override. The server and each job run read the stored step themselves.
-    query_id = None if args.demo else settings.query_id_override(args.query_id)
+    served = default_home().demo if args.demo else default_home()
+    db = args.db or served.journal
+    archive_dir = args.archive or served.archive
+    # ONLY THE ARGUMENT, as `ServeConfig.query_id` says: resolved here, the stored
+    # id would be frozen into the server and the scheduler for the life of the
+    # process, so an id saved in Settings later would never reach a sync.
+    query_id = args.query_id
     # A ROTATING LOG, FOR SERVE ONLY. This is the long-lived process -- the one
     # whose reconciler logs every tick -- and macOS rotates nothing for a launchd
     # agent's stdout, so a supervised `serve` would otherwise append to one file
     # forever. A one-shot `optjournal bars` needs no such thing and should not
     # leave a file behind. Beside the journal served, so a `serve --db` in a
     # scratch folder (the test suite's) never writes into the real one's log.
-    logs.configure(Path(db).parent)
+    logs.configure(_level(args), Home(db, archive_dir))
 
     try:
         restart = serve(
             db_path=db,
             archive_dir=archive_dir,
             query_id=query_id,
-            assets=assets,
-            host=args.host,
             port=args.port,
-            # OFF for the demo, unconditionally and regardless of the flag: the
-            # demo journal must never fetch anything, and a scheduler pointed at a
-            # synthetic archive would spend a real IBKR request to fill it.
-            scheduler=bool(args.scheduler) and not args.demo,
-            # And told, because the server resolves the stored query id per
-            # request: `query_id=None` above did not stop a Sync click from
-            # fetching the real statement into the demo.
-            demo=bool(args.demo),
+            scheduler=bool(args.scheduler),
         )
-    except ValueError as exc:
+    except BindFailed as exc:
         print(f"\n{exc}", file=sys.stderr)
-        return EXIT_CONFIG
-    except OSError as exc:
-        print(f"\nCould not bind {args.host}:{args.port}: {exc}", file=sys.stderr)
         return EXIT_ERROR
     return EXIT_RESTART if restart else EXIT_OK
 
@@ -900,233 +539,29 @@ def cmd_serve(args) -> int:
 def cmd_prepare(_args) -> int:
     """Bring the journal home before the server starts. The launcher runs this.
 
-    Reports and never fails: a journal that could not be moved still opens from
-    where it is, and the launcher starts the server either way.
+    Reports what it could not do rather than failing on it: a journal that could
+    not be moved still opens from where it is. Only a wait on another start's
+    prepare that never ends stops it (EXIT_LOCKED), and the launcher starts the
+    server either way.
     """
-    for line in install.prepare():
+    for line in install.prepare(default_home()):
         print(line)
     return EXIT_OK
 
 
-def _git(*argv: str) -> tuple[int, str]:
-    """Run one git command in the journal's own directory.
-
-    `ROOT`, not the caller's cwd: `optjournal update` is meant to work from
-    anywhere, and a `git pull` that silently updated whichever repository the
-    shell happened to be sitting in would be a genuinely bad surprise.
-    """
-    import subprocess
-
-    proc = subprocess.run(
-        ["git", *argv], cwd=ROOT, capture_output=True, text=True, check=False,
-    )
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
-
-
-def _find_uv() -> str | None:
-    """The `uv` that installs this app's dependencies, or None if there is none.
-
-    `$UV` first, which `uv run` exports, so `uv run optjournal update` finds the
-    uv that started it. Then PATH. Then where uv's installer puts it, which a
-    shell that has not re-read its profile since the install (and a
-    double-clicked Start file) may not have on PATH.
-    """
-    import shutil
-
-    exported = os.environ.get("UV")
-    if exported and Path(exported).is_file():
-        return exported
-    found = shutil.which("uv")
-    if found:
-        return found
-    name = "uv.exe" if sys.platform == "win32" else "uv"
-    for folder in (Path.home() / ".local" / "bin", Path.home() / ".cargo" / "bin"):
-        if (folder / name).is_file():
-            return str(folder / name)
-    return None
-
-
-#: Run by `update` in a NEW process once the pull is done. This process loaded
-#: the old `db.py` before pulling, so migrating in-process ran the old code's
-#: migrations and reported the old schema version.
-_MIGRATE = (
-    "import sys; from pathlib import Path; from optjournal.db import connect, migrate; "
-    "c = connect(Path(sys.argv[1])); migrate(c); "
-    "print(c.execute('SELECT MAX(version) FROM schema_version').fetchone()[0]); c.close()"
-)
-
-
-def _serving_here(timeout_s: float = 1.0) -> bool:
-    """Whether optjournal answers on this machine's port (`$OPTJOURNAL_PORT`, else
-    8765), judged by the page's title as the launcher does.
-
-    `launcher/app.py`'s `_whats_on` is the twin, and they cannot share this: the
-    launcher runs before the virtual environment exists, so it imports nothing
-    from this package. Both read up to the title within ONE deadline, because
-    `timeout_s` bounds each read and a program that trickles bytes on that port
-    otherwise holds the probe for as long as it streams (12.1s measured here).
-    """
-    import http.client
-    import time
-
-    port = int(os.environ.get("OPTJOURNAL_PORT") or 8765)
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
-    try:
-        conn.request("GET", "/")
-        response = conn.getresponse()
-        deadline, raw = time.monotonic() + timeout_s, b""
-        while len(raw) < 4096 and b"</title>" not in raw and time.monotonic() < deadline:
-            chunk = response.read1(4096 - len(raw))
-            if not chunk:
-                break
-            raw += chunk
-        head = raw.decode("utf-8", "replace")
-    except (OSError, http.client.HTTPException):
-        return False
-    finally:
-        conn.close()
-    title = re.search(r"<title>([^<]*)</title>", head)
-    return bool(title and "optjournal" in title.group(1))
+def cmd_migrate(args) -> int:
+    """Bring the journal at PATH to this code's schema and print the version it
+    is stamped at. `optjournal update` runs this in the code it has just pulled."""
+    with open_journal(args.path):
+        print(SCHEMA_VERSION)
+    return EXIT_OK
 
 
 def cmd_update(args) -> int:
-    """Fast-forward this journal to the latest published commit.
-
-    THE UPDATE MECHANISM FOR A GIT INSTALL, which is what this is: the code is a
-    clone, so `git pull` is the delivery channel and there is no second one to
-    build. What this adds over typing `git pull` is the three things that have to
-    happen with it -- dependencies resolved, schema migrated, and a refusal when
-    the tree is not in a state where a fast-forward is safe.
-
-    Refuses rather than merges, always. `--ff-only` is the whole safety model: a
-    friend running this has no local commits to preserve, so anything that is not
-    a fast-forward means their clone has diverged in a way a tool should not
-    guess about. Uncommitted edits to tracked files are refused for the same
-    reason: a pull that stashed someone's edits without being asked is a worse
-    outcome than stopping. Untracked files are not edits (Finder writes
-    `.DS_Store` into every folder it opens), and git itself refuses a pull that
-    would overwrite one.
-
-    Neither uv call rewrites `uv.lock`: a rewritten lock is a modified tracked
-    file, which would then block every later update. The sync is `--locked`, so
-    a release whose lock does not match its pyproject (a publishing mistake) is
-    refused by name before anything is migrated, rather than installing the old
-    lock and failing later on a missing module. The migration then runs
-    `--frozen` against the lock the sync has just checked.
-
-    The migration runs in a NEW process, after the pull and `uv sync`, so it is
-    the new code's (see `_MIGRATE`). A failing one is reported here, rather than
-    by the next `serve` at a moment nobody is watching.
-    """
-    if args.json:
-        print("`update` reports its progress as it goes, so it has no --json output.",
-              file=sys.stderr)
-        return EXIT_CONFIG
-
-    code, remote = _git("remote")
-    if code != 0 or not remote:
-        print(
-            "No git remote, so there is nothing to update from. This command is "
-            "for a clone installed from a repository; see the README.",
-            file=sys.stderr,
-        )
-        return EXIT_CONFIG
-
-    # Local, so a clone that cannot be updated is told so without a network call.
-    code, _ = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if code != 0:
-        print("Nothing to update from: this clone is not on a branch that tracks a "
-              "remote (a detached HEAD, or a branch of your own). Switch back to "
-              "the branch you cloned, usually with `git switch main`.",
-              file=sys.stderr)
-        return EXIT_CONFIG
-
-    code, dirty = _git("status", "--porcelain", "--untracked-files=no")
-    if code == 0 and dirty:
-        print("Refusing to update: this working tree has uncommitted changes.\n"
-              f"{dirty}\n\nCommit or discard them first.", file=sys.stderr)
-        return EXIT_CONFIG
-
-    code, out = _git("fetch", "--quiet")
-    if code != 0:
-        print(f"Could not reach the remote: {out}", file=sys.stderr)
-        return EXIT_ERROR
-
-    _, head = _git("rev-parse", "--short=9", "HEAD")
-    _, counts = _git("rev-list", "--left-right", "--count", "HEAD...@{u}")
-    ahead, behind = (int(n) for n in counts.split())
-    if not behind:
-        extra = (f", with {ahead} local commit(s) the remote does not have"
-                 if ahead else "")
-        print(f"Already up to date ({head}){extra}.")
-        return EXIT_OK
-    if ahead:
-        print(f"Refusing to update: this clone and the remote have diverged "
-              f"({ahead} local commit(s), {behind} new on the remote), so a "
-              "fast-forward is not possible. Sort that out by hand: a tool "
-              "guessing here would be guessing about your work.", file=sys.stderr)
-        return EXIT_ERROR
-
-    _, log = _git("log", "--oneline", "HEAD..@{u}")
-    print(f"{behind} new commit(s):")
-    print(log)
-    if args.check:
-        print("\n--check, so nothing was changed. Run `optjournal update` to apply.")
-        return EXIT_OK
-
-    # Before the pull: new code on the old dependencies is an install that may
-    # not start, and without uv this command could not finish what it began.
-    uv = _find_uv()
-    if uv is None:
-        print("Refusing to update: uv was not found ($UV, PATH, ~/.local/bin), "
-              "so the new code's dependencies could not be installed. Run this "
-              "as `uv run optjournal update`.", file=sys.stderr)
-        return EXIT_CONFIG
-
-    code, out = _git("pull", "--ff-only", "--quiet")
-    if code != 0:
-        print(f"\nFast-forward refused, so nothing changed: {out}", file=sys.stderr)
-        return EXIT_ERROR
-
-    # Dependencies BEFORE the schema: a migration added in the new commits may
-    # import something the old lockfile does not have, and `uv sync` failing
-    # after a partial migration is the one ordering that leaves a journal in a
-    # state neither commit describes.
-    import subprocess
-
-    print("\nResolving dependencies...")
-    synced = subprocess.run([uv, "sync", "--locked", "--quiet"], cwd=ROOT, check=False)
-    if synced.returncode != 0:
-        print("`uv sync` failed, so the journal was not migrated. The code is "
-              "updated but its dependencies are not. If uv says the lockfile needs "
-              "to be updated, the release was published with a stale uv.lock: wait "
-              "for a fixed release and run `optjournal update` again.",
-              file=sys.stderr)
-        return EXIT_ERROR
-
-    db = args.db or DEFAULT_DB
-    if db.exists() and _serving_here():
-        # The running server is the OLD code, and it migrates on every request:
-        # a migration now would be rolled back by it on its next page load, and
-        # forward again at the restart. The restart migrates with the new code.
-        print("\nThe journal was not migrated: optjournal is running with the old "
-              "code. Stop it and start it again, and it migrates the journal with "
-              "the new code as it starts.")
-    elif db.exists():
-        migrated = subprocess.run(
-            [uv, "run", "--frozen", "--quiet", "python", "-c", _MIGRATE, str(db)],
-            cwd=ROOT, capture_output=True, text=True, check=False)
-        if migrated.returncode != 0:
-            print(f"\nThe code is updated, but migrating the journal failed, and "
-                  f"optjournal will not open it until that is fixed:\n"
-                  f"{migrated.stderr.strip()}", file=sys.stderr)
-            return EXIT_ERROR
-        print(f"Schema at version {migrated.stdout.strip()}.")
-
-    _, now = _git("rev-parse", "--short=9", "HEAD")
-    print(f"\nUpdated to {now}. Restart `optjournal serve` to pick it up: "
-          "the server re-reads the page on every request but loads its Python "
-          "once, at startup.")
+    """Fast-forward this git clone to the latest published commit, printing what
+    `updates.fast_forward` reports as it goes."""
+    for line in fast_forward(ROOT, Home(args.db, default_home().archive), check=args.check):
+        print(line)
     return EXIT_OK
 
 
@@ -1146,16 +581,28 @@ def _prompt_token(existing: bool) -> str | None:
             return entered
         if existing:
             return None
-        print("  A token is required. Client Portal → Settings → Flex Web Service.")
+        print(f"  A token is required. Generate one in {ibkr.TOKEN_PAGE}.")
+
+
+def _anyone_can_answer() -> bool:
+    """Whether a person can answer a prompt: stdin is a terminal, and on Windows,
+    where `getpass` reads the console in place of the interpreter's own stdin, a
+    console. A stdin read from NUL says it is a terminal there, NUL being a
+    character device."""
+    if sys.platform == "win32" and sys.__stdin__ is not None and sys.stdin is sys.__stdin__:
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())))
+    return sys.stdin.isatty()
 
 
 def cmd_setup(args) -> int:
     """Store the Flex token and query id, so a fresh install works after this.
 
-    The one command a new journal needs, and it exists because the setup it
-    replaces was a macOS-specific `security add-generic-password` invocation
-    copied out of a README plus an id remembered in a shell. Neither survives
-    handing this journal to somebody else, which is the case this is for.
+    The one command a new journal needs, so a journal handed to somebody else
+    is set up without a shell recipe copied out of a README.
 
     The token goes to the OS keyring through `keyring` rather than the `security`
     binary: same store on macOS, but it also works on Linux and Windows, and it
@@ -1166,30 +613,34 @@ def cmd_setup(args) -> int:
     `--query-id`, `--no-verify`), because the first thing anyone automating an
     install needs is a way to run this without a TTY.
     """
-    import getpass as _getpass
-
-    import keyring
-
-    account = _getpass.getuser()
-    stored_token = keyring.get_password(KEYRING_SERVICE, account)
-    stored_qid = settings.read().get("query_id")
+    # A value that cannot be a token counts as none, so a blank answer cannot
+    # keep it, and a keyring that cannot be read stops setup with its cause. The
+    # one read: the collection below is handed what it read.
+    stored_token: str | None
+    try:
+        stored_token = read_token()
+    except Exception as exc:
+        if cause_of(exc) not in (Cause.TOKEN_MISSING, Cause.TOKEN_REJECTED):
+            raise
+        stored_token = None
+    stored = stored_token is not None
+    home = default_home()
+    stored_qid = settings.read(home).stored.get("query_id")
+    # Whether anyone can answer a prompt, decided once for both. Without a TTY
+    # setup stores what it was given and leaves the rest alone: prompting into
+    # a dead stdin is how a scripted install hangs forever.
+    interactive = _anyone_can_answer()
 
     if args.token_stdin:
         token = sys.stdin.read().strip() or None
-        if not token and not stored_token:
+        if not token and not stored:
             print("No token on stdin, and none stored.", file=sys.stderr)
             return EXIT_CONFIG
-    elif args.query_id and not sys.stdin.isatty():
-        # A query id was given with no TTY to prompt on: configure what we can
-        # and leave the token alone rather than blocking on input nobody can
-        # provide. Silently prompting into a dead stdin is how a scripted
-        # install hangs forever.
-        token = None
     else:
-        token = _prompt_token(bool(stored_token))
+        token = _prompt_token(stored) if interactive else None
 
     query_id = args.query_id
-    if not query_id and sys.stdin.isatty():
+    if not query_id and interactive:
         shown = f" [{stored_qid}]" if stored_qid else ""
         query_id = input(f"Flex Query ID{shown}: ").strip() or None
     # The query id is SAVED FIRST. A settings file that cannot be written (a
@@ -1198,29 +649,30 @@ def cmd_setup(args) -> int:
     # journal holding a token and no query id while this run exits as failed.
     if query_id:
         try:
-            settings.update(query_id=query_id)
+            settings.update(home, query_id=query_id)
         except OSError as exc:
-            print(f"Could not save the query id to {settings.path_for()}: {exc}\n"
+            print(f"Could not save the query id to {home.settings}: {exc}\n"
                   "Nothing was stored. Fix that and run `optjournal setup` again.",
                   file=sys.stderr)
             return EXIT_ERROR
 
     if token:
-        # Through `flex.write_token`, not `keyring` directly: the settings page
+        # Through `keychain.write_token`, not `keyring` directly: the settings page
         # writes the same entry, and two callers spelling the service name for
         # themselves is how one of them ends up storing a token the other cannot
         # find. It also strips the newline a pasted token arrives with.
-        write_token(token, account)
+        write_token(token)
+        settings.token_stored(home)
 
-    effective_qid = settings.query_id(query_id)
-    have_token = bool(token or stored_token)
+    effective_qid = settings.read(home, query_id=query_id).query_id.value
+    have_token = bool(token or stored)
     print()
     print(f"token      {'stored in the OS keyring' if have_token else 'MISSING'}"
-          f" (service {KEYRING_SERVICE}, account {account})")
+          f" (service {KEYRING_SERVICE}, account {keyring_account()})")
     print(f"query id   {effective_qid or 'MISSING'}")
-    print(f"settings   {settings.path_for()}")
-    print(f"database   {DEFAULT_DB}")
-    print(f"archive    {DEFAULT_ARCHIVE}")
+    print(f"settings   {home.settings}")
+    print(f"database   {home.journal}")
+    print(f"archive    {home.archive}")
 
     if not have_token or not effective_qid:
         print("\nIncomplete: run `optjournal setup` again.", file=sys.stderr)
@@ -1228,22 +680,22 @@ def cmd_setup(args) -> int:
 
     # VERIFIED BY USE, not by inspecting the values. A token that is the right
     # shape and a query id that is a plausible number still fail together at
-    # IBKR, and finding that out on the first real sync -- possibly from a cron,
-    # days later -- is the failure this avoids. It costs one request against the
-    # lockout budget, which is why it can be turned off.
-    if args.verify:
-        print("\nVerifying against IBKR (one request)...")
-        try:
-            read_token(account)
-            result = fetch(effective_qid, archive_dir=DEFAULT_ARCHIVE,
-                           lock_timeout_s=FETCH_LOCK_TIMEOUT_S)
-        except FetchCooldown as exc:
-            print(f"  skipped: {exc}")
-        else:
-            print(f"  ok: {result.raw_bytes:,} bytes -> {result.raw_path.name}")
-            print("\nNext:  optjournal ingest && optjournal serve")
-            return EXIT_OK
-    print("\nNext:  optjournal sync && optjournal serve")
+    # IBKR, and finding that out on the first scheduled sync, possibly days
+    # later, is the failure this avoids. It is the journal's first
+    # collection, as a token saved in the page starts it, and its sync costs one
+    # request against the lockout budget, which is why it can be turned off.
+    if not args.verify:
+        print("\nNext:  `optjournal sync`, then `optjournal serve`")
+        return EXIT_OK
+    print("\nCollecting from IBKR (one request)...")
+    ctx = Context(home, query_id=query_id, interactive=True, token=token or stored_token)
+    for job in in_order(job_for(role) for role in FIRST_COLLECTION):
+        outcome = run_job(job, ctx=ctx)
+        if (job.role is Role.SYNC and outcome.cause not in (None, Cause.COOLDOWN)
+                and outcome.stop is not None):
+            raise outcome.stop
+        print(f"  {job.label}: {outcome.status}, {outcome.detail}")
+    print("\nNext:  `optjournal serve`")
     return EXIT_OK
 
 
@@ -1256,66 +708,34 @@ def cmd_confirms(args) -> int:
     decides which wins, so running this never costs you settled figures.
 
     A separate command rather than a flag on `sync`, because the two are different
-    queries on different cadences with different budgets -- and because a cron that
-    wants one must not be able to accidentally get the other.
+    queries on different cadences with different budgets.
+
+    The `confirm` job, waiting its turn behind another run of it and behind
+    another fetch, as `sync` does.
     """
-    query_id = settings.confirm_query_id(args.query_id)
-    if not query_id:
+    home = Home(args.db, args.archive)
+    if not settings.read(home, confirm_query_id=args.query_id).confirm_query_id.value:
         print(
-            "No Trade Confirmation query ID. Create the query in Client Portal "
-            "(Performance & Reports -> Flex Queries -> the + under Trade "
-            "Confirmation Flex Query Templates), then set it in the page under "
-            "Settings, pass it as an argument, or export "
-            "$OPTJOURNAL_CONFIRM_QUERY_ID.",
+            f"No Trade Confirmation query ID. Create the query in {ibkr.QUERY_PAGE} (the +"
+            " under Trade Confirmation Flex Query Templates), then set it in the page under "
+            f"Settings, pass it as an argument, or export ${CONFIRM_QUERY_ID_ENV}.",
             file=sys.stderr,
         )
         return EXIT_CONFIG
 
-    with open_journal(args.db) as conn:
-        base = journal_base_currency(conn)
-        if not base:
-            print(
-                "No ingested statement to read the base currency from. Run "
-                "`optjournal sync` first: a confirm carries no base-currency "
-                "conversion, so the journal has to know what it is converting to.",
-                file=sys.stderr,
-            )
-            return EXIT_CONFIG
-        result = fetch_confirms(
-            query_id, archive_dir=args.archive,
-            from_date=args.from_date, to_date=args.to_date, force=args.force,
-            # `force` already skips the cooldown check; zeroing the window as well
-            # said the same thing twice, and two spellings of one intent are how
-            # they eventually disagree.
-            cooldown_s=CONFIRM_COOLDOWN_S,
-            lock_timeout_s=FETCH_LOCK_TIMEOUT_S,
-        )
-        ingested = ingest_confirms(
-            conn, result.raw_path, base_currency=base,
-            assets=_asset_filter(args.assets),
-        )
-
-    data = {
-        "query_id": query_id,
-        "archive": result.raw_path.name,
-        "raw_bytes": result.raw_bytes,
-        "new_trades": ingested.trades_inserted,
-        "updated_trades": ingested.trades_superseded,
-        "already_known": ingested.trades_skipped_existing,
-        "warnings": ingested.warnings,
-    }
-    lines = [
-        f"confirms {query_id}  {result.raw_bytes:,} bytes -> {result.raw_path.name}",
-        f"  {ingested.trades_inserted} new, {ingested.trades_superseded} updated, "
-        f"{ingested.trades_skipped_existing} already known",
-    ]
-    # Every same-session fill is PROVISIONAL, and saying so once here is cheaper
-    # than a reader discovering tomorrow that a figure moved.
-    if ingested.trades_inserted:
-        lines.append("  same-session fills: base-currency figures are estimated at "
-                     "a live FX rate until the Activity Statement lands")
-    lines.extend(f"  ! {w}" for w in ingested.warnings)
-    _emit(data, "\n".join(lines), args.json)
+    outcome = run_job(job_for(Role.CONFIRMS), ctx=Context(
+        home, confirm_query_id=args.query_id,
+        from_date=args.from_date, to_date=args.to_date, force=args.force,
+        interactive=True,
+    ))
+    if outcome.cause is not None and outcome.stop is not None:
+        raise outcome.stop
+    if outcome.value is None:
+        # Nothing fetched: the job's detail says what it is waiting for, a
+        # statement, which the next sync lands.
+        print(f"\nNothing fetched: {outcome.detail}.", file=sys.stderr)
+        return EXIT_NO_DATA
+    _emit(outcome.value, render_confirms(outcome.value), args.json)
     return EXIT_OK
 
 
@@ -1326,91 +746,80 @@ def cmd_sync(args) -> int:
     and throttling told apart from a real failure, because a scheduler that cannot
     tell those apart either spams or hides outages.
     """
-    query_id = settings.query_id(args.query_id)
-    if not query_id:
-        print(
-            "No Flex query ID. Run `optjournal setup`, pass it as an argument, "
-            "or set OPTJOURNAL_QUERY_ID.",
-            file=sys.stderr,
-        )
+    home = Home(args.db, args.archive)
+    if not _query_id(args, home):
         return EXIT_CONFIG
 
-    # ONE SYNC PATH, shared with `POST /api/sync` and the `sync` job. This used to
-    # be a second implementation of the same sequence, and the two had already
-    # drifted: `new_trades` held the row LIST here and a COUNT in web.py -- one
-    # name, two types, computed from the same table. Nothing broke only because
-    # each consumer had met just one producer.
-    with open_journal(args.db) as conn:
-        try:
-            data = sync_journal(
-                conn=conn,
-                archive_dir=args.archive,
-                query_id=query_id,
-                assets=_asset_filter(args.assets),
-                from_date=args.from_date,
-                to_date=args.to_date,
-                force=args.force,
-                lock_timeout_s=FETCH_LOCK_TIMEOUT_S,
-            )
-        except (FetchCooldown, TokenMissing, TokenRejected, FetchLockTimeout) as exc:
-            # RECORDED BEFORE RE-RAISING, so `main`'s handlers still decide the exit
-            # code and the message. A hand-run sync used to be invisible to the
-            # ledger, which is how a backed-off job stayed backed off while the
-            # command line was syncing perfectly.
-            record_manual_sync(conn, exc)
-            raise
-        record_manual_sync(conn, data)
-    new_trade_rows = data["new_trade_rows"]
-
-    lines = [f"sync {query_id}  {data['raw_bytes']:,} bytes -> {data['archive']}"]
-    lines.append(f"  {data['summary']}")
-    for t in new_trade_rows:
-        lines.append(
-            f"    {t['trade_date']}  {t['symbol']:<24}"
-            f" {t['open_close'] or '-'} {t['buy_sell'] or '-':<4}"
-            f" qty {t['quantity']:>5} @ {t['trade_price']}"
-            f"  comm {t['ib_commission']}  {t['currency']}"
-        )
-    if data["snapshot"]:
-        lines.append(f"  snapshot {data['snapshot']}")
-    for w in data["warnings"]:
-        lines.append(f"  ! {w}")
-    _emit(data, "\n".join(lines), args.json)
-    return EXIT_OK
+    # The `sync` job, waiting its turn behind another run of it and behind another
+    # fetch rather than answering busy: a person asked, and has nothing else to do.
+    outcome = run_job(job_for(Role.SYNC), ctx=Context(
+        home, query_id=args.query_id,
+        from_date=args.from_date, to_date=args.to_date, force=args.force,
+        interactive=True,
+    ))
+    if outcome.cause is not None and outcome.stop is not None:
+        raise outcome.stop
+    synced: SyncResult = outcome.value
+    report: SyncReport = {"ok": True, "kind": "synced", **synced}
+    _emit(report, render_sync(report), args.json)
+    # As `optjournal ingest` exits for the archive it folded.
+    return EXIT_ERROR if fold_unread(synced["folded"]) else EXIT_OK
 
 
-def _no_statements(args) -> int:
-    print(
-        f"No archived statements in {args.archive}.\n"
-        f"Run `optjournal fetch <query-id>` first.",
-        file=sys.stderr,
-    )
+def _no_statements() -> int:
+    print(NO_STATEMENTS, file=sys.stderr)
     return EXIT_NO_DATA
 
 
-# -------------------------------------------------------------------- parsing
-
-
 def build_parser() -> argparse.ArgumentParser:
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true", help="emit JSON")
-    verbosity = common.add_mutually_exclusive_group()
+    # Resolved now, per parser, so `$OPTJOURNAL_HOME` set after import still
+    # moves every default with the settings file.
+    home = default_home()
+    archive_default, db_default = home.archive, home.journal
+    demo_dir, demo_db = home.demo.archive, home.demo.journal
+    # Every command takes -v and -q; only the ones that emit a payload, `--json`.
+    levels = argparse.ArgumentParser(add_help=False)
+    verbosity = levels.add_mutually_exclusive_group()
     verbosity.add_argument(
         "-v", "--verbose", action="store_true", help="log progress to stderr"
     )
     verbosity.add_argument(
         "-q", "--quiet", action="store_true", help="suppress warnings"
     )
+    common = argparse.ArgumentParser(add_help=False, parents=[levels])
+    common.add_argument("--json", action="store_true", help="emit JSON")
 
     archive = argparse.ArgumentParser(add_help=False)
     archive.add_argument(
-        "--archive", type=Path, default=DEFAULT_ARCHIVE, help="raw statement archive"
+        "--archive", type=Path, default=archive_default, help="raw statement archive"
     )
 
     database = argparse.ArgumentParser(add_help=False)
     database.add_argument(
-        "--db", type=Path, default=DEFAULT_DB, help="journal database"
+        "--db", type=Path, default=db_default, help="journal database"
     )
+
+    # For `serve`, whose --demo picks other paths. None is "not given", so an
+    # explicit path always wins. Overriding the parents above per command would
+    # not do it: argparse's set_defaults mutates the shared action objects, so the
+    # override would leak into every other command, leaving them archive=None.
+    chosen_paths = argparse.ArgumentParser(add_help=False)
+    chosen_paths.add_argument("--archive", type=Path, default=None,
+                              help=f"raw statement archive (default: {archive_default})")
+    chosen_paths.add_argument("--db", type=Path, default=None,
+                              help=f"journal database (default: {db_default})")
+
+    query = argparse.ArgumentParser(add_help=False)
+    query.add_argument("query_id", nargs="?",
+                       help=f"Flex Query ID; {settings.fallback(QUERY_ID_ENV)}")
+
+    window = argparse.ArgumentParser(add_help=False)
+    window.add_argument("--from", dest="from_date", metavar="DATE",
+                        help="YYYYMMDD or YYYY-MM-DD period override")
+    window.add_argument("--to", dest="to_date", metavar="DATE",
+                        help="YYYYMMDD or YYYY-MM-DD period override")
+    window.add_argument("--force", action="store_true",
+                        help="bypass the local per-query fetch cooldown")
 
     ap = argparse.ArgumentParser(
         prog="optjournal",
@@ -1418,18 +827,11 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--version", action="version", version=f"optjournal {__version__}")
+    ap.add_argument("--version", action="version", version=f"optjournal {current_version()}")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    p = sub.add_parser("fetch", parents=[common, archive],
+    p = sub.add_parser("fetch", parents=[common, archive, query, window],
                        help="download and archive a Flex query")
-    p.add_argument("query_id", help="Flex Query ID from Client Portal")
-    p.add_argument("--from", dest="from_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--to", dest="to_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--force", action="store_true",
-                   help="bypass the local per-query fetch cooldown")
     p.set_defaults(func=cmd_fetch)
 
     p = sub.add_parser("statements", parents=[common, archive, database],
@@ -1450,10 +852,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("path", type=Path, nargs="?", help="defaults to newest")
     p.set_defaults(func=cmd_show)
 
-    p = sub.add_parser("friction", parents=[common, database],
+    p = sub.add_parser("friction", parents=[common, archive, database],
                        help="what the broker cost, from the journal (any scope)")
-    p.add_argument("--assets", nargs="*", metavar="CAT",
-                   help="asset categories to include (default: every category)")
+    p.add_argument("--assets", nargs="*", action=_Assets, default=ASSET_FILTER_ALL,
+                   metavar="CAT", help="IBKR asset categories, as OPT,STK or OPT STK,"
+                                       " or ALL (default: ALL)")
     p.add_argument("--month", metavar="YYYY-MM", type=_month_or_year,
                    help="narrow to one month or year (default: the whole journal)")
     p.set_defaults(func=cmd_friction)
@@ -1461,32 +864,30 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("ingest", parents=[common, archive, database],
                        help="fold archived statements into the database")
     p.add_argument("paths", type=Path, nargs="*", help="defaults to all archived")
-    p.add_argument("--assets", default="ALL", metavar="LIST",
-                   help="asset categories to store, or ALL (default: ALL)")
     p.add_argument("--reingest", action="store_true",
                    help="re-process files already ingested")
     p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("demo", parents=[common],
                        help="generate synthetic data in a scratch archive and DB")
-    p.add_argument("--out", type=Path, default=DEFAULT_DEMO_DIR,
-                   help=f"archive directory (default: {DEFAULT_DEMO_DIR})")
-    p.add_argument("--db", type=Path, default=DEFAULT_DEMO_DB,
-                   help=f"database (default: {DEFAULT_DEMO_DB})")
+    p.add_argument("--out", type=Path, default=demo_dir,
+                   help=f"archive directory (default: {demo_dir})")
+    p.add_argument("--db", type=Path, default=demo_db,
+                   help=f"database (default: {demo_db})")
     p.set_defaults(func=cmd_demo)
 
-    p = sub.add_parser("orders", parents=[common, database],
+    p = sub.add_parser("orders", parents=[common, archive, database],
                        help="option orders with partial fills collapsed")
     p.set_defaults(func=cmd_orders)
 
-    p = sub.add_parser("positions", parents=[common, database],
+    p = sub.add_parser("positions", parents=[common, archive, database],
                        help="current option book")
     p.set_defaults(func=cmd_positions)
 
-    p = sub.add_parser("history", parents=[common, database],
+    p = sub.add_parser("history", parents=[common, archive, database],
                        help="closed-position P&L, one row per round trip")
-    p.add_argument("--assets", default="OPT", metavar="CAT",
-                   help="asset category to report, or ALL (default: OPT)")
+    p.add_argument("--assets", type=_one_category, default=ibkr.OPT, metavar="CAT",
+                   help=f"{' or '.join(ibkr.POSITION_CATEGORIES)}, or ALL (default: OPT)")
     p.set_defaults(func=cmd_history)
 
     p = sub.add_parser("watch", parents=[common, database],
@@ -1505,11 +906,15 @@ def build_parser() -> argparse.ArgumentParser:
                       help="remove the note from the symbols named")
     p.add_argument("--earnings", metavar="YYYY-MM-DD",
                    help="the next earnings date for the symbols named, as YOU "
-                        "know it -- no source this journal reaches publishes one. "
-                        "Pass '' to remove a date")
+                        "know it; it wins over the date the page fetches from "
+                        "Nasdaq. Pass '' to remove a date")
+    for side in ("above", "below"):
+        p.add_argument(f"--alert-{side}", metavar="PRICE",
+                       help=f"ring the page's bell when the price is {side} this level;"
+                            f" pass '' to remove it")
     p.set_defaults(func=cmd_watch)
 
-    p = sub.add_parser("market", parents=[common, database],
+    p = sub.add_parser("market", parents=[common, archive, database],
                        help="economic calendar: fetch this week, or show what is stored")
     p.add_argument("--fetch", action="store_true",
                    help="pull this week from the feed, and the days after it from "
@@ -1521,23 +926,29 @@ def build_parser() -> argparse.ArgumentParser:
                    help="every country and impact, not just the default slice")
     p.set_defaults(func=cmd_market)
 
-    p = sub.add_parser("bars", parents=[common, database],
+    p = sub.add_parser("bars", parents=[common, archive, database],
                        help="backfill price bars for the windows positions imply")
     p.add_argument("--dry-run", action="store_true",
                    help="print the derived windows without fetching anything")
     p.set_defaults(func=cmd_bars)
 
-    p = sub.add_parser("prepare", parents=[common],
+    p = sub.add_parser(PREPARE, parents=[levels],
                        help="move the journal to its home folder (the Start file runs this)")
     p.set_defaults(func=cmd_prepare)
 
-    p = sub.add_parser("update", parents=[common, database],
+    p = sub.add_parser("migrate", parents=[levels],
+                       help="bring a journal to this code's schema and print its"
+                            " version (`update` runs this)")
+    p.add_argument("path", type=Path, help="the journal database")
+    p.set_defaults(func=cmd_migrate)
+
+    p = sub.add_parser("update", parents=[levels, database],
                        help="fast-forward to the latest published commit")
     p.add_argument("--check", action="store_true",
                    help="report what is new without changing anything")
     p.set_defaults(func=cmd_update)
 
-    p = sub.add_parser("setup", parents=[common],
+    p = sub.add_parser("setup", parents=[levels],
                        help="store the Flex token and query id (run me first)")
     p.add_argument("--query-id", dest="query_id", default=None,
                    help="Flex Query ID to store; prompted for when omitted")
@@ -1545,196 +956,128 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read the token from stdin instead of prompting, for "
                         "scripted installs")
     p.add_argument("--no-verify", dest="verify", action="store_false",
-                   help="skip the confirming fetch, which spends one IBKR "
+                   help="skip the first collection, whose sync spends one IBKR "
                         "request against the lockout budget")
     p.set_defaults(func=cmd_setup, verify=True)
 
-    p = sub.add_parser("sync", parents=[common, archive, database],
+    p = sub.add_parser("sync", parents=[common, archive, database, query, window],
                        help="fetch, ingest and report new activity")
-    p.add_argument("query_id", nargs="?",
-                   help="Flex Query ID; falls back to $OPTJOURNAL_QUERY_ID")
-    p.add_argument("--from", dest="from_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--to", dest="to_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--assets", default="ALL", metavar="LIST",
-                   help="asset categories to store, or ALL (default: ALL)")
-    p.add_argument("--force", action="store_true",
-                   help="bypass the local per-query fetch cooldown")
     p.set_defaults(func=cmd_sync)
 
-    p = sub.add_parser("confirms", parents=[common, archive, database],
+    p = sub.add_parser("confirms", parents=[common, archive, database, window],
                        help="fetch today's Trade Confirmations (same-session fills)")
     p.add_argument("query_id", nargs="?",
-                   help="Trade Confirmation Flex Query ID; falls back to "
-                        "$OPTJOURNAL_CONFIRM_QUERY_ID or the stored setting")
-    p.add_argument("--from", dest="from_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--to", dest="to_date", metavar="DATE",
-                   help="YYYYMMDD or YYYY-MM-DD period override")
-    p.add_argument("--assets", default="ALL", metavar="LIST",
-                   help="asset categories to store, or ALL (default: ALL)")
-    p.add_argument("--force", action="store_true",
-                   help="bypass the local per-query fetch cooldown")
+                   help="Trade Confirmation Flex Query ID; "
+                        f"{settings.fallback(CONFIRM_QUERY_ID_ENV)}")
     p.set_defaults(func=cmd_confirms)
 
-    p = sub.add_parser("serve", parents=[common],
+    p = sub.add_parser(SERVE, parents=[levels, chosen_paths],
                        help="local web UI (loopback only, no auth)")
     p.add_argument("--query-id", dest="query_id",
-                   help="Flex Query ID; falls back to $OPTJOURNAL_QUERY_ID, "
-                        "then to the one saved in Settings, read per request. "
-                        "With none, the Sync button is disabled and the "
+                   help=f"Flex Query ID; {settings.fallback(QUERY_ID_ENV)}, read per "
+                        "request. With none, the Sync button is disabled and the "
                         "scheduled sync job fails")
-    p.add_argument("--port", type=int, default=8765, help="default: 8765")
-    p.add_argument("--host", default="127.0.0.1",
-                   help="loopback addresses only (default: 127.0.0.1)")
-    p.add_argument("--assets", default="ALL", metavar="LIST",
-                   help="asset categories a UI sync stores (default: ALL)")
+    p.add_argument(PORT_FLAG, type=int, default=int(os.environ.get(PORT_ENV) or DEFAULT_PORT),
+                   help=f"default: ${PORT_ENV}, else {DEFAULT_PORT}")
     p.add_argument("--demo", action="store_true",
                    help=f"serve the synthetic data from `optjournal demo`"
-                        f" ({DEFAULT_DEMO_DB})")
-    # ON by default, because `serve` IS the application now: with the scheduler off
-    # the journal collects nothing unless a human presses a button, which is the
-    # arrangement this whole plan replaces. `--no-scheduler` exists for serving a
-    # copy of the journal to look at, where firing jobs would write to a database
-    # the reader does not intend to change.
+                        f" ({demo_db})")
+    # ON by default, because `serve` IS the application: with the scheduler off
+    # the journal collects nothing unless a human presses a button. Off turns
+    # the schedule off and nothing else: the page can still run every job, and
+    # every request still opens the journal through the migration.
     p.add_argument("--no-scheduler", dest="scheduler", action="store_false",
-                   help="serve read-only: no jobs run on a schedule (they can "
-                        "still be run by hand from the page)")
-    # serve declares its OWN path arguments, defaulting to None, instead of
-    # inheriting the shared `archive`/`database` parents and overriding their
-    # defaults. argparse's set_defaults mutates the *shared action objects*,
-    # so the override leaked into every other subcommand -- `optjournal
-    # ingest` and the nightly `sync` crashed on archive=None. None here means
-    # "not given", which is what lets --demo supply the paths without
-    # guessing whether a path equal to the default was typed deliberately.
-    p.add_argument("--archive", type=Path, default=None,
-                   help=f"raw statement archive (default: {DEFAULT_ARCHIVE})")
-    p.add_argument("--db", type=Path, default=None,
-                   help=f"journal database (default: {DEFAULT_DB})")
+                   help="no jobs run on a schedule (they can still be run by hand "
+                        "from the page)")
     p.set_defaults(func=cmd_serve)
-
-    # The two developer tools run by name but stay out of `optjournal --help`,
-    # which is the list a friend reads. `description`, not `help=SUPPRESS`:
-    # Python 3.12 lists a suppressed subcommand as "==SUPPRESS==".
-    p = sub.add_parser("mutate", parents=[common],
-                       description="inject known defects, report which tests catch each")
-    p.add_argument("--only", action="append", metavar="KEY",
-                   help="run just this defect (repeatable); default is all")
-    mutant_workdir = Path(tempfile.gettempdir()) / "optjournal-mutants"
-    p.add_argument("--workdir", type=Path, default=mutant_workdir,
-                   help=f"where clones are built (default: {mutant_workdir})")
-    # Serial by default: a concurrent run interleaves the per-mutant progress
-    # lines, and a hang is easier to read about alone. Measured 3.8x at 4 and a
-    # further 1.8x at 8, with identical outcomes -- see `mutate.run_all`.
-    p.add_argument("--jobs", "-j", type=int, default=1, metavar="N",
-                   help="run N mutants concurrently (default: 1; each gets its "
-                        "own clone, so ~8 suits a 10-core machine)")
-    p.set_defaults(func=cmd_mutate)
-
-    p = sub.add_parser("sweep", parents=[common],
-                       description="render every page in a browser and check it")
-    p.add_argument("--query-id", dest="query_id", default=None,
-                   help="Flex Query ID, so the Sync button renders as it does live")
-    p.add_argument("--real-only", action="store_true", help="skip the demo journal")
-    p.add_argument("--demo-only", action="store_true", help="skip the real journal")
-    # Same None-default reasoning as `serve`: an explicit path must win, and
-    # set_defaults on a shared parent would leak into every other subcommand.
-    p.add_argument("--archive", type=Path, default=None,
-                   help=f"raw statement archive (default: {DEFAULT_ARCHIVE})")
-    p.add_argument("--db", type=Path, default=None,
-                   help=f"journal database (default: {DEFAULT_DB})")
-    p.set_defaults(func=cmd_sweep)
 
     return ap
 
 
-def _configure_logging(args) -> None:
-    """Quiet by default. Progress and unknown-code notices need -v."""
+def _level(args) -> int:
     if args.verbose:
-        level = logging.INFO
-    elif args.quiet:
-        level = logging.ERROR
-    else:
-        level = logging.WARNING
-    logging.basicConfig(level=level, format="%(message)s", stream=sys.stderr)
+        return logging.INFO
+    if args.quiet:
+        return logging.ERROR
+    return logging.WARNING
+
+
+#: What each stop exits with, and how it reads (`jobs.cause_of`). A scheduled
+#: caller stays quiet on "try later" and alerts on the rest, so everything that
+#: clears by itself shares EXIT_THROTTLED, and only the reader can fix a token.
+_STOPS: dict[Cause, tuple[int, str]] = {
+    Cause.COOLDOWN: (EXIT_THROTTLED, "Skipped: {exc} or run `optjournal {forced}`"),
+    Cause.BUSY: (EXIT_THROTTLED, "Busy: {exc}"),
+    Cause.TRANSIENT: (EXIT_THROTTLED, "IBKR could not be reached or asked to wait; "
+                                      "try again later: {name}: {exc}"),
+    Cause.THROTTLED: (EXIT_THROTTLED, "Throttled by IBKR: {name}: {exc}"),
+    Cause.REFUSED: (EXIT_ERROR, "Flex request failed: {name}: {exc}"),
+    Cause.NOT_CONFIGURED: (EXIT_CONFIG, "No Flex query ID. Run `optjournal setup`, pass "
+                                        f"it as an argument, or set {QUERY_ID_ENV}."),
+    Cause.TOKEN_MISSING: (EXIT_CONFIG, "{exc} Run `optjournal setup` to store yours."),
+    Cause.TOKEN_UNREADABLE: (EXIT_CONFIG, "{exc}"),
+    Cause.TOKEN_REJECTED: (EXIT_CONFIG, "{exc}\nGenerate a new token in "
+                                        f"{ibkr.TOKEN_PAGE}, then run `optjournal setup` "
+                                        "to store it."),
+    # Only the calendar's week stops a command on a feed: the bars job collects
+    # each window's failure into its report, and exits by its code alone.
+    Cause.RATE_LIMITED: (EXIT_THROTTLED, "calendar: {exc}"),
+    Cause.FEED: (EXIT_ERROR, "calendar fetch failed: {exc}"),
+}
+
+
+def _worded(cause: Cause, exc: Exception, argv: list[str]) -> tuple[int, str]:
+    """The exit code and message for `exc`, the stop `cause` is, met by the run
+    of `argv`: a refusal's by its kind, every other stop's by `_STOPS`, whose
+    advice to force it is that run again with `--force`."""
+    if isinstance(exc, Refused):
+        # Only the reader can put a refusal right, so a config exit: an error
+        # would tell a scheduled caller to retry what no retry fixes. A journal a
+        # newer optjournal stamped, or one from before v0.2.0, is an error: no
+        # invocation of this copy serves it.
+        code = EXIT_ERROR if exc.kind in ("newer", "older") else EXIT_CONFIG
+        return code, f"Refused: {exc}"
+    code, says = _STOPS[cause]
+    return code, says.format(name=type(exc).__name__, exc=exc,
+                             forced=shlex.join([*argv, "--force"]))
+
+
+def _stopped(exc: Exception, argv: list[str]) -> tuple[int, str] | None:
+    """The exit code and message for what stopped the run of `argv`, or None for
+    a bug."""
+    cause = cause_of(exc)
+    if cause is not None:
+        return _worded(cause, exc, argv)
+    if is_busy(exc):
+        # Another writer holds the journal, which clears by itself.
+        return _worded(Cause.BUSY, exc, argv)
+    if isinstance(exc, LockTimeout):
+        # Not the fetch lock's, which is busy: see EXIT_LOCKED.
+        return EXIT_LOCKED, f"Gave up waiting for a lock: {exc}"
+    if isinstance(exc, UpdateFailed):
+        return EXIT_ERROR, str(exc)
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
+    # UTF-8 on a pipe or a file too, as on a terminal: Windows writes its code page
+    # there, which lacks characters printed here (`ibkr.TOKEN_PAGE`'s arrows, a
+    # reader's own notes), while everything that reads this output reads UTF-8.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+    argv = sys.argv[1:] if argv is None else argv
     args = build_parser().parse_args(argv)
-    _configure_logging(args)
-    # The notes below are about THIS run. The sets are process-wide, so a second
-    # run in one process repeated the first one's notes about a file it never read.
-    unknown_codes.clear()
-    unknown_values.clear()
-
+    logs.configure(_level(args))
     try:
-        code = args.func(args)
-    except TokenMissing as exc:
-        print(f"\n{exc}", file=sys.stderr)
-        return EXIT_CONFIG
-    except (TokenRejected, TokenWriteRefused) as exc:
-        # Alongside TokenMissing, and a config exit for the same reason: the
-        # environment needs one thing from the reader -- a new token, or one
-        # command -- and the message says which. A traceback here would bury it,
-        # and EXIT_ERROR would tell a cron to retry something no retry can fix.
-        print(f"\n{exc}", file=sys.stderr)
-        return EXIT_CONFIG
-    except FetchCooldown as exc:
-        # Nothing was sent, so no request was spent. Same handling as IBKR
-        # throttling, but the message distinguishes "we did not ask" from
-        # "IBKR pushed back", which matters when diagnosing.
-        print(f"\nSkipped: {exc}", file=sys.stderr)
-        return EXIT_THROTTLED
-    except (FlexRateLimitError, FlexLockoutError) as exc:
-        # Not a failure: IBKR throttles repeat generation of the same query.
-        # A scheduled caller treats this as "try again later".
-        print(f"\nThrottled by IBKR: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return EXIT_THROTTLED
-    except FetchLockTimeout as exc:
-        # Another fetch held the lock past the whole wait: nothing was asked of
-        # IBKR, so this is "try again later" as well, not a crash.
-        print(f"\nBusy: another fetch is still running ({exc})", file=sys.stderr)
-        return EXIT_THROTTLED
-    except LockTimeout as exc:
-        # Any other lock (the migration's, the settings file's) guards work that
-        # takes milliseconds, so outlasting its wait means something is wedged.
-        # Its own code, not "try later" and not EXIT_ERROR: see EXIT_LOCKED.
-        print(f"\nGave up waiting for a lock: {exc}", file=sys.stderr)
-        return EXIT_LOCKED
-    except FlexError as exc:
-        print(
-            f"\nFlex request failed: {type(exc).__name__}: {exc}", file=sys.stderr
-        )
-        return EXIT_ERROR
-    except ValueError as exc:
-        # Refusals: a non-loopback serve host, or demo data aimed at the real
-        # archive or database. The caller gave a bad argument, not a broken
-        # environment, so this is a config exit rather than an error.
-        print(f"\nRefused: {exc}", file=sys.stderr)
-        return EXIT_CONFIG
-    except sqlite3.OperationalError as exc:
-        print(f"\nDatabase error: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    except FileNotFoundError as exc:
-        print(f"\nNot found: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if unknown_codes and not args.quiet and not args.json:
-        print(
-            f"\nnote: IBKR sent trade codes py_ibkr does not declare: "
-            f"{', '.join(sorted(unknown_codes))}",
-            file=sys.stderr,
-        )
-    # Accepted rather than refused, so the statement still ingests, but a value
-    # no reader knows (a new side, say) can drop a leg from what reads it.
-    if unknown_values and not args.quiet and not args.json:
-        print(
-            f"\nnote: IBKR sent values py_ibkr does not declare, kept as sent: "
-            f"{', '.join(sorted(unknown_values))}",
-            file=sys.stderr,
-        )
-    return code
+        return args.func(args)
+    except Exception as exc:
+        stopped = _stopped(exc, argv)
+        if stopped is None:
+            raise                    # a bug: its traceback, and EXIT_ERROR
+        code, message = stopped
+        print(f"\n{message}", file=sys.stderr)
+        return code
 
 
 if __name__ == "__main__":

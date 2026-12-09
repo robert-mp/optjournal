@@ -4,8 +4,11 @@
 set -euo pipefail
 
 die() { echo "release: $*" >&2; exit 1; }
-project_version() { awk -F'"' '/^\[/ { table = $0 } table == "[project]" && /^version *=/ { print $2 }'; }
-newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]; }
+# A version is read by `optjournal.config` and compared by `optjournal.updates`, as
+# the update banner reads and compares it, asked of the checkout being released.
+updates() { uv run --frozen --quiet python -c "import sys; from optjournal import config, updates; $1" "${@:2}"; }
+project_version() { updates 'print(config.version_of(sys.stdin.read()))'; }
+newer() { updates 'sys.exit(not updates.newer(*sys.argv[1:]))' "$1" "$2"; }
 
 [ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: scripts/release VERSION NOTES_FILE [BRANCH]"
 version=$1 notes=$2 branch=${3:-}
@@ -47,15 +50,27 @@ fi
 git merge -q --ff-only origin/main
 if [ -n "$branch" ]; then git merge -q --ff-only "$branch"; fi
 
+# The page's own copy of the version, by which it tells a server of another release.
+page=src/optjournal/static/app.js
+bump() {
+  sed -i.bak "/^\[project\]/,/^\[/ s/^version *=.*/version = \"$version\"/" pyproject.toml &&
+  sed -i.bak "s/^const PAGE_VERSION=.*/const PAGE_VERSION='$version';/" "$page" &&
+  rm pyproject.toml.bak "$page.bak" &&
+  [ "$(git diff --numstat pyproject.toml "$page" | cut -f1,2)" = "$(printf '1\t1\n1\t1')" ] &&
+  uv lock
+}
 if [ "$(project_version < pyproject.toml)" != "$version" ]; then
-  sed -i.bak "/^\[project\]/,/^\[/ s/^version *=.*/version = \"$version\"/" pyproject.toml
-  rm pyproject.toml.bak
-  if [ "$(git diff --numstat pyproject.toml | cut -f1,2)" != "$(printf '1\t1')" ]; then
-    git checkout -q pyproject.toml
-    die "setting the version did not change exactly one line of pyproject.toml"
+  [ -f "$page" ] || die "$page is missing, so the page's version cannot be set"
+  [ "$(sed -n '/^\[project\]/,/^\[/ {/^version *=/p;}' pyproject.toml | wc -l)" -eq 1 ] \
+    || die "pyproject.toml does not have exactly one version line under [project]"
+  [ "$(grep -c '^const PAGE_VERSION=' "$page")" -eq 1 ] \
+    || die "$page does not have exactly one PAGE_VERSION line"
+  if ! bump; then
+    rm -f pyproject.toml.bak "$page.bak"
+    git checkout -q pyproject.toml uv.lock "$page"
+    die "setting the version failed; pyproject.toml, uv.lock and $page are restored"
   fi
-  uv lock || { git checkout -q pyproject.toml uv.lock; die "uv lock failed; pyproject.toml is restored"; }
-  git commit -q -m "chore(release): $version" pyproject.toml uv.lock
+  git commit -q -m "chore(release): $version" pyproject.toml uv.lock "$page"
 fi
 git push -q origin main
 sha=$(git rev-parse HEAD)
@@ -70,7 +85,27 @@ for _ in {1..36}; do
 done
 [ -n "$run" ] || die "no CI run for $sha appeared in 3 minutes; run this command again later"
 
-if ! gh run watch "$run" --exit-status; then
+# Bounded: a run held in a queue no runner picks up never finishes on its own.
+wait_s=${RELEASE_CI_WAIT_S:-3600}
+# Background jobs of a script start with SIGINT ignored, so Ctrl-C would leave
+# both running: stop them on INT, TERM and any exit.
+watcher= timer=
+stop_jobs() {
+  [ -z "$timer" ] || { pkill -P "$timer" 2>/dev/null; kill "$timer" 2>/dev/null; } || true
+  [ -z "$watcher" ] || kill "$watcher" 2>/dev/null || true
+}
+trap stop_jobs EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+gh run watch "$run" --exit-status & watcher=$!
+{ sleep "$wait_s"; kill "$watcher" 2>/dev/null; } & timer=$!
+passed=0
+wait "$watcher" || passed=$?
+pkill -P "$timer" 2>/dev/null || true
+if [ "$passed" -eq 143 ]; then
+  die "CI on $sha did not finish within ${wait_s}s; run this command again once it has"
+fi
+if [ "$passed" -ne 0 ]; then
   url=$(gh run view "$run" --json url --jq .url || true)
   cat >&2 <<EOF
 release: CI did not pass on $sha, so nothing was published.

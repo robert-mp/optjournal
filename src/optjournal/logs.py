@@ -6,16 +6,15 @@ nothing there matches a user's home directory -- so a supervised long-running
 process appends to one file forever. That is fine for a startup banner and fatal
 for a scheduler logging every tick.
 
-TWO FILES, TWO QUESTIONS, and they are deliberately not merged:
+TWO OUTPUTS, TWO QUESTIONS, and they are deliberately not merged:
 
-* `serve.out.log` / `serve.err.log` -- launchd's own capture of stdout/stderr.
+* stdout and stderr, which the terminal or the Start file's window shows.
   Answers "did the process start, and did it die saying anything?". Small, and
   written by `print` before any logging is configured.
 * `optjournal.log` -- this module's rotating handler. Answers "what did the jobs
   do?". Every `log.info` from the reconciler and every recorded failure.
 
-A LEAF: imports nothing from the package, so any layer may configure it. That is
-also what keeps `tests/test_layering.py` happy about a module the CLI calls first.
+A LEAF: imports only `config`'s layout, so any layer may configure it.
 """
 
 from __future__ import annotations
@@ -23,28 +22,24 @@ from __future__ import annotations
 import logging
 import logging.handlers
 import os
+import sys
 from pathlib import Path
 
-__all__ = ["LOG_DIR", "MAX_BYTES", "BACKUPS", "configure", "log_path"]
-
-#: Beside the journal rather than in `~/Library/Logs`, for the same reason the
-#: data lives beside the code: one directory is the whole application. It is also
-#: where the launchd plist points its stdout capture, so a reader finds both
-#: halves in one place.
-LOG_DIR = "logs"
+from optjournal.config import Home
 
 #: 2 MB per file. A tick logs nothing when nothing is due, so the realistic rate
 #: is a handful of lines a day plus a burst per run; this is weeks of history.
 MAX_BYTES = 2 * 1024 * 1024
 
-#: Five rotations, so ~10 MB total worst case. Enough to cover the window in which
-#: someone notices a job stopped working -- which, measured on the arrangement this
-#: replaces, was two days.
+#: Five backups beside the live file, so about 12 MB: enough to cover the days
+#: before someone notices a job stopped working.
 BACKUPS = 5
 
 
-def log_path(root: Path) -> Path:
-    return root / LOG_DIR / "optjournal.log"
+def log_path(home: Home) -> Path:
+    """In the journal's folder rather than `~/Library/Logs`, so each journal, a
+    scratch copy included, keeps its own log beside it."""
+    return home.logs / "optjournal.log"
 
 
 class _RotatingHandler(logging.handlers.RotatingFileHandler):
@@ -56,11 +51,16 @@ class _RotatingHandler(logging.handlers.RotatingFileHandler):
     later record past `MAX_BYTES`, each attempt shifting the backups once more.
 
     So the live file is moved aside FIRST, before any backup is touched. If that
-    is refused nothing has moved, the same file is reopened, the record is
-    written, and the next record past the cap tries again. The file runs over its
-    cap while it is held, which is the right trade for a log that exists to be
-    read after something went wrong.
+    is refused because the file is held, nothing has moved, the same file is
+    reopened, the record is written, and the next record past the cap tries
+    again. The file runs over its cap while it is held, which is the right trade
+    for a log that exists to be read after something went wrong, and the first
+    refusal of a hold says so. Any other failure is the handler's own error.
     """
+
+    #: Whether this hold's refusal has been reported, so it is said once, not on
+    #: every record past the cap.
+    held = False
 
     def doRollover(self) -> None:
         if self.stream:
@@ -70,9 +70,15 @@ class _RotatingHandler(logging.handlers.RotatingFileHandler):
         aside = f"{live}.rotating"
         try:
             os.replace(live, aside)
-        except OSError:
+        except PermissionError:
             self.stream = self._open()
+            if not self.held:
+                self.held = True
+                self.handleError(logging.makeLogRecord({
+                    "msg": "could not rotate %s, held elsewhere: writing past its cap",
+                    "args": (live,)}))
             return
+        self.held = False
         for n in range(self.backupCount - 1, 0, -1):
             if os.path.exists(f"{live}.{n}"):
                 os.replace(f"{live}.{n}", f"{live}.{n + 1}")
@@ -80,30 +86,41 @@ class _RotatingHandler(logging.handlers.RotatingFileHandler):
         self.stream = self._open()
 
 
-def configure(root: Path, *, level: int = logging.INFO) -> Path | None:
-    """Add a rotating file handler beside the journal. Returns the path, or None.
+def configure(level: int, home: Home | None = None) -> None:
+    """The process's logging: stderr at `level`, the CLI's -v and -q, and given
+    `home`, a rotating file in its log folder at INFO (`log_path`).
 
-    ADDITIVE, not a `basicConfig` replacement: the CLI already configures a stderr
-    handler, and stderr is what launchd captures into `serve.err.log`. Replacing it
-    would silence the console for anyone running `serve` in a terminal.
+    EACH HANDLER CARRIES ITS OWN LEVEL, and the root passes the lower of the two.
+    A root level alone gates both, so the file's INFO would reach stderr too.
 
-    Returns None and logs a warning rather than raising if the directory cannot be
-    made. A journal that cannot write its log must still serve -- observability
-    breaking the observed is the failure this whole plan is about, and it would be
-    absurd to reintroduce it here.
+    The stderr handler is added only to a process with no handler yet, as
+    `basicConfig` would, so `serve` asking for its file after the CLI's own setup
+    keeps the console as the flags left it.
+
+    Logs a warning rather than raising if the directory cannot be made: a journal
+    that cannot write its log must still serve.
 
     Idempotent: called twice, it does not stack handlers. `serve` is callable more
     than once in a process (the test suite does it routinely), and duplicated
     handlers mean every line written N times.
     """
-    target = log_path(root)
+    top = logging.getLogger()
+    if not top.handlers:
+        console = logging.StreamHandler(sys.stderr)
+        console.setFormatter(logging.Formatter("%(message)s"))
+        console.setLevel(level)
+        top.addHandler(console)
+        top.setLevel(level)
+    if home is None:
+        return
+    target = log_path(home)
     existing = [
-        h for h in logging.getLogger().handlers
+        h for h in top.handlers
         if isinstance(h, logging.handlers.RotatingFileHandler)
-        and Path(getattr(h, "baseFilename", "")) == target
+        and Path(h.baseFilename) == target
     ]
     if existing:
-        return target
+        return
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         handler = _RotatingHandler(
@@ -112,16 +129,14 @@ def configure(root: Path, *, level: int = logging.INFO) -> Path | None:
     except OSError as exc:
         logging.getLogger(__name__).warning(
             "could not open %s, continuing without a log file: %s", target, exc)
-        return None
+        return
     # A timestamp and a level, unlike the CLI's bare "%(message)s": this file is
     # read days later, when "when did it stop" is the actual question.
     handler.setFormatter(logging.Formatter(
         "%(asctime)s %(levelname)-7s %(name)s: %(message)s"))
-    handler.setLevel(level)
-    root_logger = logging.getLogger()
-    root_logger.addHandler(handler)
+    handler.setLevel(logging.INFO)
+    top.addHandler(handler)
     # The root logger gates before handlers see anything, so a WARNING-level root
     # would drop the reconciler's INFO lines however this handler is set.
-    if root_logger.level > level:
-        root_logger.setLevel(level)
-    return target
+    if top.level > logging.INFO:
+        top.setLevel(logging.INFO)

@@ -11,69 +11,65 @@ So this module is deliberately dull. Text, three small enumerations, and a key.
 No greeks, no probability, no percent-of-net-liquidation -- the reference
 implementation asks a reader to TYPE all of those at entry, and a typed number
 that the app could compute is a number that will disagree with the app. What is
-computable stays computed (`vol.rank` for IV rank, `campaigns` for the grouping,
+computable stays computed (`iv.rank` for IV rank, `campaigns` for the grouping,
 `stats` for the outcome); what is not computable is what lives here.
 
 KEYED ON A FILL. The unit a reader journals is the DECISION (a strangle is one
 entry, and a roll continues it rather than starting a second), and that is
 `campaigns.Campaign`. But a campaign is rebuilt on every ingest from a 90-second
-clustering heuristic, and its `episode_indices` are positions in a list that is
-itself rebuilt, so keying notes on any of that would lose them the first time a
+clustering heuristic, and so are the episodes it holds, so keying notes on any
+of that would lose them the first time a
 roll changed a grouping. A new row is filed under `t:` and the card's first fill
 (`Campaign.key`): a fill is in exactly one card, so the row stays with the
-decision it was written about while cards merge, split and gain fills. Rows the
-released code wrote are filed under the card's lowest ORDER id instead, which a
-GTC order filling twice or one order allocated to two accounts gives to two
-cards; `campaigns.named` reads those by account and by the day they record.
-`campaigns`' docstring states the rule.
+decision it was written about while cards merge, split and gain fills. A row
+stored under an ORDER id is filed under the fill that id named when the journal
+is opened (`db._rekey_released`). `campaigns`' docstring states the rule.
 
 A row can still match no card, where a later statement or a history import
 regrouped the fills it was filed under; so an entry also records the
-underlying and the open date it was written against, and `serialize` lists any
-row no card shows. The row then reads as "the META decision opened 2026-08-03"
-and can be re-attached by hand. Losing a reader's own writing silently is the
-one failure this table may not have.
+underlying and the open date it was written against, and `cards.shown` lists any
+row no card shows. The row then reads as "the META decision opened 2026-08-03".
+Losing a reader's own writing silently is the one failure this table may not
+have.
 
-A campaign built only from position snapshots has no fills, therefore no key.
-It cannot be journalled, and `save` says so rather than inventing a key: a
-position the archive holds no fills for is one this journal cannot yet
-describe.
-
-The one other thing here is a LINK: the reader saying two orders were one
+The one other thing here is a LINK: the reader saying two cards were one
 decision when the 90-second window could not see it, a roll closed one day and
 reopened the next. It is intent for the same reason a plan is. No statement
-records that the second order continued the first.
+records that the second trade continued the first.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal, NamedTuple, TypedDict, cast
 
-from optjournal.db import DEFAULT_BROKER
+from optjournal import clock
+from optjournal.config import Refused
+from optjournal.db import upsert
+from optjournal.fills import JournalKey, fill_of, id_order
 
-__all__ = [
-    "ADHERENCE",
-    "TRIGGERS",
-    "Entry",
-    "JournalError",
-    "delete",
-    "link",
-    "links",
-    "entry_for",
-    "entries",
-    "save",
-    "unlink",
-]
+#: Answers to "did you follow the plan", each with the label every surface names
+#: it by. THREE values, not a boolean: a trade taken off at target never reached
+#: its invalidation, so "there was no loss exit to follow" is a real answer and
+#: storing it as False would count a winner as discipline broken -- which is the
+#: exact statistic this table exists to make trustworthy.
+ADHERENCE: dict[str, str] = {"yes": "yes", "no": "no", "na": "N/A"}
 
-#: Answers to "did you follow the plan". THREE values, not a boolean: a trade
-#: taken off at target never reached its invalidation, so "there was no loss exit
-#: to follow" is a real answer and storing it as False would count a winner as
-#: discipline broken -- which is the exact statistic this table exists to make
-#: trustworthy.
-ADHERENCE: tuple[str, ...] = ("yes", "no", "na")
+#: The answer that breaks a plan, from either half, and the one that holds it
+#: where neither half broke it. Anything else leaves the plan unreviewed, which is
+#: not the same as held.
+BREAKS, HOLDS = "no", "yes"
+
+
+class Trigger(NamedTuple):
+    """One exit trigger's words: its label, and the short form a closed card's tap
+    shows in a row of chips."""
+
+    label: str
+    tap: str
+
 
 #: Why the trade actually came off. A FIXED LIST because the question a journal
 #: exists to answer is "how often do I close on a time stop rather than at
@@ -82,45 +78,94 @@ ADHERENCE: tuple[str, ...] = ("yes", "no", "na")
 #:
 #: Each name is the reason a desk would give, not a price movement: "the position
 #: went against me" is not a trigger, it is what a trigger reacts to.
-TRIGGERS: dict[str, str] = {
-    "target": "Hit the profit target",
-    "time": "Time-based (approaching expiry)",
-    "max_loss": "Hit the maximum loss",
-    "tested": "Tested side went in the money",
-    "external": "External (earnings, news, macro)",
-    "assigned": "Assigned or expired, not closed by me",
-    "other": "Other",
+TRIGGERS: dict[str, Trigger] = {
+    "target": Trigger("Hit the profit target", "target"),
+    "time": Trigger("Time-based (approaching expiry)", "time"),
+    "max_loss": Trigger("Hit the maximum loss", "max loss"),
+    "tested": Trigger("Tested side went in the money", "tested"),
+    "external": Trigger("External (earnings, news, macro)", "external news"),
+    "assigned": Trigger("Assigned or expired, not closed by me", "assigned or expired"),
+    "other": Trigger("Other", "other"),
 }
 
-#: Columns a caller may write, in the order the table declares them. The key
-#: columns are absent on purpose: they come from the campaign, not from the form,
-#: so a request cannot silently re-point an entry at another decision.
-FIELDS: tuple[str, ...] = (
-    "plan_target",
-    "plan_invalidation",
-    "entry_note",
-    "followed_target",
-    "followed_invalidation",
-    "why_not_target",
-    "why_not_invalidation",
-    "exit_trigger",
-    "exit_trigger_other",
-    "lessons",
-    "close_note",
+
+@dataclass(frozen=True, slots=True)
+class Field:
+    """One writable field, as the write-up form asks it."""
+
+    name: str
+    #: The moment it belongs to: `entry`, written before the outcome is known, or
+    #: `close`, the review.
+    at: Literal["entry", "close"]
+    label: str
+    #: How it is answered: free `text`, one of `ADHERENCE` (`choice`), or one of
+    #: `TRIGGERS` (`trigger`), which a closed card's tap answers.
+    kind: Literal["text", "choice", "trigger"]
+    hint: str = ""
+
+
+#: Every writable field, in the order the form asks them, each why-not beside the
+#: answer it explains.
+FORM: tuple[Field, ...] = (
+    Field("plan_target", "entry", "Exit plan — target", "text",
+          "Where this comes off in profit. Written before the trade, so the version "
+          "you can trust."),
+    Field("plan_invalidation", "entry", "Exit plan — invalidation", "text",
+          "What would say the idea was wrong. Not a price you fear: a condition you "
+          "would act on."),
+    Field("entry_note", "entry", "Why this trade", "text"),
+    Field("followed_target", "close", "Followed the target plan?", "choice"),
+    Field("why_not_target", "close", "If not, why", "text"),
+    Field("followed_invalidation", "close", "Followed the invalidation plan?", "choice",
+          "N/A is a real answer: a trade taken off at target never reached it."),
+    Field("why_not_invalidation", "close", "If not, why", "text"),
+    Field("exit_trigger", "close", "What actually took it off", "trigger"),
+    Field("exit_trigger_other", "close", "Other — what", "text"),
+    Field("lessons", "close", "Key lessons", "text"),
+    Field("close_note", "close", "Closing notes", "text"),
 )
 
+#: Columns a caller may write. The key columns are absent on purpose: they come
+#: from the campaign, not from the form, so a request cannot silently re-point an
+#: entry at another decision.
+FIELDS: tuple[str, ...] = tuple(f.name for f in FORM)
 
-class JournalError(ValueError):
-    """A journal write that cannot be honoured, with a reader-facing reason."""
+#: Why a position held only as a snapshot cannot be written up: an entry is filed
+#: under a fill, and it has none. What `save` and the journal write refuse with.
+UNFILED = ("this position has no fills in the archive, only a snapshot, so there is "
+           "no fill to file a journal entry under.")
+
+
+class EntryData(TypedDict):
+    """One decision's journal row on the wire (`Entry.payload`): what it is filed
+    under, when it was written, and every field of `FORM` by its name."""
+
+    key: list[str]
+    fill: str | None
+    order: str | None
+    underlying: str | None
+    opened_on: str | None
+    updated_ts: int | None
+    filled: int
+    written: int
+    plan_target: str | None
+    plan_invalidation: str | None
+    entry_note: str | None
+    followed_target: str | None
+    why_not_target: str | None
+    followed_invalidation: str | None
+    why_not_invalidation: str | None
+    exit_trigger: str | None
+    exit_trigger_other: str | None
+    lessons: str | None
+    close_note: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class Entry:
     """One decision's journal row, as stored."""
 
-    broker: str
-    account_id: str
-    anchor_order_id: str
+    key: JournalKey
     underlying_symbol: str | None
     opened_on: str | None
     created_at: str
@@ -129,21 +174,37 @@ class Entry:
     #: a present key holding None was cleared.
     values: dict[str, Any] = field(default_factory=dict)
 
-    def payload(self) -> dict[str, Any]:
-        return {
-            "broker": self.broker,
-            "anchor": self.anchor_order_id,
-            "account_id": self.account_id,
+    def payload(self) -> EntryData:
+        updated = clock.parse_stamp(self.updated_at)
+        fill = fill_of(self.key.filed)
+        # The form's fields are `FORM`'s, which `EntryData` lists by name.
+        return cast(EntryData, {
+            # What the page names this row by when it writes to the card showing it.
+            "key": list(self.key),
+            # What the row is filed under, read here once: the fill, or the order
+            # id a row keeps where `db._rekey_released` found no fill on record.
+            "fill": fill,
+            "order": None if fill is not None else self.key.filed,
             "underlying": self.underlying_symbol,
             "opened_on": self.opened_on,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
+            "updated_ts": None if updated is None else int(updated.timestamp()),
+            "filled": filled(self.values),
+            "written": written(self.values),
             **{k: self.values.get(k) for k in FIELDS},
-        }
+        })
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+def filled(values: Mapping[str, Any]) -> int:
+    """How many fields `values` holds words in, the trigger among them: what says
+    an open card is written up, whose form asks the trigger beside the rest."""
+    return sum(values.get(f.name) not in (None, "") for f in FORM)
+
+
+def written(values: Mapping[str, Any]) -> int:
+    """How many fields `values` holds words in: every field but the trigger, which a
+    closed card's tap answers. What says a closed card is written up, on its badge
+    and in the review."""
+    return sum(f.kind != "trigger" and values.get(f.name) not in (None, "") for f in FORM)
 
 
 def _clean(value: Any) -> str | None:
@@ -170,30 +231,25 @@ def _validated(values: dict[str, Any]) -> dict[str, str | None]:
     """
     unknown = sorted(set(values) - set(FIELDS))
     if unknown:
-        raise JournalError(
-            f"not journal fields: {unknown}. Writable: {sorted(FIELDS)}"
-        )
+        raise Refused("journal", f"not journal fields: {unknown}. Writable: "
+                                 f"{sorted(FIELDS)}.")
 
     out = {k: _clean(v) for k, v in values.items()}
-    for key in ("followed_target", "followed_invalidation"):
-        answer = out.get(key)
-        if answer is not None and answer not in ADHERENCE:
-            raise JournalError(
-                f"{key}={answer!r} is not one of {list(ADHERENCE)}"
-            )
-    trigger = out.get("exit_trigger")
-    if trigger is not None and trigger not in TRIGGERS:
-        raise JournalError(
-            f"exit_trigger={trigger!r} is not one of {sorted(TRIGGERS)}"
-        )
+    for f in FORM:
+        answer = out.get(f.name)
+        if answer is None:
+            continue
+        if f.kind == "choice" and answer not in ADHERENCE:
+            raise Refused("journal", f"{f.name}={answer!r} is not one of {list(ADHERENCE)}.")
+        if f.kind == "trigger" and answer not in TRIGGERS:
+            raise Refused("journal", f"{f.name}={answer!r} is not one of "
+                                     f"{sorted(TRIGGERS)}.")
     return out
 
 
 def _row_to_entry(row: sqlite3.Row) -> Entry:
     return Entry(
-        broker=row["broker"],
-        account_id=row["account_id"],
-        anchor_order_id=str(row["anchor_order_id"]),
+        key=JournalKey(row["account_id"], str(row["anchor_order_id"])),
         underlying_symbol=row["underlying_symbol"],
         opened_on=row["opened_on"],
         created_at=row["created_at"],
@@ -202,53 +258,36 @@ def _row_to_entry(row: sqlite3.Row) -> Entry:
     )
 
 
-def entry_for(
-    conn: sqlite3.Connection,
-    anchor_order_id: str,
-    *,
-    account_id: str,
-    broker: str = DEFAULT_BROKER,
-) -> Entry | None:
-    """The entry written against this anchor, or None."""
+def entry_for(conn: sqlite3.Connection, key: JournalKey) -> Entry | None:
+    """The entry filed under `key`, or None."""
     row = conn.execute(
-        "SELECT * FROM journal_entries"
-        " WHERE broker = ? AND account_id = ? AND anchor_order_id = ?",
-        (broker, account_id, str(anchor_order_id)),
-    ).fetchone()
+        "SELECT * FROM journal_entries WHERE account_id = ? AND anchor_order_id = ?",
+        key).fetchone()
     return None if row is None else _row_to_entry(row)
 
 
-def entries(
-    conn: sqlite3.Connection, *, broker: str | None = None
-) -> dict[tuple[str, str, str], Entry]:
-    """Every entry, keyed by `(broker, account_id, anchor)`.
+def entries(conn: sqlite3.Connection) -> dict[JournalKey, Entry]:
+    """Every entry, by its key.
 
     A dict rather than a list because every caller is answering "does THIS
     decision have an entry" for a page full of decisions, and one query plus a
     lookup is what keeps that off the N+1 path the Trades tab would otherwise
     take.
     """
-    sql = "SELECT * FROM journal_entries"
-    params: tuple[Any, ...] = ()
-    if broker is not None:
-        sql += " WHERE broker = ?"
-        params = (broker,)
     out = {}
-    for row in conn.execute(sql, params):
+    for row in conn.execute("SELECT * FROM journal_entries"):
         entry = _row_to_entry(row)
-        out[(entry.broker, entry.account_id, entry.anchor_order_id)] = entry
+        out[entry.key] = entry
     return out
 
 
 def save(
     conn: sqlite3.Connection,
-    anchor_order_id: str | None,
+    key: JournalKey | None,
     *,
-    account_id: str,
     values: dict[str, Any],
-    underlying_symbol: str | None = None,
-    opened_on: str | None = None,
-    broker: str = DEFAULT_BROKER,
+    underlying_symbol: str | None,
+    opened_on: str | None,
 ) -> Entry | None:
     """Write one decision's entry, or delete it when nothing is left.
 
@@ -257,8 +296,8 @@ def save(
     entry is indistinguishable from no entry to a reader, but would count as
     "journalled" in any completeness tally.
 
-    `anchor_order_id=None` is the snapshot-only campaign -- no fills, so no order
-    to key on -- and raises rather than storing under a placeholder, because a
+    `key=None` is the snapshot-only campaign -- no fills, so nothing to file
+    under -- and raises rather than storing under a placeholder, because a
     placeholder would collide with the next such campaign.
 
     Merges into an existing row: only the keys present in `values` are touched,
@@ -266,119 +305,61 @@ def save(
     either blanking the other's fields. Passing a key with an empty value clears
     it, which is how a reader deletes a sentence they no longer stand behind.
 
+    COLUMN-SCOPED: only the fields `values` carries are assigned on conflict, so
+    a save never writes back a field it did not carry. Two saves of one entry at
+    once (the server answers each request on its own thread) run one after the
+    other, as every write unit does (`db.write`).
+
     `created_at` survives an update for the same reason `trades.first_seen_at`
     does: when the journal first gained this entry is a fact about the journal.
-
-    The read and the write are one transaction of its own, so `conn` must have
-    no write pending.
     """
-    if anchor_order_id is None:
-        raise JournalError(
-            "this position has no fills in the archive, only a snapshot, so "
-            "there is no order id to attach a journal entry to"
-        )
+    if key is None:
+        raise Refused("journal", UNFILED)
     fields = _validated(values)
-    anchor = str(anchor_order_id)
-    # The server saves on parallel threads, and a save that read the row before
-    # another wrote it would write back what it read: the write lock comes first.
-    conn.execute("BEGIN IMMEDIATE")
-    existing = entry_for(conn, anchor, account_id=account_id, broker=broker)
-    merged = dict(existing.values) if existing else {}
-    merged.update(fields)
-    stamp = _now()
-
-    if not any(v not in (None, "") for v in merged.values()):
-        delete(conn, anchor, account_id=account_id, broker=broker)
-        return None
-
-    columns = ("broker", "account_id", "anchor_order_id",
-               "underlying_symbol", "opened_on",
-               *FIELDS, "created_at", "updated_at")
-    # Identity is re-stated on conflict but `created_at` is not: see the
-    # docstring. `underlying_symbol` and `opened_on` ARE refreshed, since they
-    # describe which decision the anchor currently belongs to and a corrected
-    # symbol should reach the row that quotes it back.
-    updates = ", ".join(
-        f"{c}=excluded.{c}" for c in columns
-        if c not in {"broker", "account_id", "anchor_order_id", "created_at"}
-    )
-    conn.execute(
-        f"INSERT INTO journal_entries ({', '.join(columns)})"
-        f" VALUES ({', '.join('?' for _ in columns)})"
-        " ON CONFLICT(broker, account_id, anchor_order_id) DO UPDATE SET"
-        f" {updates}",
-        (broker, account_id, anchor, underlying_symbol, opened_on,
-         *(merged.get(k) for k in FIELDS),
-         stamp, stamp),
-    )
-    conn.commit()
-    stored = entry_for(conn, anchor, account_id=account_id, broker=broker)
-    return stored
+    stamp = clock.stamp()
+    # `underlying_symbol` and `opened_on` ARE refreshed, since they describe
+    # which decision the anchor currently belongs to and a corrected symbol
+    # should reach the row that quotes it back.
+    upsert(conn, "journal_entries", {
+        "account_id": key.account_id, "anchor_order_id": key.filed,
+        "underlying_symbol": underlying_symbol, "opened_on": opened_on,
+        **{k: fields.get(k) for k in FIELDS}, "created_at": stamp, "updated_at": stamp,
+    }, key=("broker", "account_id", "anchor_order_id"),
+       update=("underlying_symbol", "opened_on", *fields, "updated_at"))
+    empty = " AND ".join(f"COALESCE({k}, '') = ''" for k in FIELDS)
+    conn.execute("DELETE FROM journal_entries WHERE account_id = ?"
+                 f" AND anchor_order_id = ? AND {empty}", key)
+    return entry_for(conn, key)
 
 
-def delete(
-    conn: sqlite3.Connection,
-    anchor_order_id: str,
-    *,
-    account_id: str,
-    broker: str = DEFAULT_BROKER,
-) -> bool:
-    """Remove an entry. True if a row went."""
-    cur = conn.execute(
-        "DELETE FROM journal_entries"
-        " WHERE broker = ? AND account_id = ? AND anchor_order_id = ?",
-        (broker, account_id, str(anchor_order_id)),
-    )
-    conn.commit()
-    return bool(cur.rowcount)
-
-
-def _pair(a: str, b: str) -> tuple[str, str]:
-    """One spelling per pair, lower id first. By length then text, which is
-    numeric order for the digit strings IBKR issues and total for anything else.
-    """
-    first, second = sorted((str(a), str(b)), key=lambda o: (len(o), o))
-    return first, second
-
-
-def links(
-    conn: sqlite3.Connection, broker: str = DEFAULT_BROKER
-) -> list[tuple[str, str]]:
+def links(conn: sqlite3.Connection) -> list[tuple[str, str]]:
     """Every hand-made link, as `campaigns.link` takes them."""
     return [
         (row["order_id"], row["joins_order_id"])
         for row in conn.execute(
             "SELECT order_id, joins_order_id FROM campaign_links"
-            " WHERE broker = ? ORDER BY order_id, joins_order_id",
-            (broker,),
-        )
+            " ORDER BY order_id, joins_order_id")
     ]
 
 
-def link(
-    conn: sqlite3.Connection, a: str, b: str, *, broker: str = DEFAULT_BROKER
-) -> tuple[str, str]:
-    """Record that orders `a` and `b` were one decision. Idempotent."""
-    if str(a) == str(b):
-        raise JournalError("an order cannot be linked to itself")
-    pair = _pair(a, b)
-    conn.execute(
-        "INSERT OR IGNORE INTO campaign_links"
-        " (broker, order_id, joins_order_id, created_at) VALUES (?, ?, ?, ?)",
-        (broker, *pair, _now()),
-    )
-    conn.commit()
-    return pair
+def link_pair(a: str, b: str) -> tuple[str, str]:
+    """A hand link's one spelling, lower key first (`fills.id_order`)."""
+    first, second = sorted((str(a), str(b)), key=id_order)
+    return first, second
 
 
-def unlink(
-    conn: sqlite3.Connection, a: str, b: str, *, broker: str = DEFAULT_BROKER
-) -> bool:
+def link(conn: sqlite3.Connection, a: str, b: str) -> None:
+    """Record that the cards filed under `a` and `b` (`campaigns.Campaign.key`)
+    were one decision. Idempotent."""
+    pair = link_pair(a, b)
+    upsert(conn, "campaign_links", {"order_id": pair[0], "joins_order_id": pair[1],
+                                    "created_at": clock.stamp()},
+           key=("broker", "order_id", "joins_order_id"))
+
+
+def unlink(conn: sqlite3.Connection, a: str, b: str) -> bool:
     """Remove a link. True if a row went."""
     cur = conn.execute(
-        "DELETE FROM campaign_links"
-        " WHERE broker = ? AND order_id = ? AND joins_order_id = ?",
-        (broker, *_pair(a, b)),
-    )
-    conn.commit()
+        "DELETE FROM campaign_links WHERE order_id = ? AND joins_order_id = ?",
+        link_pair(a, b))
     return bool(cur.rowcount)
