@@ -1,9 +1,9 @@
 """Historical price bars, fetched and parsed. No database, no journal.
 
 A leaf module like ``money``: it knows how to ask a market-data source for
-OHLCV bars and how to read the answer, and nothing about episodes, lifecycles
-or SQLite. ``bars`` owns the journal-shaped questions -- which contract, which
-window -- and the persistence.
+bars and how to read the answer, and nothing about episodes, lifecycles
+or SQLite. ``barplan`` decides which contract, ``window`` which span of it a holding's
+replay reads, and ``bars`` keeps what comes back.
 
 Three facts about the data drove the design, each verified against the live
 endpoint rather than assumed:
@@ -24,99 +24,206 @@ endpoint rather than assumed:
   :func:`fetch_bars` returns an empty list for it and callers can distinguish
   "no bars here" from "the request failed".
 
+Every failure is `net`'s: a `NotFound` when the source has no chart for the
+symbol, which an expired option's endpoint becomes once its history is gone, a
+`Malformed` for a reply that is not a chart, and a `FetchError` for the rest.
+
 One correctness rule outranks the rest: ``close`` and friends arrive as nulls
 on sessions with no print -- roughly one day in five on a quiet option strike.
 They stay ``None`` all the way into the database. Coercing them to ``0.0``
 would draw an option's value collapsing to nothing, which reads as a
 catastrophic loss rather than as a gap.
 
-A note for whoever later "fixes" the timestamps: a bar's UTC calendar date
-already equals its ET session date, for both granularities. Daily bars land at
-04:00Z/05:00Z (ET midnight) and the US session spans 13:30Z-20:00Z, so both
-sit inside the same UTC day. No timezone conversion is needed to recover the
-trading date, and adding one would be a change in behaviour, not a fix.
+The source does not stamp two daily series alike: an option's bar at ET
+midnight, an underlying's at the open, the VIX's before dawn. So every daily bar
+is read stamped at the open of its ET session (`clock.session_open`), and a
+session has one stamp in every daily series stored.
 """
 
 from __future__ import annotations
 
-import http.client
-import json
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Any
 
-__all__ = [
-    "BAR_SIZES",
-    "SOURCE_RANK",
-    "Bar",
-    "BarFetchError",
-    "BarNotFound",
-    "INDEX_SYMBOLS",
-    "Quote",
-    "fetch_bars",
-    "fetch_quote",
-    "occ_symbol",
-    "parse_chart",
-    "parse_quote",
-    "source_symbol",
-]
+from optjournal.clock import SESSION_S, day_of, midnight, parse_day, session_open
+from optjournal.net import Malformed, get_json, number
 
-#: Bar sizes this journal stores. Hourly for a position held days, daily for
-#: one held months -- ``bars.bar_size_for`` picks per position. Not an
-#: exhaustive list of what the source offers: it is what the chart renders.
-BAR_SIZES = ("1h", "1d")
+
+class BarSize(StrEnum):
+    """A bar size this journal stores, with what each reader needs to know of it.
+
+    Hourly for a position held days, daily for one held months. Not every interval
+    the source offers: the ones the chart renders. The value is the source's own
+    interval name and what `price_bars.bar_size` holds, so a size binds into SQL and
+    prints as itself.
+    """
+
+    #: How long a bar spans: its price is the one printed this long after its stamp,
+    #: and never after its session's close.
+    seconds: int
+    #: Whether the source serves it on an intraday grid, whose off-grid live stub
+    #: the parser drops (`_on_grid`).
+    intraday: bool
+    #: The most context a replay chart draws either side of a trade, in bars: a
+    #: session of lead-in on the hourly grid, a trading week on the daily one.
+    context_cap: int
+    _fallback: str
+
+    def __new__(cls, value: str, seconds: int, intraday: bool, context_cap: int,
+                fallback: str) -> BarSize:
+        size = str.__new__(cls, value)
+        size._value_ = value
+        size.seconds, size.intraday, size.context_cap = seconds, intraday, context_cap
+        size._fallback = fallback
+        return size
+
+    HOURLY = "1h", 3600, True, 7, "DAILY"
+    DAILY = "1d", SESSION_S, False, 5, "HOURLY"
+
+    @property
+    def fallback(self) -> BarSize:
+        """The size a replay chart draws when this one holds nothing."""
+        return BarSize[self._fallback]
+
+
+#: How far back the source serves hourly bars. It refuses an hourly range starting
+#: more than 730 days ago, so an older underlying window is asked daily only, and
+#: its replay draws the daily series.
+HOURLY_HISTORY_DAYS = 729
+
+
+
+def horizon(moment: datetime) -> int:
+    """The end of any window of bars asked for at `moment`: tomorrow, the furthest
+    the source has anything to answer with."""
+    return int((moment + timedelta(days=1)).timestamp())
+
+
+#: The grid the vol solve reads an option's closes and its underlying's on,
+#: whatever grid the chart is on: the source keeps an option's history daily only,
+#: so each daily close is paired with the underlying's daily close of its session.
+VOL_GRID = BarSize.DAILY
+
+
+#: Above this many calendar days a window is charted daily rather than hourly:
+#: a 5-8 day hold wants hourly (21-42 points), while a months-long position
+#: wants daily or the series becomes hundreds of points for no added insight.
+HOURLY_LIMIT_DAYS = 40
+
+
+#: How far back to look for a contract whose open date is unknown.
+#: The source truncates to whatever it actually holds -- a 2025-01-01 request
+#: for the LEAP returned bars from 2025-02-03, the contract's listing date --
+#: so asking wide costs nothing and needs no guess about an unknown open date.
+SNAPSHOT_FLOOR_DAYS = 1100
+
+
+def day_epoch(stamp: str | None) -> int | None:
+    """The ET midnight that begins a journal timestamp's day, or None when
+    unparseable.
+
+    Journal stamps are ``YYYY-MM-DD`` or ``YYYY-MM-DD HH:MM:SS``, in ET like every
+    fill; only the date matters for a bar window, so the time is ignored.
+    """
+    day = parse_day(day_of(stamp))
+    return None if day is None else midnight(day)
+
+
+def _pad_days(grid: BarSize) -> int:
+    """Calendar days of context fetched either side of a hold charted on `grid`:
+    the trading days its widest context spans (`BarSize.context_cap` bars, a
+    session of hourly ones, a trading week of daily ones) and one more for a
+    holiday, with the weekends they reach across."""
+    sessions = math.ceil(grid.context_cap / math.ceil(SESSION_S / grid.seconds)) + 1
+    return sessions + 2 * math.ceil(sessions / 5)
+
+
+def window(
+    opened_at: str | None, closed_at: str | None, now: datetime,
+) -> tuple[BarSize, int, int]:
+    """The grid a holding's replay draws its underlying on, and the window of bars
+    it reads, as ``(grid, start, end)``: what `barplan` fetches for the holding,
+    its hold padded either side for that grid (`_pad_days`) and never past the
+    source's `horizon`.
+
+    Hourly when the hold, padded for an hourly chart, spans at most
+    `HOURLY_LIMIT_DAYS` and starts within the source's hourly history
+    (`HOURLY_HISTORY_DAYS`); daily otherwise. Sized from the padded window, the
+    one fetched, so a chart reads the grid its bars were fetched on.
+    """
+    opened, closed = day_epoch(opened_at), day_epoch(closed_at)
+    ceiling = horizon(now)
+
+    def padded(grid: BarSize) -> tuple[BarSize, int, int]:
+        pad = _pad_days(grid) * 86400
+        # No open date on record: ask wide and let the source truncate
+        # to the contract's real listed life. Guessing an open date from the
+        # cost basis would match several sessions and state a fact we lack.
+        start = (opened - pad) if opened is not None else int(
+            (now - timedelta(days=SNAPSHOT_FLOOR_DAYS)).timestamp())
+        return grid, start, min((closed + pad) if closed is not None else ceiling, ceiling)
+
+    grid, start, end = padded(BarSize.HOURLY)
+    if ((end - start) / 86400 > HOURLY_LIMIT_DAYS
+            or start < int((now - timedelta(days=HOURLY_HISTORY_DAYS)).timestamp())):
+        return padded(BarSize.DAILY)
+    return grid, start, end
+
+
+#: The value stored in ``price_bars.source`` for every bar this module fetches.
+SOURCE = "yahoo"
+
+#: The demo's option bars, computed rather than fetched (`demo.write_demo_bars`).
+SYNTHETIC_SOURCE = "synthetic"
 
 #: Trust order for the same ``(conid, bar_size, ts)``. A fetch from a
 #: higher-ranked source overwrites a stored row; a re-fetch from a lower-ranked
-#: one leaves it alone. Broker marks beat a public endpoint, so adding an IBKR
-#: source later upgrades history in place with no migration and no re-fetch of
-#: what is already good.
+#: one leaves it alone.
 #:
 #: ``synthetic`` is the demo's computed bars and sits below everything real, so a
 #: genuine fetch always displaces one and never the reverse. It is listed rather
 #: than left to the ELSE-0 default so the ordering is stated in one place.
-SOURCE_RANK: dict[str, int] = {"synthetic": 0, "yahoo": 10, "ibkr": 20}
+SOURCE_RANK: dict[str, int] = {SYNTHETIC_SOURCE: 0, SOURCE: 10}
 
 _CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-_TIMEOUT_S = 25
-_USER_AGENT = "Mozilla/5.0"
-
-
-class BarFetchError(RuntimeError):
-    """The source could not be asked, or answered with something unusable.
-
-    Deliberately not raised for an empty result: a known symbol with no bars
-    at the requested granularity is an answer, not a failure.
-    """
-
-
-class BarNotFound(BarFetchError):
-    """The source has no chart endpoint for this symbol.
-
-    Kept distinct from transport and parse failures because an expired option
-    can disappear from a public source after its history is no longer
-    recoverable. The journal layer decides whether that absence is expected for
-    the window it requested; live contracts and underlyings still treat it as a
-    failure.
-    """
 
 
 @dataclass(frozen=True)
 class Bar:
-    """One OHLCV bar. ``ts`` is the bar's OPEN, epoch seconds, UTC.
-
-    Full OHLC is kept even though the chart draws a line: the endpoint sends
-    it for free, a line is derivable from OHLC, and a range is not recoverable
-    from a close alone. Any field may be ``None`` -- see the module docstring.
+    """One bar's open and close, the two prices a reader reads. ``ts`` is the
+    bar's OPEN, epoch seconds, UTC. Either price may be ``None`` -- see the module
+    docstring.
     """
 
     ts: int
     open: float | None
-    high: float | None
-    low: float | None
     close: float | None
-    volume: int | None
+
+
+@dataclass(frozen=True)
+class BarRequest:
+    """One contract, one granularity, one window. ``start``/``end`` are epoch
+    seconds. ``kind`` is ``option``, ``underlying``, ``watchlist`` or ``context``,
+    which names the window in a dry run and orders the manifest: what the source
+    does with a request is told by the facts it was planned with.
+    """
+
+    conid: str
+    symbol: str
+    bar_size: BarSize
+    start: int
+    end: int
+    kind: str
+    #: The source removes the contract's chart once it has expired, an option's,
+    #: so a 404 for a window wholly past says there is nothing left to ask for.
+    may_vanish: bool = False
+
+    @property
+    def key(self) -> tuple[str, BarSize]:
+        return (self.conid, self.bar_size)
 
 
 @dataclass(frozen=True)
@@ -126,9 +233,7 @@ class Quote:
     Already in every chart response, in a `meta` block the bar parser reads past
     and drops. So this costs no extra request: `fetch_bars` and `fetch_quote` hit
     the same URL, and the watchlist's stored close and live price come from one
-    endpoint. Measured against the live source while writing this -- a quote ten
-    seconds old beside a stored close 0.50% away from it, which is the gap that
-    made a column headed `last` misleading.
+    endpoint.
 
     `at` is NOT decoration. A quote has no meaning without its age: outside
     market hours the source keeps serving Friday's last trade, and a number that
@@ -146,26 +251,21 @@ class Quote:
     bar that may be a different session.
     """
 
-    symbol: str
     price: float | None
     #: Epoch seconds, UTC, of the last trade. None when the source omits it,
     #: which makes the price unusable rather than merely undated -- see
     #: `parse_quote`.
     at: int | None
     previous_close: float | None
-    currency: str | None
-    #: The company or fund name, from the same `meta` block, at NO extra request:
-    #: this parser already receives it and used to drop it. Nullable because it is
-    #: fetched fact and the surface has to work without it -- a watchlist row shows
-    #: the bare symbol until a quote has arrived, exactly as the stored close
-    #: already carries its stale marker until then.
+    #: The company or fund name, from the same `meta` block, at NO extra request.
+    #: Nullable because it is fetched fact and the surface has to work without it:
+    #: a watchlist row shows the bare symbol until a quote has arrived.
     #:
     #: Probed live across nine symbols (six stocks, an ETF, a dual-class ticker and
     #: an OCC option): present on every one, in a 25-key block that carries no
-    #: implied vol. Not cached anywhere, because `watchlist` (the
-    #: user-input table) and `securities.description` (one of six real watched
-    #: symbols, and "TESLA INC" against this source's "Tesla, Inc.") are both the
-    #: wrong home.
+    #: implied vol. Kept with the quote rather than stored, and not taken from
+    #: `securities.description`, which is IBKR's spelling ("TESLA INC" against
+    #: this source's "Tesla, Inc.") and names only what a statement has.
     name: str | None = None
 
 
@@ -180,19 +280,16 @@ def occ_symbol(symbol: str) -> str:
 
 
 #: Index roots as IBKR names them, mapped to the price source's spelling of the
-#: SAME index. Two vocabularies for one instrument, and nothing translated
-#: between them: `SPX` reached the endpoint verbatim and answered 404 for every
-#: request, so an account holding SPX options collected no underlying bars at all
-#: -- and because one dead window failed the whole run, five of them backed the
-#: daily job off entirely. Fourteen days of index history missing from a journal
-#: whose 0DTE planner is built on it.
+#: SAME index. Two vocabularies for one instrument: `SPX` sent verbatim answers
+#: 404 for every request, so untranslated, an account holding SPX options would
+#: collect no underlying bars at all.
 #:
 #: EVERY ENTRY WAS PROBED against the live endpoint rather than inferred from the
 #: ticker's shape: `^GSPC`, `^VIX`, `^NDX`, `^RUT` and `^XSP` all return daily
 #: bars, `SPX` and `SPX.INDX` do not. `^SPX` also resolves and is
 #: byte-identical to `^GSPC` over 32 sessions -- open, high, low, close and
 #: volume -- so the choice between them is consistency, not correctness, and
-#: `^GSPC` is the spelling `bars.CONTEXT_SYMBOLS` already stores.
+#: `^GSPC` is the spelling `CONTEXT_SYMBOLS` already stores.
 #:
 #: `XSP` is a mapping, not an alias: the mini-SPX is a different instrument at a
 #: tenth of the index (measured: 770.60 against 7706.03 the same session), and it
@@ -213,6 +310,31 @@ INDEX_SYMBOLS = {
     "XSP": "^XSP",
 }
 
+#: The S&P 500 and the VIX, as the price source spells them, and so the key each
+#: is stored under (`bars.series_key`), whether or not an option on it was traded.
+CONTEXT_SYMBOLS = (INDEX_SYMBOLS["SPX"], INDEX_SYMBOLS["VIX"])
+
+#: Calendar days of the two series asked for on every fetch. The ladder reads the
+#: last settled S&P close and the newest VIX, and 60 survives a long holiday
+#: weekend or a missed fetch with a recent close still in hand. The scoring reads
+#: every session stored, so a journal left unopened for longer stores a hole, which
+#: `odte.odte_scoring_data` does not score across.
+CONTEXT_LOOKBACK_DAYS = 60
+
+
+def context_requests(now: datetime) -> list[BarRequest]:
+    """The two series' daily windows, `CONTEXT_LOOKBACK_DAYS` back to tomorrow.
+
+    What every scheduled run plans, and what the tab fetches when it opens and
+    while it stays open, so the reading on screen is the feed's as of now rather
+    than as of the last scheduled job. The daily bar of an open session carries
+    the current level, so this is also the live VIX.
+    """
+    start = int((now - timedelta(days=CONTEXT_LOOKBACK_DAYS)).timestamp())
+    return [BarRequest(conid=symbol, symbol=symbol, bar_size=BarSize.DAILY, start=start,
+                       end=horizon(now), kind="context")
+            for symbol in CONTEXT_SYMBOLS]
+
 
 def source_symbol(symbol: str) -> str:
     """The journal's symbol as the price source spells it, indices included.
@@ -228,75 +350,45 @@ def source_symbol(symbol: str) -> str:
 def fetch_bars(
     symbol: str,
     *,
-    bar_size: str,
+    bar_size: BarSize,
     start: int,
     end: int,
-    source: str = "yahoo",
-    timeout: int = _TIMEOUT_S,
 ) -> list[Bar]:
     """Bars for ``symbol`` over ``[start, end]`` in epoch seconds, oldest first.
 
     Returns ``[]`` when the source knows the symbol but holds no bars for that
-    window and granularity. Raises :class:`BarFetchError` when the request
-    itself failed or the response was unreadable.
-
-    A second source (IBKR, for recorded hourly option marks) would branch
-    here and reuse :func:`parse_chart` only if it happened to share the wire
-    format, which it does not -- it would bring its own parser and land the
-    same :class:`Bar` list. The seam is the return type, not the parser.
+    window and granularity. Raises `net.FetchError` when the request itself
+    failed or the response was unreadable.
     """
-    if bar_size not in BAR_SIZES:
-        raise BarFetchError(f"unsupported bar size {bar_size!r}")
-    if source != "yahoo":
-        raise BarFetchError(f"no adapter for source {source!r}")
-
     query = f"?interval={bar_size}&period1={int(start)}&period2={int(end)}"
-    payload = _get_chart(symbol, query, what=bar_size, timeout=timeout)
+    payload = _get_chart(symbol, query, what=bar_size)
     return parse_chart(payload, symbol=symbol, bar_size=bar_size)
 
 
-def _get_chart(symbol: str, query: str, *, what: str, timeout: int) -> Any:
-    """One chart request, with the error wrapping both callers need.
-
-    Extracted when `fetch_quote` arrived rather than copied: bars and quotes come
-    from the SAME url and differ only in the query string, so duplicating this
-    would mean two places to fix a timeout, a user agent or an error message. The
-    parsers stay separate because they read different parts of the response.
+def _get_chart(symbol: str, query: str, *, what: str) -> Any:
+    """One chart request. Bars and quotes come from the SAME url and differ only
+    in the query string; the parsers stay separate because they read different
+    parts of the response.
     """
-    url = _CHART_URL.format(symbol=source_symbol(symbol))
-    request = urllib.request.Request(url + query, headers={"User-Agent": _USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        error = f"{source_symbol(symbol)} {what}: HTTPError: {exc}"
-        if exc.code == 404:
-            raise BarNotFound(error) from exc
-        raise BarFetchError(error) from exc
-    except (urllib.error.URLError, OSError, ValueError,
-            http.client.HTTPException) as exc:
-        # `HTTPException` for a body cut short (IncompleteRead), which is neither
-        # an `OSError` nor a `URLError` and used to abort a whole bars run.
-        raise BarFetchError(
-            f"{source_symbol(symbol)} {what}: {type(exc).__name__}: {exc}"
-        ) from exc
+    name = source_symbol(symbol)
+    return get_json(_CHART_URL.format(symbol=name) + query, what=f"{name} {what}")
 
 
-def fetch_quote(
-    symbol: str, *, source: str = "yahoo", timeout: int = _TIMEOUT_S
-) -> Quote:
+def fetch_quote(symbol: str) -> Quote:
     """The last trade for ``symbol``, from the same endpoint the bars come from.
 
     `range=1d` is the smallest window that still carries the `meta` block; the
-    bars in the reply are discarded. One request per symbol, so a watchlist of
-    four costs four -- which is why the page fetches these on demand rather than
-    on a timer, and why they are never written to `price_bars`.
+    bars in the reply are discarded. A quote is never written to `price_bars`: a
+    live price is not a settled close (`watchlist.quotes`).
     """
-    if source != "yahoo":
-        raise BarFetchError(f"no adapter for source {source!r}")
-    payload = _get_chart(symbol, "?interval=1d&range=1d", what="quote",
-                         timeout=timeout)
+    payload = _get_chart(symbol, "?interval=1d&range=1d", what="quote")
     return parse_quote(payload, symbol=symbol)
+
+
+def fx_quote(currency: str, base: str) -> Quote:
+    """The live rate from `currency` into `base`: the source's quote of the pair,
+    which it names `USDEUR=X`."""
+    return fetch_quote(f"{currency}{base}=X")
 
 
 def parse_quote(payload: Any, *, symbol: str) -> Quote:
@@ -308,9 +400,7 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
     A PRICE WITHOUT A TIME IS DISCARDED. If `regularMarketTime` is missing the
     price goes to None as well, because the page's whole defence against a stale
     quote is showing its age -- an undated price would render as live and could be
-    Friday's. Refusing it is the same rule `money.py` applies to a figure whose
-    currency cannot be established: drop the number rather than present it
-    unqualified.
+    Friday's.
 
     THE NAME PREFERS `longName`, and the fallback order is measured rather than
     stylistic. `shortName` is truncated at 31 characters by the source -- SPY reads
@@ -323,30 +413,13 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
     NOT tied to the timestamp: it does not go stale within a session, so an undated
     quote may still carry it.
     """
-    chart = payload.get("chart") if isinstance(payload, dict) else None
-    if not isinstance(chart, dict):
-        raise BarFetchError(f"{symbol} quote: response was not a chart payload")
-    error = chart.get("error")
-    if error:
-        code = error.get("code") if isinstance(error, dict) else error
-        raise BarFetchError(f"{symbol} quote: source reported {code!r}")
-    results = chart.get("result") or []
-    if not results:
-        raise BarFetchError(f"{symbol} quote: response carried no result")
-
-    meta = (results[0] or {}).get("meta") or {}
-
-    def number(name: str) -> float | None:
-        value = meta.get(name)
-        return float(value) if isinstance(value, int | float) else None
+    meta = _chart_result(payload, what=f"{symbol} quote").get("meta") or {}
 
     def text(*names: str) -> str | None:
         """The first of `names` holding a non-empty string.
 
         A string check rather than a truthiness one, because the source has been
-        seen to answer numbers where a name was expected on other keys, and a
-        stringified float under a company-name label is the defect shape this
-        project hunts.
+        seen to answer numbers where a name was expected on other keys.
         """
         for name in names:
             value = meta.get(name)
@@ -354,37 +427,22 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
                 return value.strip()
         return None
 
-    stamp = meta.get("regularMarketTime")
-    at = int(stamp) if isinstance(stamp, int | float) else None
-    price = number("regularMarketPrice")
+    stamp = number(meta.get("regularMarketTime"))
+    at = None if stamp is None else int(stamp)
     return Quote(
-        symbol=symbol,
         # Undated means unusable. See the docstring.
-        price=price if at is not None else None,
+        price=number(meta.get("regularMarketPrice")) if at is not None else None,
         at=at,
-        previous_close=number("chartPreviousClose"),
-        currency=meta.get("currency") if isinstance(meta.get("currency"), str)
-                 else None,
+        previous_close=number(meta.get("chartPreviousClose")),
         name=text("longName", "shortName"),
     )
 
 
-def parse_chart(payload: Any, *, symbol: str, bar_size: str) -> list[Bar]:
+def parse_chart(payload: Any, *, symbol: str, bar_size: BarSize) -> list[Bar]:
     """Read a chart response into bars. Separate from the fetch so the suite
     can exercise it against a captured fixture and never touch the network.
     """
-    chart = payload.get("chart") if isinstance(payload, dict) else None
-    if not isinstance(chart, dict):
-        raise BarFetchError(f"{symbol} {bar_size}: response was not a chart payload")
-    error = chart.get("error")
-    if error:
-        code = error.get("code") if isinstance(error, dict) else error
-        raise BarFetchError(f"{symbol} {bar_size}: source reported {code!r}")
-    results = chart.get("result") or []
-    if not results:
-        raise BarFetchError(f"{symbol} {bar_size}: response carried no result")
-
-    result = results[0] or {}
+    result = _chart_result(payload, what=f"{symbol} {bar_size}")
     stamps = result.get("timestamp") or []
     if not stamps:
         return []
@@ -393,7 +451,7 @@ def parse_chart(payload: Any, *, symbol: str, bar_size: str) -> list[Bar]:
     quote = quotes[0] if quotes and isinstance(quotes[0], dict) else {}
 
     def series(name: str) -> list[Any]:
-        """One OHLCV column, padded to the timestamp count.
+        """One price column, padded to the timestamp count.
 
         A short column would otherwise raise IndexError on a response that is
         merely incomplete, which is a gap rather than a fault.
@@ -403,39 +461,33 @@ def parse_chart(payload: Any, *, symbol: str, bar_size: str) -> list[Bar]:
             values += [None] * (len(stamps) - len(values))
         return values
 
-    opens, highs, lows, closes, volumes = (
-        series(name) for name in ("open", "high", "low", "close", "volume")
-    )
+    opens, closes = series("open"), series("close")
     bars = [
         Bar(
             ts=int(stamp),
-            open=_number(opens[index]),
-            high=_number(highs[index]),
-            low=_number(lows[index]),
-            close=_number(closes[index]),
-            volume=_whole(volumes[index]),
+            open=number(opens[index]),
+            close=number(closes[index]),
         )
         for index, stamp in enumerate(stamps)
         if stamp is not None
     ]
-    return _on_grid(sorted(bars, key=lambda bar: bar.ts), bar_size)
+    bars.sort(key=lambda bar: bar.ts)
+    if bar_size.intraday:
+        return _on_grid(bars, bar_size.seconds)
+    # Not grid-filtered: a daily bar for a session in progress is legitimately
+    # incomplete, the level the 0DTE tab reads as the live VIX. Each is stamped at
+    # its session's open, so the newest of a session's bars is its bar.
+    return list({bar.ts: bar for bar in (
+        replace(bar, ts=session_open(bar.ts)) for bar in bars)}.values())
 
 
-#: Seconds per intraday bar. Daily bars are deliberately absent: a daily bar for
-#: a session in progress is legitimately incomplete and the chart draws it as
-#: "where it is now", so grid-filtering it would delete the live point.
-_INTRADAY_SECONDS = {"1h": 3600}
-
-
-def _on_grid(bars: list[Bar], bar_size: str) -> list[Bar]:
+def _on_grid(bars: list[Bar], seconds: int) -> list[Bar]:
     """Intraday bars aligned to the series' own grid, dropping the live stub.
 
     The source appends a synthetic bar for the moment you asked, stamped at that
     moment rather than on the grid: a 13:17 request returns 09:00, 10:00, 11:00,
-    12:00 and then 12:35. Its timestamp is unique per request, so it does not
-    upsert over anything -- each poll deposits a fresh phantom bar. Six such rows
-    were already in this journal from two backfills during one session, and
-    polling hourly through a session would have added seven a day per contract.
+    12:00 and then 12:35. Its timestamp is unique per request, so it would upsert
+    over nothing, and each poll would deposit a fresh phantom bar.
 
     Anchored on the FIRST bar's phase rather than the modal phase or a clock.
     The first bar of a window is always a real session bar, whereas a modal vote
@@ -448,28 +500,26 @@ def _on_grid(bars: list[Bar], bar_size: str) -> list[Bar]:
     session's close is what the DAILY series carries -- the hourly series exists
     to show movement WITHIN a session, not to restate its close.
     """
-    seconds = _INTRADAY_SECONDS.get(bar_size)
-    if seconds is None or not bars:
+    if not bars:
         return bars
     phase = bars[0].ts % seconds
     return [bar for bar in bars if bar.ts % seconds == phase]
 
 
-def _number(value: Any) -> float | None:
-    """A float, or ``None``. Null prices stay null -- see the module docstring."""
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+def _chart_result(payload: Any, *, what: str) -> dict[str, Any]:
+    """The one result a chart reply carries, for both readers of it: the bars and
+    the quote come from the same url. `net.Malformed`, naming `what`, for a reply
+    that is not a chart or one the source answered with an error."""
+    chart = payload.get("chart") if isinstance(payload, dict) else None
+    if not isinstance(chart, dict):
+        raise Malformed(f"{what}: response was not a chart payload")
+    error = chart.get("error")
+    if error:
+        code = error.get("code") if isinstance(error, dict) else error
+        raise Malformed(f"{what}: source reported {code!r}")
+    results = chart.get("result") or []
+    if not results:
+        raise Malformed(f"{what}: response carried no result")
+    return results[0] or {}
 
 
-def _whole(value: Any) -> int | None:
-    """An int, or ``None``. Volume is absent on a session with no print."""
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None

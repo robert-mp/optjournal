@@ -1,156 +1,133 @@
 """Modelled numbers for the replay panel: implied vol, the band, and the marks.
 
-THE ONLY MODULE THAT PRICES ANYTHING. Every figure the rest of this journal
-reports is broker-stated -- a fill's price, a commission, a realised P&L, all
-read from a statement. The replay panel is the one surface that shows numbers
-nobody was charged: an expected-move envelope, a modelled mark-to-market series,
-an effective delta. Those come from a model, the panel captions them as modelled,
-and `tests/test_layering.py` holds the quarantine that keeps them here.
+THE MODELLED NUMBERS LIVE HERE. The replay panel shows numbers nobody was
+charged: an expected-move envelope, a modelled mark-to-market series, an
+effective delta. Those come from an option model, the panel captions them as
+modelled, and a quarantine keeps them here: only this module and `demo`, which
+prices the demo's option bars, may import `blackscholes`.
 
-That quarantine is why this module exists as a module. It previously lived inside
-`bars.py`, whose real job is storage -- which contract over which window, the
-idempotent write, the series a chart reads. Nothing about a manifest or an upsert
-needs Black-Scholes, so `bars.py` was in the pricing allowlist for the half of
-itself that did. Split apart, the allowlist entry names a module whose whole
-purpose is pricing, and `bars.py` imports no pricing at all.
+That quarantine is why this is a module apart from `bars.py`, whose job is
+storage: the allowlist names a module whose whole purpose is pricing, and
+`bars.py` imports no pricing at all.
 
 WHAT IS SHARED, AND WHY IT IS ONE SOLVE. The band and the marks are two halves of
-one picture: an envelope, and the P&L series drawn inside it. They each used to
-solve implied vol independently -- 20 solves for 10 replays over the demo
-journal, 60% of `build_state` with half of that exact recomputation. `replay_model`
-solves once and hands the result to both, which is the stronger correctness
-statement as well as the faster one: they cannot disagree about what the market
-charged for a contract when there is one answer rather than two that happen to
-match.
+one picture: an envelope, and the P&L series drawn inside it. `replay_model`
+solves vol once and hands the result to both, so they cannot disagree about what
+the market charged for a contract.
 
-THE ONE THING THIS STILL NEEDS FROM STORAGE is `bars.close_series` (and
-`bars.replay_bars` for the underlying series): a vol solve reads an option's own
-daily closes and the underlying's, so pricing depends on the layer that keeps
-them. That direction is correct and one-way -- storage never reaches back for a
-model. The one read beside it is the underlying's session opens (`_path`),
-because a fill in a session's first hour happened next to the open.
+WHAT PRICING READS FROM STORAGE. A vol solve reads an option's and its
+underlying's daily closes (`bars.close_series`), and `_path` reads the
+underlying's session opens (`bars.opens`), because a fill in a session's first
+hour happened next to the open. Storage never reaches back for a model.
 
 EVERY PRICE IS READ AT ITS CLOSE. A stored bar is stamped at its open and carries
 its close, so the model places it where it was printed (`_closed_at`): the vol a
 bar sees, the fills it holds and the time it has left all run from its close,
-and an option's midnight-stamped daily close is not known until 16:00. The
+and a daily close, stamped at its session's open, is not known until 16:00. The
 payload is stamped the same way: every point, band row and mark carries that
 close, so the chart draws a price where it was printed and an event inside a
 bar is reached at the bar whose P&L already holds it.
 
-TWO HALVES, ONE CONCERN. Below the arithmetic sits the ASSEMBLY: turning
-lifecycles and position rows into the `replays` map the panel reads -- the strike
-segments, the fill stamps, the event cards. That half was `web.py`'s, where it was
-285 lines of one concern inside an HTTP server, reachable only through a function
-that mutated the payload dict in place. It is here because it is the same concern
-as the arithmetic: a replay. `attach` is the whole interface, and `build_state`
-calls it once, last.
-
-Keeping them together is what lets the seam be narrow. The assembly needs the
-marks to build its event cards (`_annotations` reads the delta a roll removed
-straight out of them), so splitting the two would mean either handing the marks
-back across a module boundary or solving vol twice -- and solving twice is the
-exact defect `replay_model` exists to prevent.
+TWO HALVES, ONE CONCERN. Below the arithmetic sits the ASSEMBLY: the `replays`
+map the panel reads, built from the cards and the position snapshots. `replays`
+is the whole interface. It lives here because it needs the marks to build its
+event cards (`_annotations` reads the delta a roll removed out of them), so
+apart, the marks would cross a module boundary or vol would be solved twice.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass
-from datetime import datetime, time
+from bisect import bisect_left
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
 from functools import cache
-from typing import Any
+from typing import Any, Literal, TypedDict
 
-from optjournal.bars import close_series, replay_bars, underlying_conids
-from optjournal.blackscholes import bs_delta, bs_price, expected_move, implied_vol
-from optjournal.clock import MARKET_TZ, epoch_et, et_day, expiry_epoch
+from optjournal import ibkr
+from optjournal.bars import close_series, opens, series_key, underlying_conids
+from optjournal.blackscholes import bs_delta, bs_price, implied_vol
+from optjournal.clock import (
+    YEAR_S,
+    epoch_et,
+    expiry_epoch,
+    session_close,
+    session_open,
+)
+from optjournal.fills import OrderId, Position, order_of, position_key
+from optjournal.marketdata import VOL_GRID, BarSize, day_epoch, window
+from optjournal.money import MoneyData, payload_of
+from optjournal.stored import Fill, Snapshot, position_of
+from optjournal.strategies import Card, Event, Kind
+from optjournal.vol import expected_move
 
-__all__ = [
-    "BandContract",
-    "ReplayLeg",
-    "attach",
-    "band_contracts",
-    "delta_around",
-    "expected_move_band",
-    "modelled_marks",
-    "replay_model",
-]
+
+@dataclass(frozen=True, slots=True)
+class Basis:
+    """What a position held before its first fill on record and the price it was
+    acquired at, and no entry instant: a snapshot's position and cost, or what the
+    history walk says a card's held from before the archive
+    (`history.Episode.pre_archive_qty`, `pre_archive_cost`).
+
+    Its leg is held from before the chart's first bar, so its strike runs from the
+    left edge and every bar's P&L counts it. A snapshot's replay is windowed on the
+    open date the snapshot states; without one it is fetched as far back as the
+    source holds (`window`) and draws the most recent bars (`_drawn_bars`).
+    """
+
+    quantity: float
+    #: What a unit of it cost, or None where that is unknown, and then the replay
+    #: models no P&L for its position (`modelled_marks`).
+    price: float | None
 
 
 @dataclass(frozen=True, slots=True)
 class ReplayLeg:
-    """One leg, with everything the modelled P&L needs to follow it over time."""
+    """One episode's leg, with everything the modelled P&L needs to follow it over
+    time, and its position's facts as the history walk decided them."""
 
     conid: str
     strike: float
     right: str
     expiry: str
+    #: When its position opened (`history.Episode.opened_at`), as an epoch; None
+    #: when that was before the archive.
+    opened: int | None
+    #: When its position closed (`history.Episode.closed_at`), as an epoch; None
+    #: while it is held.
+    closed: int | None
+    #: Whether its position opened short (`history.Episode.sold`).
+    sold: bool
+    #: What it held before its first fill on record, or None for nothing.
+    basis: Basis | None
     multiplier: float = 100.0
     #: (epoch, signed quantity delta, price per unit) per fill, oldest first.
     fills: tuple[tuple[int, float, float], ...] = ()
-    #: For a contract with no fills anywhere: the position held throughout the
-    #: window and the price it was acquired at, from the snapshot's cost basis.
-    seed_quantity: float = 0.0
-    seed_price: float = 0.0
-
-
-@dataclass(frozen=True, slots=True)
-class BandContract:
-    """One leg, reduced to what a vol solve needs and nothing else."""
-
-    conid: str
-    strike: float
-    right: str
-    expiry: str
-    #: (epoch, price per unit) from the trade's OWN fills. A fill is an option
-    #: price the market actually charged, so it is a vol observation in exactly
-    #: the way a daily close is -- and the only one available for a session the
-    #: price source has no history for. See _vol_series.
-    anchors: tuple[tuple[int, float], ...] = ()
-
-
-#: How long each stored bar spans. A bar is stamped at its OPEN and carries its
-#: CLOSE (see `marketdata.Bar`), so where its price belongs in time is the stamp
-#: plus this, and never later than the session's close.
-_BAR_SECONDS = {"1h": 3600, "1d": 86400}
-
-#: The regular session's close in ET: when a daily bar's price was set, and the
-#: latest an hourly bar can close.
-_SESSION_CLOSE = time(16, 0)
-
-_YEAR = 365.0 * 86400
-
-
-def _session_at(stamp: int, moment: time) -> int:
-    """``moment`` ET on the trading day ``stamp`` belongs to, as an epoch."""
-    day = datetime.fromtimestamp(stamp, MARKET_TZ).date()
-    return int(datetime.combine(day, moment, MARKET_TZ).timestamp())
 
 
 #: Cached for `clock.et_day`'s reason: a pure function of a bar stamp, called
 #: from inside every per-bar loop, over a key space of the stored bars.
 @cache
-def _closed_at(stamp: int, bar_size: str) -> int:
+def _closed_at(stamp: int, bar_size: BarSize) -> int:
     """When a stored bar's price was observed: at its close, not at its stamp.
 
-    Every price here is a CLOSE, and the source stamps a bar at its OPEN, so the
-    10:30 hourly bar's price is the one printed at 11:30 and the 15:30 bar's the
-    one at 16:00. A daily bar closes at 16:00 whatever it is stamped: 09:30 for
-    an underlying, midnight ET for an option. Reading a price at its stamp gave
-    every bar an hour (or a session) more to expiry than its price had, and read
-    an option's close as known from midnight, sixteen hours before it happened.
+    Every price here is a CLOSE, and the source stamps a bar at its OPEN (see
+    `marketdata.Bar`), so a price belongs at its stamp plus the span of its size,
+    and never later than the session's close: the 10:30 hourly bar's price is the
+    one printed at 11:30 and the 15:30 bar's the one at 16:00. A daily bar spans
+    its session from the open it is stamped at, so its price is the 16:00 close.
     """
-    return min(stamp + _BAR_SECONDS[bar_size], _session_at(stamp, _SESSION_CLOSE))
+    return min(stamp + bar_size.seconds, session_close(stamp))
 
 
 def _at_close(
-    points: list[tuple[int, float]], bar_size: str
+    points: list[tuple[int, float]], bar_size: BarSize
 ) -> list[tuple[int, float]]:
     """Stored ``(stamp, close)`` points, each restamped at its `_closed_at`.
 
-    The one conversion from the source's stamps to the instants this module and
-    the chart work in. Every row the replay emits is keyed this way, so a point,
-    its band row and its mark name one instant, the one the bar was priced at.
+    Every point, band row and mark the replay emits is keyed this way, so the
+    three name one instant, the one the bar was priced at.
     """
     return [(_closed_at(stamp, bar_size), close) for stamp, close in points]
 
@@ -159,7 +136,7 @@ def _path(
     conn: sqlite3.Connection,
     conid: str,
     points: list[tuple[int, float]],
-    bar_size: str,
+    bar_size: BarSize,
 ) -> list[tuple[int, float]]:
     """The underlying's price at each instant one was printed, oldest first.
 
@@ -171,22 +148,12 @@ def _path(
     on 2026-09-03: 7667.45 at the close, 7686.71 at the open, 7703.52 at 10:30.
     A 09:34 fill interpolated across the night from the prior close solved 22.4%
     for the 7755C, where the price around it (7688.02) solves 18.4%.
-
-    Read here rather than through `bars.close_series` because this is the one
-    use of an open: the chart draws closes.
     """
-    opens = {
-        int(row["ts"]): float(row["open"])
-        for row in conn.execute(
-            "SELECT ts, open FROM price_bars WHERE conid = ? AND bar_size = ?"
-            " AND ts >= ? AND ts <= ? AND open IS NOT NULL",
-            (conid, bar_size, points[0][0], points[-1][0]),
-        )
-    }
+    opened = opens(conn, conid, bar_size=bar_size, start=points[0][0], end=points[-1][0])
     path: list[tuple[int, float]] = []
     for stamp, close in points:
-        if stamp in opens and (not path or stamp > path[-1][0]):
-            path.append((stamp, opens[stamp]))
+        if stamp in opened and (not path or stamp > path[-1][0]):
+            path.append((stamp, opened[stamp]))
         path.append((_closed_at(stamp, bar_size), close))
     return path
 
@@ -210,12 +177,13 @@ def _spot_at(path: list[tuple[int, float]], ts: int) -> float | None:
 
 def _vol_series(
     conn: sqlite3.Connection,
-    contracts: list[BandContract],
+    legs: list[ReplayLeg],
     points: list[tuple[int, float]],
     underlying_conid: str | None,
-    bar_size: str,
+    bar_size: BarSize,
 ) -> dict[str, list[tuple[int, float]]]:
-    """Implied vol per leg, as ``(observed_at, vol)``, from each option's OWN prices.
+    """Implied vol per contract, as ``(observed_at, vol)``, from each option's OWN
+    prices.
 
     The reference implementation this feature imitates labels its band
     "IV ref: VIX" -- S&P 500 implied vol applied to a gold ETF -- because the
@@ -223,59 +191,53 @@ def _vol_series(
     the market charged for THIS contract.
 
     An option's daily close is paired with the underlying's daily close for the
-    same session, matched on the ET trading DAY (see et_day for why the raw
-    timestamps cannot be compared), and both are the 16:00 close whatever the
-    source stamped them. So the vol is solved at 16:00, with the time to expiry
-    left at 16:00, and it is observed from 16:00: the source's midnight stamp
-    had it known across the whole session it closed, which on a 0DTE is the
-    settlement read from the open. Pairing against the CHART series instead
+    same session, which both are stamped at the open of, and both are the 16:00
+    close. So the vol is solved at 16:00, with the time to expiry left at 16:00,
+    and it is observed from 16:00: observed from the stamp, it was known across
+    the whole session it closed, which on a 0DTE is the settlement read from the
+    open. Pairing against the CHART series instead
     looks equivalent and is not: a chart may be hourly, and interpolating a
     daily close into it prices the option against a spot the market never
     showed and books the discrepancy as volatility.
 
-    Per LEG rather than averaged, because pricing a leg wants its own vol; the
-    band averages afterwards, since expected move is a property of the underlying
-    and a strangle's two legs are two observations of it.
+    Per CONTRACT rather than averaged, because pricing a leg wants its own vol;
+    the band averages afterwards, since expected move is a property of the
+    underlying and a strangle's two legs are two observations of it. A contract
+    closed and opened again on one card is two legs (`_replay_legs`), so its vol
+    is solved once, from its closes and every leg's fills of it.
     """
-    if not points or not contracts or not underlying_conid:
+    if not points or not legs or not underlying_conid:
         return {}
     low, high = points[0][0], points[-1][0]
     path = _path(conn, str(underlying_conid), points, bar_size)
-    daily = {
-        et_day(stamp): close
-        for stamp, close in close_series(conn, str(underlying_conid), bar_size="1d")
-    }
+    daily = dict(close_series(conn, str(underlying_conid), bar_size=VOL_GRID))
     out: dict[str, list[tuple[int, float]]] = {}
-    for contract in contracts:
-        expiry = expiry_epoch(contract.expiry)
+    for leg in legs:
+        expiry = expiry_epoch(leg.expiry)
         if expiry is None:
             continue
-        # A day of slack either side because the join is BY DAY and the source
-        # stamps the two series differently: an option's bar for the same session
-        # lands at 04:00Z, hours BEFORE a chart window that starts at the 13:30Z
-        # open, so clipping to the exact window drops the first day's vol.
-        closes = close_series(
-            conn, contract.conid, bar_size="1d",
-            start=low - 86400, end=high + 86400,
-        )
-        found: list[tuple[int, float]] = []
-        for stamp, close in closes:
-            spot = daily.get(et_day(stamp))
-            if spot is None:
-                continue
-            at = _closed_at(stamp, "1d")
-            years = (expiry - at) / _YEAR
-            vol = implied_vol(close, spot, contract.strike, years, contract.right)
-            if vol is not None:
-                found.append((at, vol))
-        found.extend(_anchor_vols(contract, path, expiry))
-        if found:
-            out[contract.conid] = sorted(found)
-    return out
+        if leg.conid not in out:
+            found = out[leg.conid] = []
+            # From the open of the chart's first session, which an hourly chart's
+            # first bar can be hours after.
+            closes = close_series(
+                conn, leg.conid, bar_size=VOL_GRID, start=session_open(low), end=high,
+            )
+            for stamp, close in closes:
+                spot = daily.get(stamp)
+                if spot is None:
+                    continue
+                at = _closed_at(stamp, VOL_GRID)
+                years = (expiry - at) / YEAR_S
+                vol = implied_vol(close, spot, leg.strike, years, leg.right)
+                if vol is not None:
+                    found.append((at, vol))
+        out[leg.conid].extend(_anchor_vols(leg, path, expiry))
+    return {conid: sorted(found) for conid, found in out.items() if found}
 
 
 def _anchor_vols(
-    contract: BandContract, path: list[tuple[int, float]], expiry: int
+    leg: ReplayLeg, path: list[tuple[int, float]], expiry: int
 ) -> list[tuple[int, float]]:
     """Implied vol from the trade's own fills.
 
@@ -296,15 +258,17 @@ def _anchor_vols(
 
     Only fills inside the chart window are used, since a spot outside it cannot
     be read; anything the solve rejects (a price below intrinsic, a fill after
-    expiry) is dropped rather than defaulted, so a gap stays a gap.
+    expiry) is dropped rather than defaulted, so a gap stays a gap. A
+    snapshot-only leg has no fills, so it anchors on nothing: its cost basis
+    carries no timestamp.
     """
     found: list[tuple[int, float]] = []
-    for stamp, price in contract.anchors:
+    for stamp, _quantity, price in leg.fills:
         spot = _spot_at(path, stamp)
         if spot is None:
             continue
-        years = (expiry - stamp) / _YEAR
-        vol = implied_vol(price, spot, contract.strike, years, contract.right)
+        years = (expiry - stamp) / YEAR_S
+        vol = implied_vol(price, spot, leg.strike, years, leg.right)
         if vol is not None:
             found.append((stamp, vol))
     return found
@@ -330,19 +294,23 @@ def _held_forward(series: list[tuple[int, float]], stamp: int) -> float | None:
 def _position(leg: ReplayLeg, at: int) -> tuple[float, float]:
     """A leg's signed quantity and the cash it has moved by ``at``: ``(quantity, cash)``.
 
-    A fill counts once it has happened, one at exactly ``at`` included. A
-    snapshot-only contract has no fills anywhere (that is what makes it
-    snapshot-only), so it is seeded from its cost basis and held flat across the
-    window. Cash is money received, so a sale is positive.
+    A fill counts once it has happened, one at exactly ``at`` included, and a
+    `Basis` before any bar. Cash is money received, so a sale is positive; a
+    `Basis` of unknown cost counts as none, and `modelled_marks` draws no P&L.
     """
-    quantity = leg.seed_quantity
-    cash = -leg.seed_quantity * leg.seed_price * leg.multiplier
+    quantity, cost = (leg.basis.quantity, leg.basis.price or 0.0) if leg.basis else (0.0, 0.0)
+    cash = -quantity * cost * leg.multiplier
     for fill_at, delta_qty, price in leg.fills:
         if fill_at > at:
             break
         quantity += delta_qty
         cash -= delta_qty * price * leg.multiplier
     return quantity, cash
+
+
+def _priced(legs: list[ReplayLeg]) -> bool:
+    """Whether what every leg held before its first fill on record cost is known."""
+    return all(leg.basis is None or leg.basis.price is not None for leg in legs)
 
 
 def _basis(legs: list[ReplayLeg], at: int) -> list[tuple[ReplayLeg, int]]:
@@ -355,13 +323,14 @@ def _basis(legs: list[ReplayLeg], at: int) -> list[tuple[ReplayLeg, int]]:
 
     With nothing held, the context AFTER the trade is measured to what the
     position ended on (the legs held just before its last fill), and any other
-    flat bar, the context before entry included, to every leg. Every leg after the
-    close once let a near leg closed weeks earlier pull the horizon in, so the
-    band tapered to nothing at that leg's expiry and then reappeared.
+    flat bar, the context before entry included, to every contract, each once.
+    Measured to every leg after the close, a near leg closed weeks earlier would
+    pull the horizon in, and the band would taper to nothing at that leg's expiry
+    and then reappear.
     """
     held = [leg for leg in legs if _position(leg, at)[0]]
     if not held:
-        held = _ended_on(legs, at) or legs
+        held = _ended_on(legs, at) or list({leg.conid: leg for leg in legs}.values())
     return [
         (leg, expiry)
         for leg in held
@@ -382,13 +351,10 @@ def _ended_on(legs: list[ReplayLeg], at: int) -> list[ReplayLeg]:
 
 
 def expected_move_band(
-    conn: sqlite3.Connection,
     legs: list[ReplayLeg],
     points: list[tuple[int, float]],
-    *,
-    underlying_conid: str | None,
-    bar_size: str,
-    vols: dict[str, list[tuple[int, float]]] | None = None,
+    bar_size: BarSize,
+    vols: dict[str, list[tuple[int, float]]],
 ) -> list[list[float]]:
     """A one-standard-deviation envelope, per underlying bar, keyed by its close.
 
@@ -404,16 +370,8 @@ def expected_move_band(
     Each bar is measured from its `_basis`, the legs held at that bar: the vol is
     their average and the horizon the NEAREST of their expiries, which is the one
     that dominates the risk. That is what makes the envelope narrow as a trade
-    ages and step outward when a roll pushes expiry further out. It was once the
-    nearest expiry over every leg the trade ever held, so after a roll it kept
-    measuring to the contract just closed, and vanished at that contract's
-    expiry while the new one was still open.
+    ages and step outward when a roll pushes expiry further out.
     """
-    # `is None`, not `vols or ...`: an empty dict is the legitimate answer when
-    # nothing solved, and the truthiness spelling would re-run the whole solve
-    # for exactly that case.
-    if vols is None:
-        vols = _vol_series(conn, band_contracts(legs), points, underlying_conid, bar_size)
     if not vols:
         return []
     band: list[list[float]] = []
@@ -428,51 +386,18 @@ def expected_move_band(
             continue
         horizon = min(expiry for _, expiry in basis)
         average = sum(observed) / len(observed)
-        move = 0.0 if at == horizon else expected_move(spot, average, (horizon - at) / _YEAR)
+        move = 0.0 if at == horizon else expected_move(spot, average, (horizon - at) / YEAR_S)
         if move is None:
             continue
         band.append([at, round(spot - move, 4), round(spot + move, 4)])
     return band
 
 
-def band_contracts(legs: list[ReplayLeg]) -> list[BandContract]:
-    """The vol-solve view of a replay's legs: one `BandContract` each.
-
-    The single projection, used by BOTH consumers. The band and the modelled
-    marks are drawn on one chart and must agree about what the market charged for
-    each contract, so deriving them from separately-built contract lists made
-    "one vol series per leg" a property of two functions happening to match --
-    they did match, verified across both journals, but nothing held them there.
-
-    A leg's own fills become its anchors, so a session the price source has no
-    history for still prices from what the market really charged. A snapshot-only
-    leg has no fills to anchor with -- that is what makes it snapshot-only -- and
-    is seeded from its cost basis instead, which carries no timestamp.
-
-    Deduplication is the caller's: `_replay_legs` already groups by conid, which
-    is what makes a contract sold to open and bought to close ONE leg with two
-    anchors rather than two legs weighting that strike double in the average.
-    """
-    return [
-        BandContract(
-            conid=leg.conid,
-            strike=leg.strike,
-            right=leg.right,
-            expiry=leg.expiry,
-            anchors=tuple((stamp, price) for stamp, _qty, price in leg.fills),
-        )
-        for leg in legs
-    ]
-
-
 def modelled_marks(
-    conn: sqlite3.Connection,
     legs: list[ReplayLeg],
     points: list[tuple[int, float]],
-    *,
-    underlying_conid: str | None,
-    bar_size: str,
-    vols: dict[str, list[tuple[int, float]]] | None = None,
+    bar_size: BarSize,
+    vols: dict[str, list[tuple[int, float]]],
 ) -> list[list[float | None]]:
     """Modelled P&L and effective delta per bar: ``[close, pnl, delta]``.
 
@@ -493,12 +418,9 @@ def modelled_marks(
     it returns that close to 1e-14, so nothing is approximated in the model
     itself. The chart's mark is not a restatement of a broker figure though --
     it applies that vol to the BAR's spot and the BAR's time to expiry. So the
-    series TRACKS the broker's mark rather than matching it: the LEAP lands $75
-    from the snapshot's unrealised on a $3,000 position, measured while option
-    closes were still read at their midnight stamps, which is that drift plus the
-    snapshot being a day older than the latest bar. Close enough to trust the
-    shape, not close enough to quote as the position's value, which is why the
-    card beside the chart still states the broker's figure.
+    series TRACKS the broker's mark rather than matching it: close enough to trust
+    the shape, not close enough to quote as the position's value, which is why the
+    card beside the chart states the broker's figure.
 
     Gross of commission, unlike every accounting figure in this journal. A
     per-bar commission would have to invent when the cost was incurred, and the
@@ -518,7 +440,7 @@ def modelled_marks(
     A LEG BRINGS ITS CASH AND ITS VALUE TOGETHER, OR NEITHER. A held leg the
     model cannot price on a bar (no vol observed yet, or none ever solved) is
     left out of that bar whole: booking the cash it paid without the value it
-    bought made a covered LEAP read as its whole debit lost until its first
+    bought would read a covered LEAP as its whole debit lost until its first
     close. Once flat a leg's value is zero whatever the model can say, so its
     cash always counts, and a closed trade ends at what its fills made. A leg
     past its expiry and still held (no closing fill yet) is worth its
@@ -528,14 +450,14 @@ def modelled_marks(
     is measured from has a vol. So the two series start and end together, and a
     trade whose every contract has expired ends where the envelope does rather
     than drawing a P&L that swings with spot for a contract that settled.
+
+    Its P&L is None on every bar of a position part of whose cost is unknown
+    (`Basis.price`): what it made is unknown, and its exposure is still drawn.
     """
-    if vols is None:
-        vols = _vol_series(
-            conn, band_contracts(legs), points, underlying_conid, bar_size
-        )
     if not vols:
         return []
     closes = _at_close(points, bar_size)
+    priced = _priced(legs)
     marks: list[list[float | None]] = []
     for at, spot in closes:
         if not any(
@@ -543,21 +465,11 @@ def modelled_marks(
             for leg, _ in _basis(legs, at)
         ):
             continue
-        pnl = 0.0
-        delta = 0.0
-        # Whether any held leg was priced, which is a different question from
-        # whether the bar could be, and that distinction is the whole point. A
-        # bar can be priced while nothing is HELD: before the opening fill, and
-        # after a close takes the position flat. Sharing one flag made those bars
-        # report `delta` as the sum of `0 * bs_delta(...)`, an exact 0.0, and on
-        # a SYMMETRIC axis 0.0 is not an absence: it is the centre line, the
-        # state a strangle is opened in. So a closed trade drew twelve bars of
-        # "we were delta-neutral" when the truth was "we were not in the trade",
-        # the same fabrication `delta_around` already refuses to make for an
-        # opening event, and the same rule `markAt` follows in returning null
-        # rather than a neighbour's figure. Measured on this journal: the TSLA
-        # short put reported +0.3171 then 0.0000 for twelve bars after its
-        # buyback, and every replay with context before entry did the mirror.
+        pnl = delta = 0.0
+        # Whether any HELD leg was priced, a different question from whether the
+        # bar could be: a bar before the opening fill or after the close is priced
+        # with nothing held, and its delta is None rather than 0.0 (see the
+        # docstring).
         exposed = False
         for leg in legs:
             quantity, cash = _position(leg, at)
@@ -568,9 +480,8 @@ def modelled_marks(
             if expiry is None:
                 continue
             if at > expiry:
-                # Settled. Priced at the spot of the moment, an expired contract
-                # drew a P&L that kept swinging with spot for as long as the
-                # window ran, and a delta pinned at the top of its axis.
+                # Settled: its intrinsic at the expiry's spot, so its P&L stops
+                # moving with spot.
                 settled = _spot_at(closes, expiry)
                 if settled is not None:
                     unit = bs_price(settled, leg.strike, 0.0, 0.0, leg.right)
@@ -579,7 +490,7 @@ def modelled_marks(
             vol = _held_forward(vols.get(leg.conid, []), at)
             if vol is None:
                 continue
-            years = (expiry - at) / _YEAR
+            years = (expiry - at) / YEAR_S
             unit = bs_price(spot, leg.strike, years, vol, leg.right)
             pnl += cash + quantity * unit * leg.multiplier
             delta += quantity * bs_delta(spot, leg.strike, years, vol, leg.right)
@@ -589,7 +500,8 @@ def modelled_marks(
         # left to mark IS the trade's result: it is frozen because the trade
         # finished, so the figure is true. Exposure has no such post-close value
         # -- there is nothing to be exposed by -- so it is absent instead.
-        marks.append([at, round(pnl, 2), round(delta, 4) if exposed else None])
+        marks.append([at, round(pnl, 2) if priced else None,
+                      round(delta, 4) if exposed else None])
     return marks
 
 
@@ -599,41 +511,23 @@ def replay_model(
     points: list[tuple[int, float]],
     *,
     underlying_conid: str | None,
-    bar_size: str | None,
+    bar_size: BarSize | None,
 ) -> tuple[list[list[float]], list[list[float | None]]]:
     """The band and the modelled marks for one replay, as ``(band, marks)``.
 
     ``bar_size`` is the grid ``points`` are on, which is what places each price
-    at its close. None only when no bars are stored, and then there is nothing
-    to model.
+    at its close. None only for an underlying the journal does not know, and
+    then there is nothing to model.
 
-    Solves the vol series ONCE and hands it to both. They are the two halves of
-    one picture -- an envelope and the P&L series drawn inside it -- and they were
-    each solving it independently: measured over the demo journal, that was 20
-    solves for 10 replays, with `_vol_series` accounting for 60% of the whole
-    `build_state` and half of that being exact recomputation.
-
-    Sharing the solve is also the stronger correctness statement, not just the
-    faster one. The band and the marks now cannot disagree about what the market
-    charged for a contract, because there is one answer rather than two that
-    happen to match -- the same reason `band_contracts` is a single projection.
-
-    Composed here rather than in `web.py` so the caller cannot get the sharing
-    half-right: passing the solve to one function and not the other would look
-    correct and silently keep the cost.
+    Vol is solved once here and handed to both, so the envelope and the P&L
+    series drawn inside it cannot disagree about what the market charged for a
+    contract (see the module docstring).
     """
     if not points or bar_size is None:
         return [], []
-    vols = _vol_series(conn, band_contracts(legs), points, underlying_conid, bar_size)
-    band = expected_move_band(
-        conn, legs, points, underlying_conid=underlying_conid,
-        bar_size=bar_size, vols=vols,
-    )
-    marks = modelled_marks(
-        conn, legs, points, underlying_conid=underlying_conid,
-        bar_size=bar_size, vols=vols,
-    )
-    return band, marks
+    vols = _vol_series(conn, legs, points, underlying_conid, bar_size)
+    return (expected_move_band(legs, points, bar_size, vols),
+            modelled_marks(legs, points, bar_size, vols))
 
 
 def delta_around(
@@ -663,8 +557,7 @@ def delta_around(
     after: float | None = None
     for row in marks:
         row_stamp = row[0]
-        if row_stamp is None:
-            continue
+        assert row_stamp is not None, "every mark is stamped at its bar's close"
         if row_stamp < stamp:
             before = row[2]
         else:
@@ -673,19 +566,211 @@ def delta_around(
     return before, after
 
 
-
-
 # --------------------------------------------------------------------------
-# Assembly: the payload the replay panel reads.
-#
-# This half was `web.py`'s. It is here because it is the same concern as the
-# arithmetic above -- a replay -- and `web.py` is an HTTP server that happened to
-# host it. `attach` is the whole interface: `build_state` calls it once, last.
+# Assembly: the payload the replay panel reads, from the cards and the book.
+# `replays` is the whole interface.
 # --------------------------------------------------------------------------
 
 
-def _strikes_of(legs: list[ReplayLeg]) -> list[dict[str, Any]]:
-    """One entry per contract, sided by how it was OPENED and spanning when held.
+#: Context either side of the trade window when CHARTING, as a FRACTION of the
+#: window itself. `window` pads what gets FETCHED (wide is free and already
+#: stored); this is what gets drawn.
+#:
+#: Proportional rather than fixed, because a fixed count cannot serve both ends
+#: of the range. A fixed session of 7 hourly bars suits a multi-day hold, but on
+#: a one-day-old position it is 8 pad bars around 6 real ones, 57% of the chart,
+#: measured on the real journal, and on a 0DTE held two hours it would be 14
+#: around 3.
+#:
+#: 0.15 rather than a larger share because the preference is explicitly for LESS
+#: padding: it holds the pad at or under ~25% of the chart for every window
+#: length the journal actually produces, where 0.25 peaked at 40%.
+CONTEXT_FRACTION = 0.15
+
+#: The floor on that fraction, in bars; the ceiling is each size's
+#: `BarSize.context_cap`.
+#:
+#: The floor keeps the shortest trades an answer to "what was it doing just
+#: before I entered": pure proportionality gives a one-bar trade no lead-in at
+#: all. One rather than two because two makes a 1-bar trade 80% padding; at one
+#: it is 67%, and a chart with a single bar inside has no good answer anyway.
+#:
+#: The ceiling exists because context stops paying at some width: three years of
+#: daily bars around a LEAP is not context, it is a different chart.
+CONTEXT_MIN_BARS = 1
+
+#: Calendar days of bars READ either side of a window, before trimming. Wider
+#: than any ceiling above can keep, so the trim decides the chart rather than the
+#: query silently capping it. Free: these rows are already stored locally.
+_READ_PAD_DAYS = 14
+
+#: Bars DRAWN for a contract whose open date is unknown. Fetching `SNAPSHOT_FLOOR_DAYS`
+#: days (`marketdata`) is right; charting all of them is not -- the real LEAP produced 757
+#: daily points spanning three years for a position held about one, and a chart
+#: that wide answers a different question than "how has this position behaved".
+#:
+#: A count rather than a date, because the honest statement is "we do not know
+#: when this was opened" and any date would be a guess. Anchored on the RIGHT
+#: edge: the most recent bars are the ones a holder is actually looking at, and
+#: truncating the left says nothing false -- the series simply starts where the
+#: chart starts, as it already does for a contract whose history begins at its
+#: listing date.
+#:
+#: Two years of sessions, so a LEAP still shows its whole life when its life is
+#: shorter than that, and the longest-dated one shows the part that matters.
+SNAPSHOT_DRAW_BARS = 504
+
+
+@dataclass(frozen=True, slots=True)
+class ReplaySeries:
+    """The underlying series one replay chart draws, and which grid it is on.
+
+    `bar_size` is carried even when `points` is empty, because the panel says
+    which grid it drew: a reader comparing two charts must not have to guess
+    whether a flat stretch is a quiet week or a coarser grid.
+    """
+
+    #: None when the symbol resolves to no underlying the journal knows.
+    conid: str | None
+    #: The grid actually drawn, or the preferred one when nothing was stored.
+    bar_size: BarSize | None
+    points: list[tuple[int, float]] = field(default_factory=list)
+
+
+def _drawn_bars(
+    points: list[tuple[int, float]], start: int | None, end: int, bar_size: BarSize
+) -> list[tuple[int, float]]:
+    """The bars a chart draws of those read: the trade window plus context
+    proportional to it, floored and capped, or for a window with no start
+    (`start` None) the most recent `SNAPSHOT_DRAW_BARS`.
+
+    Trimming by BAR COUNT rather than by clock is what keeps two charts
+    comparable: a window measured in calendar days lands on a different number
+    of sessions depending on which weekday the trade opened, and once the x axis
+    is ordinal a calendar-day pad has no consistent width at all.
+
+    The COUNT is proportional to the window because one number cannot serve a
+    two-hour 0DTE and a ten-day hold (see `CONTEXT_FRACTION`).
+    """
+    if start is None:
+        return points[-SNAPSHOT_DRAW_BARS:]
+    inside = [p for p in points if start <= p[0] <= end]
+    keep = max(CONTEXT_MIN_BARS,
+               min(bar_size.context_cap, round(len(inside) * CONTEXT_FRACTION)))
+    before = [p for p in points if p[0] < start]
+    after = [p for p in points if p[0] > end]
+    return before[-keep:] + inside + after[:keep]
+
+
+def replay_bars(
+    conn: sqlite3.Connection,
+    symbol: str,
+    *,
+    conids: dict[str, str],
+    opened_at: str | None,
+    closed_at: str | None,
+    now: datetime,
+) -> ReplaySeries:
+    """The underlying series a replay chart should draw for one trade window.
+
+    On the grid `window` gives the window, the one `barplan` fetched it on, so a
+    short trade gets its hourly series and a LEAP its daily one.
+
+    A preferred size that yields nothing falls back to the other
+    (`BarSize.fallback`), because a partial backfill should draw the other grid
+    rather than a blank chart. The size actually drawn is returned, for the
+    reason `ReplaySeries` carries it.
+
+    ``conids`` is `underlying_conids`, read once by the caller rather than once
+    per card.
+    """
+    conid = series_key(str(symbol or "").strip(), conids)
+    if not conid:
+        return ReplaySeries(conid=None, bar_size=None)
+    preferred = window(opened_at, closed_at, now)[0]
+    start = day_epoch(opened_at)
+    # A journal stamp truncates to its date, so a closing day's epoch is that
+    # day's MIDNIGHT -- every bar of the session the trade closed in sorts after
+    # it.
+    closed = day_epoch(closed_at)
+    end = (closed + 86400 - 1) if closed is not None else int(now.timestamp())
+    pad = _READ_PAD_DAYS * 86400
+    lo, hi = (0 if start is None else max(0, start - pad)), end + pad
+    for size in (preferred, preferred.fallback):
+        points = close_series(conn, conid, bar_size=size, start=lo, end=hi)
+        if points:
+            return ReplaySeries(conid=conid, bar_size=size,
+                                points=_drawn_bars(points, start, end, size))
+    return ReplaySeries(conid=conid, bar_size=preferred)
+
+
+class StrikeData(TypedDict):
+    """One holding's strike (a leg, `_replay_legs`), sided by its opening and spanning
+    that holding."""
+
+    strike: float
+    put_call: str
+    side: Literal["short", "long"]
+    frm: int | None
+    to: int | None
+
+
+class AnnotationLeg(TypedDict):
+    strike: float | None
+    put_call: str | None
+    buy_sell: str | None
+    action: ibkr.Action | None
+    quantity: int | float
+    avg_price: float | None
+    currency: str
+
+
+class Annotation(TypedDict):
+    """One event's card on the replay's timeline (`_annotations`)."""
+
+    ts: int
+    bar: int
+    label: str
+    kind: Kind
+    legs: list[AnnotationLeg]
+    cash: MoneyData
+    commission: MoneyData
+    realized: MoneyData | None
+    delta_before: float | None
+    delta_after: float | None
+    #: Whether any leg is still held once the event's last fill is done: a delta
+    #: after it can be missing while exposure remains, before a bar has closed.
+    held_after: bool
+
+
+class ReplayData(TypedDict):
+    """One replay, in the one shape the panel reads for every replay (`_replay`)."""
+
+    key: str
+    underlying: str | None
+    currency: str | None
+    #: The grid its points are on, as the panel names it ("hourly", "daily", or
+    #: "no" for an underlying the journal does not know), and whether a bar is
+    #: part of a session.
+    bars: Literal["hourly", "daily", "no"]
+    intraday: bool
+    points: list[list[float]]
+    strikes: list[StrikeData]
+    opened_ts: int | None
+    closed_ts: int | None
+    fills: list[int]
+    band: list[list[float]]
+    marks: list[list[float | None]]
+    #: Whether what it held before its first fill on record cost is unknown, so no
+    #: mark carries a P&L (`modelled_marks`).
+    cost_unknown: bool
+    events: list[Annotation]
+
+
+def _strikes_of(legs: list[ReplayLeg]) -> list[StrikeData]:
+    """One entry per leg, a holding of one contract (`_replay_legs`), sided by how it
+    was OPENED and spanning when it was held: a contract held twice on one card is
+    two segments.
 
     The window is what makes a strike a SEGMENT rather than a full-width rule.
     Drawn edge to edge, a strike claims to have existed for the whole chart --
@@ -693,318 +778,314 @@ def _strikes_of(legs: list[ReplayLeg]) -> list[dict[str, Any]]:
     moved it somewhere else. The reference implementation draws segments for
     exactly this reason: the picture should say which levels were live when.
 
-    Side comes from the opening fill because a closed contract holds the same
-    strike twice, sold to open and bought to close. A strike you sold is a level
-    you are defending and one you bought is a level you paid for; the chart
-    encodes that difference, so reading it off the wrong fill inverts the meaning
-    of every line.
+    Side is the position's as it opened (`ReplayLeg.sold`) because a closed
+    contract holds the same strike twice, sold to open and bought to close. A
+    strike you sold is a level you are defending and one you bought is a level
+    you paid for; the chart encodes that difference, so reading it off the wrong
+    fill inverts the meaning of every line.
 
-    ``to`` is None while the contract is still held, which the page draws to the
-    right edge. ``frm`` is None only for a snapshot-only contract, whose entry
-    date is unknown -- drawn full width, because the honest statement there is
-    "held throughout" rather than a guessed start.
+    The segment runs from when the position opened to when it closed, the
+    history walk's (`ReplayLeg.opened`, `closed`). ``to`` is None while the
+    contract is still held, which the page draws to the right edge. ``frm`` is
+    None for a leg whose entry is unknown, held from before the archive -- drawn
+    full width, because the honest statement there is "held throughout" rather
+    than a guessed start.
     """
-    out: list[dict[str, Any]] = []
-    for leg in legs:
-        # Running position, so the segment ends where the contract went flat
-        # rather than at whichever fill happened to be last.
-        quantity = leg.seed_quantity
-        opened_at: int | None = None
-        closed_at: int | None = None
-        sold = leg.seed_quantity < 0
-        for index, (stamp, delta_qty, _price) in enumerate(leg.fills):
-            if index == 0:
-                opened_at, sold = stamp, delta_qty < 0
-            quantity += delta_qty
-            if quantity == 0:
-                closed_at = stamp
-                break
-        out.append({
-            "strike": leg.strike,
-            "put_call": leg.right,
-            "side": "short" if sold else "long",
-            "frm": opened_at,
-            "to": closed_at,
-        })
+    out: list[StrikeData] = [{"strike": leg.strike, "put_call": leg.right,
+                              "side": "short" if leg.sold else "long",
+                              "frm": leg.opened, "to": leg.closed} for leg in legs]
     return sorted(out, key=lambda row: row["strike"])
 
 
-def _replay_legs(rows: list[dict[str, Any]]) -> list[ReplayLeg]:
-    """One ReplayLeg per distinct contract, carrying its whole fill schedule.
+def _held(leg: ReplayLeg, at: int) -> bool:
+    """Whether its position is held at ``at``, opened by then and not yet closed."""
+    return (leg.opened is None or leg.opened <= at) and (leg.closed is None or at < leg.closed)
 
-    Grouped by conid rather than one leg per fill, because the mark-to-market
-    walks a running position: a contract sold to open and bought to close is ONE
-    leg with two fills, and treating it as two legs would hold both at once and
-    double the position.
+
+def _replay_legs(card: Card) -> list[ReplayLeg]:
+    """One ReplayLeg per episode of the card that took fills of a leg it draws,
+    carrying its fill schedule.
+
+    One per position rather than one per fill, because the mark-to-market walks a
+    running position: a contract sold to open and bought to close is ONE leg with
+    two fills, and treating it as two legs would hold both at once and double the
+    position. One per episode rather than per contract, because a contract closed
+    and opened again on one card was held twice, and as one leg it would read as
+    held between the two.
 
     Quantities are signed as the fill states them -- IBKR sends -3 for a sale --
     so cash flow and position both fall out of the same number without a
-    buy_sell branch.
+    buy_sell branch. Each order leg the card draws is on the leg of each episode
+    that took fills of it, as what that episode took (`stored.OrderLeg.over`).
+
+    When the position opened and closed, its side and what it held before its
+    first fill on record are its episode's: walked from flat instead, a put sold
+    before the archive and bought back inside it would chart as a long opened by
+    the buyback.
     """
-    grouped: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        conid = str(row.get("conid") or "")
-        strike, expiry = row.get("strike"), row.get("expiry")
-        if not conid or strike is None or not expiry:
-            continue
-        stamp = epoch_et(row.get("first_fill_at"))
-        quantity, price = row.get("quantity"), row.get("avg_price")
-        entry = grouped.setdefault(conid, {
-            "conid": conid,
-            "strike": float(strike),
-            "right": str(row.get("put_call") or ""),
-            "expiry": str(expiry),
-            "multiplier": float(row.get("multiplier") or 100.0),
-            "fills": [],
-        })
-        if stamp is not None and quantity is not None and price is not None:
-            entry["fills"].append((stamp, float(quantity), float(price)))
-    return [
-        ReplayLeg(
+    took: list[dict[tuple[OrderId, str | None], list[Fill]]] = []
+    for episode in card.episodes:
+        mine: dict[tuple[OrderId, str | None], list[Fill]] = {}
+        for part in episode.fill_parts.values():
+            key = (order_of(part.account_id, part.ib_order_id, part.trade_id), part.conid)
+            mine.setdefault(key, []).append(part)
+        took.append(mine)
+    grouped: dict[int, dict[str, Any]] = {}
+    for order in (order for event in card.events for order in event.orders):
+        for leg in order.legs:
+            conid = str(leg.conid or "")
+            if not conid or leg.strike is None or not leg.expiry:
+                continue
+            holders = [(i, mine[(order.key, leg.conid)]) for i, mine in enumerate(took)
+                       if (order.key, leg.conid) in mine]
+            if not holders:
+                raise ValueError(f"card {card.anchor} draws {conid}, which none of its "
+                                 "episodes holds")
+            for i, parts in holders:
+                share = leg.over(parts)
+                entry = grouped.setdefault(i, {
+                    "conid": conid,
+                    "strike": float(leg.strike),
+                    "right": str(leg.put_call or ""),
+                    "expiry": str(leg.expiry),
+                    "multiplier": float(leg.multiplier or 100.0),
+                    "fills": [],
+                })
+                stamp = epoch_et(share.first_fill_at)
+                if stamp is not None and share.avg_price is not None:
+                    entry["fills"].append((stamp, float(share.quantity), float(share.avg_price)))
+    out: list[ReplayLeg] = []
+    for i, entry in grouped.items():
+        episode = card.episodes[i]
+        quantity, cost, multiplier = (episode.pre_archive_qty, episode.pre_archive_cost,
+                                      entry["multiplier"])
+        out.append(ReplayLeg(
             conid=entry["conid"], strike=entry["strike"], right=entry["right"],
-            expiry=entry["expiry"], multiplier=entry["multiplier"],
-            fills=tuple(sorted(entry["fills"])),
-        )
-        for entry in grouped.values()
-    ]
+            expiry=entry["expiry"], opened=epoch_et(episode.opened_at),
+            closed=epoch_et(episode.closed_at) if episode.is_closed else None,
+            sold=episode.sold,
+            basis=Basis(quantity, None if cost is None or cost.native is None
+                        else cost.native / (quantity * multiplier)) if quantity else None,
+            multiplier=multiplier, fills=tuple(sorted(entry["fills"])),
+        ))
+    return out
 
 
-def _snapshot_leg(row: dict[str, Any]) -> ReplayLeg:
-    """The single leg a position snapshot row implies.
+def _snapshot_leg(snapshot: Snapshot) -> ReplayLeg:
+    """The single leg a position snapshot implies.
 
     One constructor because the strikes and the modelled marks need the SAME
-    leg: built twice, the two could disagree about the seed quantity or price
-    and the chart would draw a strike segment for a position the P&L series was
-    not following.
+    leg: built twice, the two could disagree about the basis and the chart would
+    draw a strike segment for a position the P&L series was not following.
 
-    Seeded rather than filled: a row reaching this path has no fills anywhere --
-    that is what makes it snapshot-only -- so the position is held flat across
+    A `Basis` rather than a fill: a position reaching this path has no fills
+    anywhere -- that is what makes it snapshot-only -- so it is held flat across
     the window at the basis the snapshot states.
     """
     return ReplayLeg(
-        conid=str(row.get("conid") or ""),
-        strike=float(row.get("strike") or 0.0),
-        right=str(row.get("put_call") or ""),
-        expiry=str(row.get("expiry") or ""),
-        multiplier=float(row.get("multiplier") or 100.0),
-        seed_quantity=float(row.get("position") or 0.0),
-        seed_price=float(row.get("cost_basis_price") or 0.0),
+        conid=snapshot.conid,
+        strike=float(snapshot.strike or 0.0),
+        right=str(snapshot.put_call or ""),
+        expiry=str(snapshot.expiry or ""),
+        opened=None,
+        closed=None,
+        sold=snapshot.position < 0,
+        basis=Basis(float(snapshot.position), snapshot.cost_basis_price),
+        multiplier=float(snapshot.multiplier or 100.0),
     )
 
 
 def _annotations(
-    lifecycle: dict[str, Any], marks: list[list[float | None]]
-) -> list[dict[str, Any]]:
+    events: Sequence[Event], legs: list[ReplayLeg], marks: list[list[float | None]],
+    stamps: list[int],
+) -> list[Annotation]:
     """One card per EVENT on the timeline: what was done, what it cost, what it changed.
 
     An event, not a fill. A four-leg iron condor opened in one order is one
     decision and belongs on one card; splitting it per fill would turn a single
     act into four annotations that each look like a separate trade. The grouping
-    is strategies.py's, already computed -- which is also how a roll arrives
-    labelled as one: an order with both opening and closing legs classifies as
-    "Roll" there, so the card needs no detection of its own and cannot disagree
-    with the event caption shown elsewhere on the same page.
-
-    ``kind`` is derived from the legs' open/close markers rather than parsed out
-    of the label, because the label is prose meant for a human ("Short put
-    close") and matching on it would break the moment classify() rewords.
+    is strategies.py's, already computed, and so is ``kind``, what the event did
+    (`strategies.kind`), so the card needs no detection of its own and cannot
+    disagree with the event caption shown elsewhere on the same page.
 
     Delta before and after come from the modelled marks, so a roll states the
     exposure it removed. An OPENING event reports ``None -> x``: there was no
-    position to have a delta.
+    position to have a delta. ``held_after`` is read off when each leg's position
+    opened and closed (`_held`), not the marks, so an event after the newest bar is
+    not mistaken for a close.
+
+    Each names its ``bar``, the index into the drawn points (`stamps`) of the
+    first whose close is at or after it: a point is stamped at its bar's close
+    (`_drawn`), so that bar spans the event and its P&L already holds it, and
+    it is the frame the page lights the card at, seeks to and stops on. The
+    nearer point before it closed before the event happened, which on a daily
+    chart is a whole session early. An event after the last close is reached at
+    the last bar.
     """
-    out: list[dict[str, Any]] = []
-    for event in lifecycle.get("events") or []:
-        stamp = epoch_et(event.get("first_fill_at"))
+    last = max(len(stamps) - 1, 0)
+    out: list[Annotation] = []
+    for event in events:
+        stamp = epoch_et(event.first_fill_at)
         if stamp is None:
             continue
-        legs = [
-            leg
-            for order in (event.get("orders") or [])
-            for leg in (order.get("legs") or [])
-        ]
-        markers = {str(leg.get("open_close") or "").upper() for leg in legs}
-        kind = (
-            "roll" if len(markers) > 1
-            else "close" if markers == {"C"}
-            else "open"
-        )
+        money = event.money
         before, after = delta_around(marks, stamp)
+        done = max((epoch_et(leg.last_fill_at) or stamp for leg in event.legs), default=stamp)
         out.append({
             "ts": stamp,
-            "at": str(event.get("first_fill_at") or "")[:16],
-            "label": event.get("label"),
-            "kind": kind,
+            "bar": min(bisect_left(stamps, stamp), last),
+            "label": event.label,
+            "kind": event.kind,
             # Only what a card shows. Passing the whole leg would ship account
             # ids and both currencies' worth of every figure into a tooltip.
             "legs": [
                 {
-                    "strike": leg.get("strike"),
-                    "put_call": leg.get("put_call"),
-                    "buy_sell": leg.get("buy_sell"),
-                    "open_close": leg.get("open_close"),
-                    "quantity": leg.get("quantity"),
-                    "avg_price": leg.get("avg_price"),
+                    "strike": leg.strike,
+                    "put_call": leg.put_call,
+                    "buy_sell": leg.buy_sell,
+                    "action": ibkr.action(leg.open_close),
+                    "quantity": leg.quantity,
+                    "avg_price": leg.avg_price,
+                    "currency": leg.currency,
                 }
-                for leg in legs
+                for leg in event.legs
             ],
-            "cash": event.get("proceeds"),
-            "commission": event.get("commission"),
-            # Realised P&L is meaningless on an opening event -- the episode layer
-            # reports 0.0 there, and a card reading "realised $0.00" beside an
-            # opening credit invites the reader to think the trade made nothing.
-            "realized": event.get("realized_pnl") if kind != "open" else None,
+            "cash": money.proceeds.payload(),
+            "commission": money.commission.payload(),
+            "realized": payload_of(event.realized_pnl),
             "delta_before": before,
             "delta_after": after,
+            "held_after": any(_held(leg, done) for leg in legs),
         })
     return sorted(out, key=lambda row: row["ts"])
 
 
-def _drawn(points: list[tuple[int, float]], bar_size: str | None) -> list[list[float]]:
+def _drawn(points: list[tuple[int, float]], bar_size: BarSize | None) -> list[list[float]]:
     """The chart's points: each close at the instant it was printed.
 
     Stamped as the band and the marks are (see `_at_close`), so the chart draws a
     close where it happened. That is what lets the page read every event with
     one rule: a fill inside a bar lies between the previous close and this one,
     so its dot is revealed, its card lit and its fill counted in the P&L readout
-    on the same frame. Stamped at the bar's open, the P&L counted it one bar
-    before the card and the dot appeared. ``bar_size`` is None only when no bar
-    is stored, and then there is nothing to draw.
+    on the same frame. ``bar_size`` is None only for an underlying the journal
+    does not know, and then there is nothing to draw.
     """
     if bar_size is None:
         return []
     return [[at, close] for at, close in _at_close(points, bar_size)]
 
 
-def attach(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
-    """Build one replay per trade and point rows at it by key.
+_BARS_NAMED: dict[BarSize, Literal["hourly", "daily"]] = {
+    BarSize.HOURLY: "hourly", BarSize.DAILY: "daily"}
 
-    Replays live in a shared ``replays`` map rather than inline on each row,
+
+def _replay(
+    conn: sqlite3.Connection,
+    underlyings: dict[str, str],
+    *,
+    key: str,
+    underlying: str | None,
+    start: str | None,
+    opened: str | None,
+    closed: str | None,
+    legs: list[ReplayLeg],
+    currency: str | None,
+    filled: Sequence[str | None],
+    events: Sequence[Event],
+    now: datetime,
+) -> ReplayData:
+    """One replay, in the one shape the panel reads for every replay.
+
+    `legs` drive the strikes and the marks together, so a segment can never be
+    drawn for a position the P&L series was not following. `currency` is the
+    contracts', the one the marks are in, or None where they are in several.
+    `filled` is when each leg was first filled, and it and `events` are empty for
+    a snapshot, which has no fills anywhere. The bars start at `start`, and
+    `opened` is when the trade opened, None where that is unknown: a card's
+    first fill on record, and its open date, which a card held from before the
+    archive does not have.
+    """
+    bars = replay_bars(conn, str(underlying or ""), conids=underlyings,
+                       opened_at=start, closed_at=closed, now=now)
+    band, marks = replay_model(conn, legs, bars.points, underlying_conid=bars.conid,
+                               bar_size=bars.bar_size)
+    points = _drawn(bars.points, bars.bar_size)
+    return {
+        "key": key,
+        "underlying": underlying,
+        "currency": currency,
+        "bars": _BARS_NAMED[bars.bar_size] if bars.bar_size else "no",
+        "intraday": bars.bar_size is not None and bars.bar_size.intraday,
+        "points": points,
+        "strikes": _strikes_of(legs),
+        # Epochs, so the page never parses a timezone. Every journal stamp is
+        # US Eastern (clock.epoch_et carries the evidence) and the chart
+        # labels the same zone, so fills and bars share one timeline.
+        "opened_ts": epoch_et(opened),
+        "closed_ts": epoch_et(closed),
+        "fills": sorted({ts for ts in map(epoch_et, filled) if ts is not None}),
+        "band": band,
+        "marks": marks,
+        "cost_unknown": not _priced(legs),
+        "events": _annotations(events, legs, marks, [int(at) for at, _close in points]),
+    }
+
+
+def replays(
+    conn: sqlite3.Connection,
+    cards: Sequence[Card],
+    book: Sequence[Snapshot],
+    *,
+    holdings: Sequence[Card],
+    claims: Mapping[Position, Card],
+    now: datetime,
+) -> tuple[dict[str, ReplayData], dict[str, str]]:
+    """Every replay the page opens, by its key, and the key of the one each position
+    on `book` opens, by its position key: ``(replays, of_position)``.
+
+    One per card, keyed by its anchor, the handle the page finds the card by: the
+    cards the Trades tab draws (`cards`) and `holdings`, the home category's cards
+    Holdings names, unscoped. Replays live in one map rather than inline on each row,
     because a strangle's two position rows are ONE trade: a copy each would ship
     the underlying series twice and let a reader open two charts of the same
-    position and wonder why they differ.
+    position and wonder why they differ. A drawn card that is also held is
+    replayed as held, so a Holdings row opens one chart whatever the trade type.
 
-    Only an OPEN lifecycle claims a position row. Close a strike and reopen it
-    and both lifecycles share a conid, so claiming by conid alone would aim a
-    live position at the chart of a trade that already ended.
-
-    A row no open lifecycle claims gets its own single-strike replay. That is the
-    snapshot-only case -- the LEAP, which has no fills anywhere and is otherwise
-    the position with the most history and no way to see it.
-
-    Position ROWS gain no key. The page resolves a row to its lifecycle's replay
-    through the same open-lifecycle-by-conid map it already builds to group the
-    table, so a strangle's two legs open one chart showing both strikes. Writing
-    the key onto the row instead would make the row scope-dependent -- the trade
-    type filter changes which lifecycles exist, so the same position would carry
-    a different key under a different filter, and the open book is the open book
-    whatever subset of trades you are looking at.
+    A row of `book` opens the replay of the card its position's newest episode is
+    on (`claims`, `strategies.book_cards`), still held or closed by fills since the
+    snapshot, whatever subset of trades the Trades tab is showing. Close a strike
+    and reopen it and both cards share a conid, and two accounts can hold one
+    contract, so claiming by conid alone would aim a live position at another
+    trade's chart. A position no card holds gets its own single-strike replay,
+    keyed `pos:` and its position key. That is the snapshot-only case -- a
+    contract held from before the archive, which has no fills anywhere and is
+    otherwise the position with the most history and no way to see it.
     """
-    replays: dict[str, dict[str, Any]] = {}
     underlyings = underlying_conids(conn)
-
-    for lifecycle in state["lifecycles"]:
-        conids = [str(c) for c in (lifecycle.get("conids") or [])]
-        opened, closed = lifecycle.get("opened_at"), lifecycle.get("closed_at")
-        key = "lc:" + "-".join(conids) + "@" + str(opened or "")[:10]
-        # Two cards on the same contracts opened the same day, an SPX 0DTE bought
-        # and sold twice at one strike, shared a key: the second chart replaced the
-        # first, and the Trades tab opened both rows as one. Only a collision
-        # carries the anchor, so every other key, and every link to one, holds.
-        if key in replays:
-            key += "~" + str(lifecycle.get("anchor") or len(replays))
-        legs = [
-            leg
-            for event in (lifecycle.get("events") or [])
-            for order in (event.get("orders") or [])
-            for leg in (order.get("legs") or [])
-        ]
-        bars = replay_bars(
-            conn, str(lifecycle.get("underlying") or ""), conids=underlyings,
-            opened_at=opened, closed_at=closed,
+    held = {card.anchor: card for card in holdings}
+    shown = {card.anchor: card for card in cards} | held
+    out: dict[str, ReplayData] = {}
+    for key, card in shown.items():
+        opening, currencies = card.opening, {leg.currency for leg in card.legs}
+        out[key] = _replay(
+            conn, underlyings, key=key, underlying=opening.underlying,
+            start=opening.first_fill_at, opened=card.opened_at, closed=card.closed_at,
+            legs=_replay_legs(card),
+            currency=currencies.pop() if len(currencies) == 1 else None,
+            filled=[leg.first_fill_at for leg in card.legs], events=card.events, now=now,
         )
-        # Grouped once and shared: the strikes and the marks must follow the same
-        # legs, or a segment could be drawn for a position the P&L series was not
-        # walking. Same reason `_snapshot_leg` is one constructor.
-        replay_legs = _replay_legs(legs)
-        # One vol solve behind both, via replay.replay_model. Solving per consumer
-        # meant 20 solves for 10 replays and 60% of build_state inside them.
-        band, marks = replay_model(
-            conn, replay_legs, bars.points, underlying_conid=bars.conid,
-            bar_size=bars.bar_size,
-        )
-        replays[key] = {
-            "key": key,
-            "underlying": lifecycle.get("underlying"),
-            "label": lifecycle.get("label"),
-            "bar_size": bars.bar_size,
-            "points": _drawn(bars.points, bars.bar_size),
-            "strikes": _strikes_of(replay_legs),
-            "opened_at": opened,
-            "closed_at": closed,
-            # Epochs, so the page never parses a timezone. Every journal stamp is
-            # US Eastern (clock.epoch_et carries the evidence) and the chart
-            # labels the same zone, so fills and bars share one timeline.
-            "opened_ts": epoch_et(opened),
-            "closed_ts": epoch_et(closed),
-            "fills": sorted(
-                {ts for ts in (epoch_et(leg.get("first_fill_at")) for leg in legs)
-                 if ts is not None}
-            ),
-            # From the same solve the marks walk, so the band and the P&L series
-            # cannot disagree about what the market charged for a contract.
-            "band": band,
-            "marks": marks,
-            "events": _annotations(lifecycle, marks),
-        }
-        lifecycle["replay_key"] = key
-
-    claimed = {
-        str(conid): lifecycle["replay_key"]
-        for lifecycle in state["lifecycles"]
-        if lifecycle.get("status") == "open"
-        for conid in (lifecycle.get("conids") or [])
-    }
-    for row in state["positions"]:
-        conid = str(row.get("conid") or "")
-        if conid in claimed:
+    of_position = {position_key(position): card.anchor for position, card in claims.items()}
+    for snapshot in book:
+        position = position_key(position_of(snapshot))
+        if position in of_position:
             continue
-        key = "pos:" + conid
-        opened = row.get("open_date_time")
-        bars = replay_bars(
-            conn, str(row.get("underlying_symbol") or ""), conids=underlyings,
-            opened_at=opened, closed_at=None,
+        key = of_position[position] = "pos:" + position
+        # A snapshot has no fills, so its side comes from the signed position and
+        # its window from the open date the snapshot states, if any.
+        out[key] = _replay(
+            conn, underlyings, key=key, underlying=snapshot.underlying_symbol,
+            start=snapshot.open_date_time, opened=snapshot.open_date_time, closed=None,
+            legs=[_snapshot_leg(snapshot)], currency=snapshot.currency, filled=[], events=[],
+            now=now,
         )
-        # One leg, shared by the strikes and the marks below: built twice they
-        # could disagree, and the chart would draw a segment for a position the
-        # P&L series was not following.
-        legs = [_snapshot_leg(row)]
-        band, marks = replay_model(
-            conn, legs, bars.points, underlying_conid=bars.conid,
-            bar_size=bars.bar_size,
-        )
-        replays[key] = {
-            "key": key,
-            "underlying": row.get("underlying_symbol"),
-            "label": "Open position",
-            "bar_size": bars.bar_size,
-            "points": _drawn(bars.points, bars.bar_size),
-            # A snapshot row has no fills, so its side comes from the signed
-            # position and its window stays unknown -- drawn full width.
-            "strikes": _strikes_of(legs),
-            "opened_at": opened,
-            "closed_at": None,
-            # A snapshot row has no fills anywhere -- that is what makes it
-            # snapshot-only -- so there is nothing to mark and no entry to mark
-            # it from. Empty rather than guessed.
-            "opened_ts": epoch_et(opened),
-            "closed_ts": None,
-            "fills": [],
-            "band": band,
-            "marks": marks,
-            # No fills means no events to annotate. Explicitly empty rather than
-            # absent, so the page reads one shape for every replay.
-            "events": [],
-        }
-
-    state["replays"] = replays
+    return out, of_position

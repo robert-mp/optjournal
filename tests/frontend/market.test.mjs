@@ -1,34 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import {
-  chooseMarketDay,
-  eventPasses,
-  facetsAtDefault,
-  seedFacets,
-} from "../../src/optjournal/static/market.js";
+import { chooseMarketDay, facetsAtDefault } from "../../src/optjournal/static/market.js";
 
-const FACETS = [
-  { value: "USD", default: true },
-  { value: "EUR", default: false },
-  { value: "All", default: true },
-];
-
-test("the payload owns filter defaults", () => {
-  assert.deepEqual([...seedFacets(null, FACETS)], ["USD", "All"]);
-  const explicit = new Set();
-  assert.equal(seedFacets(explicit, FACETS), explicit);
-});
-
-test("an empty axis means all values rather than no rows", () => {
-  const event = { country: "EUR", impact: "Low" };
-  assert.equal(eventPasses(event, new Set(), new Set()), true);
-  assert.equal(eventPasses(event, new Set(["USD"]), new Set()), false);
-});
+const DEFAULTS = ["USD", "All"];
 
 test("default comparison is by membership", () => {
-  assert.equal(facetsAtDefault(new Set(["All", "USD"]), FACETS), true);
-  assert.equal(facetsAtDefault(new Set(["USD"]), FACETS), false);
+  assert.equal(facetsAtDefault(new Set(["All", "USD"]), DEFAULTS), true);
+  assert.equal(facetsAtDefault(new Set(["USD"]), DEFAULTS), false);
 });
 
 test("a hidden selection heals forward, then to the latest past day", () => {

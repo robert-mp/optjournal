@@ -1,55 +1,52 @@
 """Shared fixtures and builders for the suite.
 
-What belongs here: the setup that says nothing about the thing under test.
-Five test modules each defined `RAW_DIR` and `STATEMENTS` with the same two
-lines, four defined a `conn` fixture that opened and migrated a database, and
-seven wrote out the same eight-column `INSERT INTO statements` with different
-values -- so a schema change to that table meant seven edits, and the copies
-had already drifted (`asset_filter` was 'OPT' in five and 'ALL' in one, for no
-reason either stated).
-
-What deliberately does NOT belong here: anything a test is asserting about.
-The per-module builders that insert *trades* stay in their own files, because
-what a trade row contains is the subject of those tests rather than scaffolding
-for them -- `test_history` needs fills with notes and dispositions,
-`test_archive` needs provenance columns, and folding those into one builder
-would produce a function with a dozen parameters that no reader could follow
-back to the behaviour it exercises.
+Setup that says nothing about the thing under test and that the schema owns lives
+here, such as the `statements` row a trade hangs off, a migrated journal, and
+`journal_of`, which places the fills a test gives it. So do the helpers shared
+across modules (`code_only`, `js_declared`, `page_themes`, `missing`, `FakeFlex`).
+What a trade row contains stays in the module asserting it, since that is those
+tests' subject.
 """
 
 from __future__ import annotations
 
+import faulthandler
 import ipaddress
+import json
 import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
+import subprocess
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
+import browser
 import pytest
 
-from optjournal import settings
-from optjournal.config import data_home
-from optjournal.db import connect, migrate
-from optjournal.ingest import ASSET_FILTER_ALL, ingest_file
-from optjournal.mutate import CLONE_ENV
+from optjournal.config import ARCHIVE, HOME_ENV, SNAPSHOTS, Home, data_home
+from optjournal.db import connect, migrate, write
+from optjournal.ingest import ingest_file
 
-#: The deterministic, redacted corpus used by the normal suite and CI.
+#: The tracked statement's folder, which the suite only reads.
 RAW_DIR = Path(__file__).resolve().parent / "fixtures" / "statements"
 
-#: Sorted so a test that takes "the newest" gets the same file on every machine.
-STATEMENTS = sorted(RAW_DIR.glob("activity-*.xml"))
+#: The demo's statement, as `synthetic.build_demo_statement` writes it
+#: (`test_demo` holds the two equal): the statement the suite ingests.
+DEMO_STATEMENT = RAW_DIR / "activity-demo-20260227T000000Z.xml"
 
 #: The project root, for tests reaching source files rather than data.
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Optional acceptance corpus from the developer's account, read only when
-#: `OPTJOURNAL_LIVE=1` asks for it. Tests that make claims about specific live
-#: rows opt into this explicitly; the normal suite never reads a private archive,
-#: so it never changes when another statement is fetched.
+#: The developer's own archive, read only when `OPTJOURNAL_LIVE=1` asks for it,
+#: for the tests whose claims are about real rows. Resolved here, at import,
+#: because `_isolated_settings_home` points `OPTJOURNAL_HOME` at a scratch folder
+#: before any test runs.
 LIVE_STATEMENTS = (
     sorted((data_home() / "raw").glob("activity-*.xml"))
     if os.environ.get("OPTJOURNAL_LIVE") else []
@@ -59,84 +56,117 @@ needs_live = pytest.mark.skipif(
     not LIVE_STATEMENTS, reason="needs the live corpus: run with OPTJOURNAL_LIVE=1")
 
 
-def _is_copy() -> bool:
-    """Whether this tree is a COPY of the checkout rather than the checkout itself.
+def missing(reason: str) -> NoReturn:
+    """Skip a check whose tool, a browser or node, this machine lacks, except in CI.
 
-    Two copies exist in practice, and each announces itself differently.
-
-    A git WORKTREE is recognisable from what git left behind: `.git` is a FILE
-    holding a `gitdir:` pointer rather than a directory. Read from git rather than
-    by matching path names, so it holds wherever the worktree is put.
-
-    A `copytree` CLONE, which `optjournal mutate` builds, is not recognisable at
-    all -- it is the whole checkout copied, `.git` directory and all, so it looks
-    exactly like the original and the git check above says "original". That is why
-    it is TOLD, via `mutate.CLONE_ENV`. Inferring it was the earlier attempt, and
-    it silently did nothing: the plist test went on running in every clone,
-    failing, and leaving a baseline the harness refuses to measure against.
-    """
-    if os.environ.get(CLONE_ENV):
-        return True
-    dot_git = ROOT / ".git"
-    return dot_git.is_file() or not dot_git.exists()
-
-
-#: Skip marker for assertions that pin the ORIGINAL checkout's absolute paths.
-#:
-#: `test_launchd` asserts the plist execs THIS checkout's console script.
-#: launchd stores absolute paths, so a moved repo is exactly the failure it
-#: guards; the assertion cannot hold in a worktree or mutation clone.
-#:
-#: They were the reason `optjournal mutate` reported `dirty-baseline` and measured
-#: NOTHING -- it runs the suite in a `copytree` clone, so the baseline could never
-#: be green, and every mutant came back uncounted while the tool still printed a
-#: reassuring summary line. A harness that looks like it is working is worse than
-#: one that is visibly broken, which is why this is a skip rather than a note in
-#: the README.
-skip_if_copy = pytest.mark.skipif(
-    _is_copy(),
-    reason="pins the original checkout's absolute paths; this tree is a copy "
-           "(git worktree or mutation clone), where they cannot hold",
-)
-
-
-def no_browser(reason: str) -> NoReturn:
-    """Skip a rendered check where no browser works, except in CI.
-
-    A machine without Chrome is an environment, not a defect, so it skips. A CI
-    runner (GitHub sets `CI`) that lost its browser would turn every rendered
-    check into a skip behind a green build, so there it fails.
+    A machine without one is an environment, not a defect, so it skips and says
+    why. A CI runner (GitHub sets `CI`) that lost one would turn every check
+    needing it into a skip behind a green build, so there it fails.
     """
     if os.environ.get("CI"):
-        pytest.fail(f"{reason}; CI must render the page", pytrace=False)
+        pytest.fail(f"{reason}; CI must run it", pytrace=False)
     pytest.skip(reason)
+
+
+def unreadable(path: Path) -> None:
+    """`path` made unreadable for the product, proven by reading it, or a skip.
+
+    The proof is a read attempt in this process, the read the product will make,
+    because the mode bits alone prove nothing everywhere."""
+    path.chmod(0)
+    try:
+        with path.open("rb"):
+            pass
+    except PermissionError:
+        return
+    pytest.skip("chmod(0) left the file readable: an unreadable file is a POSIX "
+                "permission, Windows keeps only a read-only flag, and root reads past it")
+
+
+def node() -> str:
+    """The node binary the page's JavaScript runs on, or `missing`."""
+    found = shutil.which("node")
+    if found is None:
+        missing("no node runtime")
+    return found
+
+
+def render(url: str, *flags: str) -> browser.Rendered:
+    """`url` executed in a browser by `tools/browser.py` (with `flags` added to its
+    command line), or `missing` when none renders it."""
+    shown = browser.render(url, *flags)
+    if isinstance(shown, str):
+        missing(shown)
+    return shown
+
+
+def pytest_addoption(parser):
+    parser.addini("hang_bound_s", "seconds one test may run before it fails as hung")
+
+
+@pytest.fixture(autouse=True)
+def _hang_bound(request):
+    """A test that blocks fails at the bound rather than holding the run: through
+    SIGALRM where there is one, so the run goes on to the next test, and on
+    Windows by ending the run with every thread's traceback."""
+    bound = float(request.config.getini("hang_bound_s") or 0)
+    if not bound:
+        yield
+    elif hasattr(signal, "setitimer"):
+        def hung(*_):
+            pytest.fail(f"still running after the {bound:.0f}s hang bound", pytrace=True)
+
+        previous = signal.signal(signal.SIGALRM, hung)
+        signal.setitimer(signal.ITIMER_REAL, bound)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+    else:
+        faulthandler.dump_traceback_later(bound, exit=True)
+        try:
+            yield
+        finally:
+            faulthandler.cancel_dump_traceback_later()
 
 
 @pytest.fixture(autouse=True, scope="session")
 def _isolated_settings_home(tmp_path_factory):
-    """Point `settings` at a scratch directory for the whole session.
+    """Point the default journal (`config.default_home`) at a scratch directory
+    for the whole session.
 
     AUTOUSE, because the failure it prevents is silent and does not belong to any
-    one test: `settings.path_for` defaults to the repo root, so every test that
-    exercises the Flex query id's precedence would otherwise read the developer's
-    own `.optjournal.json`. That made
-    `test_no_query_id_anywhere_stays_none_rather_than_empty` pass or fail
-    depending on whether whoever ran the suite had run `optjournal setup` --
-    a test whose result depends on the machine is a test that has stopped
+    one test. The default journal is the repo root's when it holds one, so every
+    command run without `--db` would otherwise read the developer's own journal
+    and `.optjournal.json`, and pass or fail by whether whoever ran the suite had
+    run `optjournal setup`. A test whose result depends on the machine has stopped
     describing the code.
 
-    Session-scoped so a test CAN write settings and see them, which the ones
-    about persistence need; anything wanting a pristine directory passes its own
-    `root` (see tests/test_settings.py, which uses `tmp_path` throughout).
+    Session-scoped so a test CAN write settings there and see them; anything
+    wanting a pristine journal names its own home (see tests/test_settings.py,
+    which uses `tmp_path` throughout).
     """
     home = tmp_path_factory.mktemp("settings-home")
-    previous = os.environ.get(settings.HOME_ENV)
-    os.environ[settings.HOME_ENV] = str(home)
+    previous = os.environ.get(HOME_ENV)
+    os.environ[HOME_ENV] = str(home)
     yield home
     if previous is None:
-        os.environ.pop(settings.HOME_ENV, None)
+        os.environ.pop(HOME_ENV, None)
     else:
-        os.environ[settings.HOME_ENV] = previous
+        os.environ[HOME_ENV] = previous
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _no_os_keyring():
+    """Every test meets a keyring backend that refuses, here and in the commands
+    it runs, so one that forgets its fake fails instead of reaching the
+    developer's own credential store, which no fixture can isolate. The variable
+    alone does both: keyring picks its backend from it at its first call. A
+    test's own `keyring.get_password` or `set_password` replaces it."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
+        yield
 
 
 @pytest.fixture
@@ -149,34 +179,27 @@ def conn(tmp_path) -> sqlite3.Connection:
 def _populated_master(tmp_path_factory) -> Path:
     """The ingest, done ONCE per session. Never handed to a test.
 
-    Private, and `populated_db` copies it, because the alternative -- handing this
-    file to every test -- would make the suite order-dependent: the watchlist
-    endpoint tests write rows, and a shared file would carry them into whatever
-    ran next. A copy per test keeps the isolation the function scope gave for
-    free while paying for the ingest once.
+    Private, and `populated` copies it, because handing this file to every
+    test would make the suite order-dependent. The watchlist endpoint tests write
+    rows, and a shared file would carry them into whatever ran next. A copy per
+    test keeps the isolation of an ingest per test while paying for it once.
     """
-    if not STATEMENTS:
-        pytest.skip("needs a tracked statement fixture")
     db = tmp_path_factory.mktemp("master") / "journal.db"
-    c = connect_migrated(db)
-    for path in STATEMENTS:
-        ingest_file(c, path, assets=ASSET_FILTER_ALL)
-    c.close()
+    with write(db) as c:
+        ingest_file(c, DEMO_STATEMENT)
     return db
 
 
 @pytest.fixture
-def populated_db(tmp_path, _populated_master) -> Path:
-    """A database with every tracked statement fixture ingested.
+def populated(tmp_path, _populated_master) -> Path:
+    """A database with the demo's statement ingested.
 
     Returns the PATH, not a connection: the web layer opens its own connection
     per request (sqlite3 handles cannot cross threads), so a test that handed it
     a live handle would be testing something the server never does.
 
     A COPY of a session-scoped master, so each test still gets a private file it
-    may write to. Ingesting all statements per test rebuilt an identical database
-    66 times, which measured 33s of an 85s suite -- and the suite runs twice per
-    mutant, so it was the single biggest cost in the mutation survey.
+    may write to, and the ingest is paid once per session rather than per test.
     """
     db = tmp_path / "journal.db"
     shutil.copy(_populated_master, db)
@@ -190,29 +213,218 @@ def connect_migrated(path: Path) -> sqlite3.Connection:
     return c
 
 
-_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.S)
-#: The `(?<!:)` keeps `://` in a URL from being mistaken for a comment start.
-#: A protocol-relative `"//host"` would still be stripped, which is acceptable
-#: here: `test_page_loads_no_external_resources` asserts the page has none.
-_LINE_COMMENT = re.compile(r"(?<!:)//[^\n]*")
+def journal_path(conn: sqlite3.Connection) -> Path:
+    """The file `conn` has open, for a call that opens its own units on it."""
+    return Path(conn.execute("PRAGMA database_list").fetchone()[2])
+
+
+def home_of(conn: sqlite3.Connection) -> Home:
+    """The Home of the journal `conn` has open, its archive beside it."""
+    journal = journal_path(conn)
+    return Home(journal, journal.parent / ARCHIVE)
+
+
+def as_released(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """Stamp `conn`'s journal 18, as v0.5.4 left it, so its next migration runs
+    every step since. A test planting rows or tables only an older release wrote
+    needs that, since a journal at this code's version runs none. The snapshot
+    this code's migration took goes too, since a second migration within the
+    same second would collide with it."""
+    conn.execute("DELETE FROM schema_version")
+    conn.execute("INSERT INTO schema_version (version, applied_at) VALUES (18, 'released')")
+    conn.commit()
+    shutil.rmtree(journal_path(conn).parent / SNAPSHOTS, ignore_errors=True)
+    return conn
+
+
+def from_before_v0_2_0(directory: Path) -> Path:
+    """v0.2.0's journal, the oldest the release fixtures hold, stamped 15 as a
+    build before that release left one: the stamp alone is what this code reads
+    to refuse it."""
+    path = directory / "journal.db"
+    shutil.copyfile(ROOT / "tests" / "fixtures" / "journals" / "v0.2.0.db", path)
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE schema_version SET version = 15")
+    conn.commit()
+    conn.close()
+    return path
+
+
+def first_build_unstamped(directory: Path) -> Path:
+    """What a first open by optjournal's first build, e9066c40, left when it stopped
+    between its schema script, which commits as it runs, and its stamp: that
+    script's tables, empty, in the WAL mode its connection set, and no stamp."""
+    path = directory / "journal.db"
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript((ROOT / "tests" / "fixtures" / "journals" / "e9066c40.sql")
+                       .read_text(encoding="utf-8"))
+    conn.close()
+    return path
+
+
+def version_15_unstamped(directory: Path) -> Path:
+    """v0.2.0's journal less its stamp and the four columns its version 16 added:
+    the tables fbb67645 made, version 15, the last schema before v0.2.0's."""
+    path = directory / "journal.db"
+    shutil.copyfile(ROOT / "tests" / "fixtures" / "journals" / "v0.2.0.db", path)
+    conn = sqlite3.connect(path)
+    conn.execute("DELETE FROM schema_version")
+    for column in ("earnings_next", "earnings_confirmed", "earnings_timing",
+                   "earnings_checked_at"):
+        conn.execute(f"ALTER TABLE watchlist DROP COLUMN {column}")
+    conn.commit()
+    conn.close()
+    return path
+
+
+#: Each journal from before v0.2.0 this code refuses, and the sentence it says so in.
+BEFORE_V0_2_0 = [
+    pytest.param(from_before_v0_2_0, "this journal is at schema version 15, from before "
+                 "v0.2.0, and this release of optjournal cannot open it.", id="stamped"),
+    pytest.param(first_build_unstamped, "this journal is from before v0.2.0, and this "
+                 "release of optjournal cannot open it.", id="first-build-unstamped"),
+    pytest.param(version_15_unstamped, "this journal is from before v0.2.0, and this "
+                 "release of optjournal cannot open it.", id="version-15-unstamped"),
+]
+
+
+def page_themes() -> list[list[str]]:
+    """format.js's THEMES, `[id, label]` per theme, the first the default, read by
+    importing the module the page and the Broker Companion read it from."""
+    script = (f"import {{THEMES}} from '{(ROOT / 'src/optjournal/static/format.js').as_uri()}';"
+              "console.log(JSON.stringify(THEMES));")
+    out = subprocess.run([node(), "--input-type=module", "-e", script], capture_output=True,
+                         text=True, encoding="utf-8", timeout=60, check=True)
+    return json.loads(out.stdout)
+
+
+#: What may precede a `/` that opens a regex literal rather than divides.
+_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^") | {""}
+_REGEX_WORDS = {"return", "typeof", "case", "in", "of", "new", "delete", "void", "throw",
+                "else", "do", "yield", "await"}
+
+
+def _js_scan(source: str) -> tuple[str, str]:
+    """JavaScript read token by token: its code with every comment removed, and
+    that same text with the inside of every string, template and regex literal
+    blanked, so a brace, a quote or a comment marker inside one is not code. The
+    two are the same length, so an index into one is an index into the other."""
+    code: list[str] = []
+    blank: list[str] = []
+    i, n = 0, len(source)
+
+    def keep(text: str, hidden: bool = False) -> None:
+        code.append(text)
+        blank.append(re.sub(r"[^\n]", " ", text) if hidden else text)
+
+    def last() -> str:
+        """The code before here, as a regex literal's left neighbour reads it."""
+        before = "".join(blank).rstrip()
+        word = re.search(r"[\w$]+$", before)
+        return word.group(0) if word else before[-1:]
+
+    def literal(end_at: int) -> None:
+        nonlocal i
+        keep(source[i], False)
+        keep(source[i + 1:end_at - 1], True)
+        keep(source[end_at - 1], False)
+        i = end_at
+
+    def quoted(quote: str) -> int:
+        j = i + 1
+        while j < n and source[j] != quote:
+            j += 2 if source[j] == "\\" else 1
+        return min(j + 1, n)
+
+    def template() -> None:
+        nonlocal i
+        keep("`")
+        i += 1
+        start = i
+        while i < n and source[i] != "`":
+            if source[i] == "\\":
+                i += 2
+            elif source.startswith("${", i):
+                keep(source[start:i], True)
+                keep("${")
+                i += 2
+                program(inside_template=True)
+                keep("}")
+                i += 1
+                start = i
+            else:
+                i += 1
+        keep(source[start:i], True)
+        keep("`")
+        i += 1
+
+    def program(inside_template: bool = False) -> None:
+        nonlocal i
+        depth = 0
+        while i < n:
+            ch = source[i]
+            if source.startswith("//", i):
+                i = source.find("\n", i) if "\n" in source[i:] else n
+            elif source.startswith("/*", i):
+                end = source.find("*/", i + 2)
+                i = n if end < 0 else end + 2
+            elif ch in "'\"":
+                literal(quoted(ch))
+            elif ch == "`":
+                template()
+            elif ch == "/" and (last() in _REGEX_AFTER or last() in _REGEX_WORDS):
+                j, in_class = i + 1, False
+                while j < n and (in_class or source[j] != "/"):
+                    in_class = (in_class or source[j] == "[") and source[j] != "]"
+                    j += 2 if source[j] == "\\" else 1
+                j += 1
+                while j < n and source[j].isalpha():
+                    j += 1
+                keep(source[i])
+                keep(source[i + 1:j], True)
+                i = j
+            else:
+                if ch == "}" and inside_template and depth == 0:
+                    return
+                depth += {"{": 1, "}": -1}.get(ch, 0)
+                keep(ch)
+                i += 1
+
+    program()
+    return "".join(code), "".join(blank)
 
 
 def code_only(source: str) -> str:
-    """JavaScript with its comments removed, so prose is not scanned as code.
+    """JavaScript with its comments removed, so prose is not scanned as code. Read
+    token by token, so a `//` or a `/*` inside a string or a regex stays."""
+    return _js_scan(source)[0]
 
-    Both JS guards need this and each had grown its own version. They had
-    drifted into different behaviour: this one strips a comment wherever it
-    starts, while `test_frontend`'s only matched comments occupying a WHOLE line
-    (`^\\s*//.*$`), so a trailing `const x = 1; // reads document.title` left the
-    word `document` in the "code" and would have failed that module's
-    browser-API check on its own documentation. Verified, not assumed.
 
-    Regex rather than a real tokenizer, which is sound for these two files: they
-    use block comments almost exclusively, the markers are balanced (asserted by
-    `test_page_comments_are_balanced`), and neither puts a comment marker inside
-    a string literal. The helper is tested directly rather than trusted.
-    """
-    return _LINE_COMMENT.sub("", _BLOCK_COMMENT.sub("", source))
+def js_declared(source: str, pattern: str, *, top_level: bool = False) -> str:
+    """The declaration in JavaScript `source` that `pattern` finds the start of,
+    whole and without its comments: a function to its closing brace, anything
+    else to the `;` that ends it, the first at the module's top level when
+    `top_level`. Found by its tokens, so how the source is laid out never decides
+    where a declaration starts or ends."""
+    code, blank = _js_scan(source)
+    nesting = [0]
+    for ch in blank:
+        nesting.append(nesting[-1] + {"{": 1, "[": 1, "(": 1, "}": -1, "]": -1, ")": -1}
+                       .get(ch, 0))
+    found = next((m for m in re.finditer(pattern, blank)
+                  if not top_level or nesting[m.start()] == 0), None)
+    assert found, f"no declaration matches {pattern!r}"
+    depth = 0
+    is_function = re.match(r"(?:export\s+)?(?:async\s+)?function\b", blank[found.start():])
+    for at in range(found.start(), len(blank)):
+        ch = blank[at]
+        depth += {"{": 1, "[": 1, "(": 1, "}": -1, "]": -1, ")": -1}.get(ch, 0)
+        if is_function and ch == "}" and depth == 0:
+            return code[found.start():at + 1]
+        if not is_function and ch == ";" and depth == 0:
+            return code[found.start():at + 1]
+    raise AssertionError(f"the declaration {pattern!r} finds never ends")
 
 
 def add_statement(
@@ -221,35 +433,137 @@ def add_statement(
     source_file: str = "t.xml",
     sha256: str = "x",
     account_id: str = "U1",
+    kind: str = "activity",
     from_date: str = "2025-01-01",
     to_date: str = "2026-12-31",
+    when_generated: str | None = None,
+    date_opened: str | None = None,
     base_currency: str = "EUR",
-    asset_filter: str = "OPT",
+    ingested_at: str = "now",
 ) -> None:
-    """Insert the statement row that trade and snapshot rows hang off.
+    """Insert the statement row that trade and snapshot rows hang off, and the
+    file row they cite.
 
     Every column is a keyword with a default, so a test names only what it is
-    actually about -- a date range when it is testing period logic, an
-    `asset_filter` when it is testing scoping -- and stays silent about the six
-    it does not care about. Written once because the column list is the
-    schema's, not any one test's: adding a column here used to mean editing
-    seven literals.
+    actually about (a date range when it is testing period logic) and stays
+    silent about the rest. Written once because the column list is the schema's, not any one
+    test's.
     """
+    conn.execute("INSERT OR IGNORE INTO source_files (source_file) VALUES (?)",
+                 (source_file,))
     conn.execute(
-        "INSERT INTO statements (source_file, sha256, account_id, from_date,"
-        " to_date, base_currency, asset_filter, ingested_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, 'now')",
-        (source_file, sha256, account_id, from_date, to_date,
-         base_currency, asset_filter),
+        "INSERT OR IGNORE INTO statements (source_file, sha256, account_id, kind,"
+        " from_date,"
+        " to_date, when_generated, date_opened, base_currency, asset_filter,"
+        " ingested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ALL', ?)",
+        (source_file, sha256, account_id, kind, from_date, to_date, when_generated,
+         date_opened, base_currency, ingested_at),
     )
+
+
+def journal_of(db, fills, *, statement=True) -> None:
+    """Option fills, `(trade, account, order, at, qty, open_close, realised[,
+    conid])`, in a journal with its statement."""
+    if statement:
+        add_statement(db)
+    for tid, account, oid, at, qty, open_close, pnl, *conid in fills:
+        db.execute(
+            "INSERT INTO trades (broker, trade_id, ib_exec_id, transaction_id,"
+            " ib_order_id, account_id, trade_date, date_time, asset_category,"
+            " symbol, conid, underlying_symbol, put_call, strike, expiry,"
+            " multiplier, buy_sell, open_close, quantity, trade_price, currency,"
+            " fx_rate_to_base, proceeds, proceeds_base, ib_commission,"
+            " ib_commission_base, fifo_pnl_realized, fifo_pnl_realized_base,"
+            " raw, source_file, first_seen_at)"
+            " VALUES ('ibkr',?,?,?,?,?,?,?,'OPT',?,?,'SPY','P',500,"
+            "'2026-12-18',100,?,?,?,1.0,'USD',1.0,?,?,-1.0,-1.0,?,?,'{}','t.xml','now')",
+            (tid, tid, tid, oid, account, at[:10], at, f"SPY {conid[0] if conid else '1'}",
+             conid[0] if conid else "1", "SELL" if qty < 0 else "BUY", open_close, qty,
+             -qty * 100.0, -qty * 100.0, pnl, pnl))
+    db.commit()
+
+
+def as_real(statement: Path, directory: Path) -> Path:
+    """`statement` as a real account's, under its own name in `directory`.
+
+    The tracked statement is the demo's own (`synthetic.DEMO_ACCOUNT`), and a
+    journal holding the demo's statement is the demo, which never reaches IBKR.
+    A test standing in for what IBKR answers a real journal answers this."""
+    text = statement.read_text(encoding="utf-8")
+    path = directory / statement.name
+    path.write_text(text.replace('accountId="U0000000"', 'accountId="U1234567"'),
+                    encoding="utf-8")
+    return path
+
+
+def two_accounts(directory: Path) -> Path:
+    """The tracked statement with its FlexStatement block repeated for a second
+    account, U9999999, written into `directory`.
+
+    The second block renumbers every IBKR id so nothing dedupes across accounts,
+    and keeps every CONTRACT id, so the same option held in both accounts on the
+    same day is two positions.
+    """
+    text = DEMO_STATEMENT.read_text(encoding="utf-8")
+    start = text.index("<FlexStatement ")
+    end = text.index("</FlexStatement>") + len("</FlexStatement>")
+    second = text[start:end].replace('accountId="U0000000"', 'accountId="U9999999"')
+    for attr in ("tradeID", "transactionID", "ibOrderID"):
+        second = re.sub(rf'{attr}="(\d+)"', rf'{attr}="9\1"', second)
+    second = re.sub(r'ibExecID="([^"]+)"', r'ibExecID="X\1"', second)
+    doc = text[:end] + "\n" + second + text[end:]
+    doc = doc.replace('<FlexStatements count="1">', '<FlexStatements count="2">')
+    path = directory / "activity-two-accounts.xml"
+    path.write_text(doc, encoding="utf-8")
+    return path
+
+
+def add_run(
+    conn: sqlite3.Connection,
+    job: str,
+    *,
+    status: str,
+    detail: str | None = None,
+    fired_for: int | None = None,
+    started_at: str | None = None,
+    cause: str | None = None,
+    gave_back: int | None = None,
+) -> int:
+    """Insert one finished run of `job`, committed, and return its id.
+
+    Stamped by the package's clock, so a test that stops it (`clock`) moves these
+    rows with it.
+    """
+    from optjournal import clock
+
+    stamp = clock.stamp()
+    cursor = conn.execute(
+        "INSERT INTO job_runs (job, fired_for, started_at, finished_at, status,"
+        " detail, cause, gave_back) VALUES (?,?,?,?,?,?,?,?)",
+        (job, fired_for, started_at or stamp, stamp, status, detail, cause, gave_back),
+    )
+    conn.commit()
+    return int(cursor.lastrowid or 0)
+
+
+@pytest.fixture
+def clock(monkeypatch) -> dict[str, datetime]:
+    """The wall clock, stopped: `clock.now()` answers `clock["t"]`, which a test
+    sets and moves. `clock.now` is the one place the package reads the time, so
+    this stops all of it."""
+    from optjournal import clock as wall
+
+    now = {"t": datetime(2026, 1, 1, tzinfo=UTC)}
+    monkeypatch.setattr(wall, "now", lambda: now["t"].astimezone(UTC))
+    return now
 
 
 @pytest.fixture(autouse=True)
 def _no_leftover_log_handlers():
     """A handler a test attaches to the root logger (a `serve` adds its rotating
     file) is closed when the test ends. AUTOUSE because one left behind writes every
-    later test's warnings into whatever file it named, which was once the per-user
-    log folder."""
+    later test's warnings into whatever file it named, the per-user log folder
+    included."""
     before = list(logging.getLogger().handlers)
     yield
     for handler in logging.getLogger().handlers:
@@ -259,50 +573,16 @@ def _no_leftover_log_handlers():
 
 
 @pytest.fixture(autouse=True)
-def _no_fetch_on_watch(monkeypatch):
-    """Adding a watched symbol fetches its history (`bars.fetch_watch_bars`), which
-    is a network request. AUTOUSE so no test that merely adds a symbol reaches
-    Yahoo; a test about the fetch itself patches its own fake over this one."""
-    from optjournal import bars  # noqa: PLC0415 - local to the fixture
-    monkeypatch.setattr(bars, "fetch_bars", lambda *a, **k: [])
-
-
-@pytest.fixture(autouse=True)
-def _no_earnings_fetch(monkeypatch):
-    """Adding a symbol and refreshing quotes both ask Nasdaq for earnings dates.
-    AUTOUSE so the suite never reaches it; a test about it patches its own."""
-    from optjournal import earnings  # noqa: PLC0415 - local to the fixture
-    monkeypatch.setattr(earnings, "fetch_earnings", lambda *a, **k: None)
-
-
-@pytest.fixture(autouse=True)
 def _no_live_server(monkeypatch):
-    """The port the app, the launcher and `update` look for a running server on
-    points at a closed one. On a machine running the real journal, 8765 answers,
-    and a test would then see "optjournal is running" and behave differently (an
-    update skipping its migration), or talk to the live instance. A test about a
-    running server sets its own."""
+    """The port the launcher looks for a running server on, and `serve` binds
+    by default, points at a closed one. On a machine running the real journal,
+    8765 answers, and a test would then see "optjournal is running" and behave
+    differently, or talk to the live instance. A test about a running server
+    sets its own."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         closed = probe.getsockname()[1]
     monkeypatch.setenv("OPTJOURNAL_PORT", str(closed))
-
-
-@pytest.fixture(autouse=True)
-def _no_release_check(monkeypatch):
-    """Every rendered page asks /api/update, which asks GitHub for the newest
-    release. AUTOUSE so the suite reads as offline there; a test about updates
-    patches its own `latest_release`. The check's cache is cleared too, so one
-    test's answer cannot leak into the next."""
-    from urllib.error import URLError  # noqa: PLC0415 - local to the fixture
-
-    from optjournal import updates  # noqa: PLC0415
-
-    def offline(*_a, **_k):
-        raise URLError("no network in tests")
-
-    monkeypatch.setattr(updates, "latest_release", offline)
-    monkeypatch.setattr(updates, "_last", None)
 
 
 def _is_loopback(host: object) -> bool:
@@ -316,17 +596,9 @@ def _is_loopback(host: object) -> bool:
         return False
 
 
-@pytest.fixture(autouse=True)
-def _no_internet(monkeypatch):
-    """The suite never reaches past this machine, and says so when a test tries.
-
-    Patching one fetcher per test is easy to get wrong: two tests patched
-    `marketdata.fetch_quote` while `web` holds its own reference, so their
-    requests went to Yahoo and CBOE for real and passed because the network was
-    up. A connection to anything but loopback raises OSError, the offline path
-    every fetcher already handles, and the attempt fails the test at teardown.
-    Subprocesses (git, uv) are not affected.
-    """
+def block_network(monkeypatch) -> list[str]:
+    """Refuse every connection to anything but loopback, through `monkeypatch`,
+    and return the list each attempt is added to."""
     attempts: list[str] = []
     real_getaddrinfo = socket.getaddrinfo
     real_connect = socket.socket.connect
@@ -347,6 +619,22 @@ def _no_internet(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket.socket, "connect", connect)
+    return attempts
+
+
+@pytest.fixture(autouse=True)
+def _no_internet(monkeypatch):
+    """The suite never reaches past this machine, and says so when a test tries.
+
+    Patching one fetcher per test is easy to get wrong. A module holding its own
+    reference to the fetcher is not reached by the patch, and its request goes
+    out for real and passes while the network is up. A connection to anything
+    but loopback raises OSError, the offline path every fetcher already
+    handles, and the attempt fails the test at teardown.
+    Subprocesses (git, uv) are not affected. A fixture wider than a test is set up
+    before this one, so it blocks the network itself (`block_network`).
+    """
+    attempts = block_network(monkeypatch)
     yield
     assert not attempts, f"this test tried to reach the network: {sorted(set(attempts))}"
 
@@ -359,14 +647,13 @@ def broken_http():
     bytes before closing, which `http.client` reports as `IncompleteRead`.
     `url("hangup")` accepts the connection and closes it without a word, which it
     reports as `RemoteDisconnected`. Both are what a flaky link or an overloaded
-    source actually does, and neither is a `URLError`, which is why each fetcher
+    source actually does, and neither is a `URLError`, which is why `net.get`
     has to name them.
 
     A real socket rather than a patched `urlopen`, so the exceptions are the
     ones the standard library really raises.
     """
-    import socket  # noqa: PLC0415 - local to the fixture
-    import threading  # noqa: PLC0415
+    import threading
 
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -389,3 +676,121 @@ def broken_http():
     thread.start()
     yield lambda mode: f"http://127.0.0.1:{port}/{mode}"
     listener.close()
+
+
+@pytest.fixture
+def https_cut_off(monkeypatch):
+    """Every HTTPS GET answered 200 and then cut off mid-body, as `broken_http`'s
+    truncated reply is, for a caller that refuses anything but HTTPS. Through
+    `urllib`'s own opener, so every `urlopen` meets it however it was imported."""
+    import email.message
+    import http.client
+    import io
+    import urllib.request
+    import urllib.response
+
+    class CutOff(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            class Body(io.BytesIO):
+                def read1(self, *_args):
+                    raise http.client.IncompleteRead(b'{"tag_na', 100)
+
+            reply = urllib.response.addinfourl(Body(), email.message.Message(),
+                                               req.full_url, 200)
+            reply.msg = "OK"
+            return reply
+
+    monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(CutOff))
+
+
+#: IBKR's answer to a SendRequest it accepted, naming the statement to redeem.
+FLEX_ACCEPTED = (b"<FlexStatementResponse><Status>Success</Status>"
+                 b"<ReferenceCode>REF</ReferenceCode></FlexStatementResponse>")
+
+
+def flex_error(code: str, message: str = "Please try again shortly.") -> bytes:
+    """IBKR's error envelope, as either stage answers it."""
+    return (f"<FlexStatementResponse><Status>Fail</Status><ErrorCode>{code}</ErrorCode>"
+            f"<ErrorMessage>{message}</ErrorMessage></FlexStatementResponse>").encode()
+
+
+class FakeFlex:
+    """IBKR's Flex Web Service on loopback. `answer(stage, query)` is what it sends
+    each request, a body or (status, body); `asked` holds (stage, query, headers)
+    per request, and `slept` each pause the fetch took between two asks. A stage
+    in `trickle` sends its reply a byte at a time, that many seconds apart."""
+
+    def __init__(self) -> None:
+        statement = DEMO_STATEMENT.read_bytes()
+        self.answer = lambda stage, _query: (
+            FLEX_ACCEPTED if stage == "SendRequest" else statement)
+        self.asked: list[tuple[str, dict[str, str], dict[str, str]]] = []
+        self.slept: list[float] = []
+        self.trickle: dict[str, float] = {}
+
+
+@pytest.fixture
+def ibkr(monkeypatch):
+    """A `FakeFlex` that `flex` asks instead of IBKR, through the real transport,
+    with a stored token and no real pause between two asks."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qsl, urlsplit
+
+    from optjournal import flex
+
+    fake = FakeFlex()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            url = urlsplit(self.path)
+            stage, query = url.path.rsplit("/", 1)[-1], dict(parse_qsl(url.query))
+            fake.asked.append((stage, query, dict(self.headers)))
+            reply = fake.answer(stage, query)
+            status, body = reply if isinstance(reply, tuple) else (200, reply)
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if stage in fake.trickle:
+                for byte in body:
+                    time.sleep(fake.trickle[stage])
+                    self.wfile.write(bytes([byte]))
+            else:
+                self.wfile.write(body)
+
+        def log_message(self, *_args) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01},
+                     daemon=True).start()
+    monkeypatch.setattr(flex, "BASE_URL", f"http://127.0.0.1:{server.server_port}/Flex")
+    monkeypatch.setattr(flex, "read_token", lambda: "tok")
+    monkeypatch.setattr(flex, "sleep", fake.slept.append)
+    yield fake
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def disk_full(monkeypatch):
+    """Every file written whole (`locks.write_atomic`) fills the disk half way,
+    as a disk filling or a process killed mid-write does."""
+    opened = os.fdopen
+
+    class Full:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+            return False
+
+        def write(self, data):
+            self.handle.write(data[: len(data) // 2])
+            raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: Full(opened(fd, *a, **k)))

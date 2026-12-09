@@ -1,378 +1,349 @@
 """One sync path: fetch the newest statement, fold it in, snapshot.
 
-ITS OWN MODULE BECAUSE OF THE IMPORT GRAPH, and that is not a filing decision.
-This lived in `web.py` for one commit, and `jobs.py` reached it through a deferred
-`from optjournal.web import sync_journal` inside a function -- which works, and
-which `tests/test_layering.py` correctly called a cycle: `cli -> jobs -> web ->
-jobs`. A deferred import is a workaround for a graph that is wrong, and the README
-already says TYPE_CHECKING-style dodges are a design smell; the honest fix is that
-this function was never a web concern. It needs `flex`, `ingest` and `db`, all of
-which sit below `jobs`, so it belongs here and everything imports downhill.
+ITS OWN MODULE BECAUSE OF THE IMPORT GRAPH: it is no web concern, and it needs
+`flex`, `ingest` and `db`, all of which sit below `jobs`, so `jobs` imports it
+downhill.
 
-THREE CALLERS, ONE IMPLEMENTATION: `POST /api/sync`, `optjournal sync`, and the
-`sync` job. They used to be two implementations of one sequence and had already
-drifted -- `new_trades` held a COUNT in one and the row LIST in the other, one name
-and two types computed from the same table. Nothing broke only because each
-consumer had met just one producer, which is exactly what makes that shape a trap
-rather than a wart.
+ONE IMPLEMENTATION, run by the `sync` job, which the page's Sync, the commands
+and the scheduler all start.
 
-IT RAISES rather than returning an error dict. `FetchCooldown` and `TokenMissing`
-are the two outcomes a caller must distinguish, and each caller needs a different
-shape for them: an HTTP body with `retry_after_s` as a number, a CLI exit code, a
-ledger status. Flattening them here forced every caller to re-derive the
-distinction from a string, and that is how the 2026-08-07 keychain failure became
-a bare exit 1 that reached nobody.
+IT RAISES rather than returning an error dict. Each caller needs a different
+shape for a stop (an HTTP body, a CLI exit code, a ledger status), and each
+reads it by the exception's cause (`jobs.cause_of`) rather than from a string.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
-import time
 from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta
+from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
-from py_ibkr import FlexError
-
-from optjournal.archive import account_opened
-from optjournal.clock import MARKET_TZ
-from optjournal.flex import FETCH_LOCK_WAIT_S, FlexBusy, FlexUnreachable, fetch
-from optjournal.ingest import DEFAULT_ASSET_FILTER, ingest_file
-from optjournal.locks import LockTimeout
-
-__all__ = [
-    "GAP_DAYS", "SNAPSHOTS_KEPT", "SNAPSHOT_DIR", "first_sync_window", "gap_window",
-    "history_chunks", "import_history", "newest_statement_end", "sync_journal",
-]
+from optjournal import clock
+from optjournal.archive import statement_files
+from optjournal.config import Refused
+from optjournal.db import accounts, backup, open_journal, write
+from optjournal.flex import (
+    GAP_DAYS,
+    PAUSE_S,
+    FetchCooldown,
+    FetchResult,
+    fetch,
+    first_sync_window,
+    gap_window,
+    history_chunks,
+    history_floor,
+)
+from optjournal.ingest import IngestData, IngestResult, ingest_data, ingest_file, ingest_files
+from optjournal.outcome import Cause, plural, sentence
+from optjournal.stored import coverage, fills
+from optjournal.synthetic import DEMO_REFUSAL, is_demo
 
 log = logging.getLogger(__name__)
 
-#: How far the first sync reaches back, as an inclusive span. IBKR serves at most
-#: ~365 days per Flex request; the two full-year statements in `raw/` are
-#: 20250801-20260731 and 20250810-20260803, both accepted.
-FIRST_SYNC_SPAN_DAYS = 365
+
+class Stopped(RuntimeError):
+    """The server stopped at a run's checkpoint, a history import's pause between
+    two chunks or a prices run's next window: what it fetched stands, and the rest
+    is asked for on the next start."""
+
+    cause = Cause.STOPPED
 
 
-def first_sync_window(today: date) -> tuple[str, str]:
-    """The `fd`/`td` pair for a journal's first sync: the last year, as YYYYMMDD.
-
-    WHY A NEW JOURNAL NEEDS ONE: the saved query is `Last30CalendarDays`, so
-    without an override a new user's first sync returns a month and the older
-    eleven are never asked for.
-
-    Three IBKR rules shape it, and each broken one costs a request against the
-    lockout budget: both dates or neither, `td` no later than yesterday, and no
-    weekend dates. py_ibkr's CLI applies the last two; `FlexClient.download`,
-    which `flex.fetch` calls, does not. So the end rolls BACK to a weekday; the
-    start needs no roll, because 364 days is exactly 52 weeks and it lands on
-    the end's own weekday.
-    """
-    to = _weekday_back(today - timedelta(days=1))
-    start = to - timedelta(days=FIRST_SYNC_SPAN_DAYS - 1)
-    return start.strftime("%Y%m%d"), to.strftime("%Y%m%d")
+#: Why the history import is not offered, and asks IBKR nothing, while the
+#: journal holds no Activity Statement: the scheduler's import waits on the same.
+HISTORY_WAITS = ("The history import comes after the first sync. It reaches back from the "
+                 "journal's oldest statement, and the journal holds none yet.")
 
 
-#: How far behind the newest statement may fall before a sync asks for the whole
-#: gap instead of the query's own `Last30CalendarDays`. Two days short of thirty,
-#: so the oldest missing day is never lost to where in the day the sync runs.
-GAP_DAYS = 28
+class NoStatement(RuntimeError):
+    """The history import met a journal holding no Activity Statement to reach
+    back from (`HISTORY_WAITS`). It asked IBKR nothing, so the run is no attempt
+    and the import after the first sync is still owed."""
+
+    cause = Cause.DECLINED
 
 
-def newest_statement_end(conn: sqlite3.Connection) -> date | None:
-    """The last day the newest activity statement covers, or None for none.
+class NewFill(TypedDict):
+    """A fill a sync brought, as it reports one (`_reported`)."""
 
-    `activity-` statements only: a confirmation writes a `statements` row too,
-    for one day of fills, which is not coverage of the days before it. Dates are
-    spelled two ways in the table (`2026-09-29` from a statement, `20260928`
-    from a confirmation), so both are read as one.
-    """
-    row = conn.execute(
-        "SELECT MAX(REPLACE(to_date, '-', '')) AS last FROM statements"
-        " WHERE source_file LIKE 'activity-%'"
-    ).fetchone()
-    if row is None or not row["last"]:
-        return None
-    try:
-        return datetime.strptime(str(row["last"]), "%Y%m%d").date()
-    except ValueError:
-        return None
+    trade_date: str
+    symbol: str
+    buy_sell: str | None
+    open_close: str | None
+    quantity: int | float
+    trade_price: float | None
+    commission: float | None
+    currency: str
 
 
-def gap_window(conn: sqlite3.Connection, today: date) -> tuple[str, str] | None:
-    """The `fd`/`td` pair from the newest activity statement's end to yesterday,
-    when that is more than `GAP_DAYS`; None when the query's 30 days cover it.
+class SyncResult(TypedDict):
+    """What a sync did (`sync_journal`), as `optjournal sync --json` publishes it."""
 
-    WHY: a laptop shut for five weeks synced the last 30 days on waking, and the
-    days before them were never asked for. The gap starts on the statement's
-    last day (re-ingesting one day is a no-op) and is capped at the 365 days
-    IBKR serves per request, under the same weekday rules as `first_sync_window`.
-    """
-    last = newest_statement_end(conn)
-    if last is None:
-        return None
-    to = _weekday_back(today - timedelta(days=1))
-    if (to - last).days <= GAP_DAYS:
-        return None
-    start = _weekday_forward(max(last, to - timedelta(days=FIRST_SYNC_SPAN_DAYS - 1)))
-    return start.strftime("%Y%m%d"), to.strftime("%Y%m%d")
-
-
-def _weekday_back(day: date) -> date:
-    """`day`, or the Friday before it when it falls on a weekend."""
-    while day.weekday() >= 5:
-        day -= timedelta(days=1)
-    return day
-
-
-def _weekday_forward(day: date) -> date:
-    """`day`, or the Monday after it when it falls on a weekend."""
-    while day.weekday() >= 5:
-        day += timedelta(days=1)
-    return day
-
-
-def _is_new_journal(conn: sqlite3.Connection) -> bool:
-    """No statement has ever been ingested.
-
-    `statements`, not `trades`: an account with a quiet year has statements and
-    no trades, and keying on trades would re-request the year on every sync.
-    Confirms also write `statements` rows, but `optjournal confirms` refuses to
-    run before a statement exists, so an empty table still means a new user.
-    """
-    return conn.execute("SELECT 1 FROM statements LIMIT 1").fetchone() is None
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-#: Snapshots kept beside the journal. Enough to reach back past a bad sync
-#: without unbounded growth: the journal is ~2 MB, so eight is ~16 MB.
-SNAPSHOTS_KEPT = 8
-
-#: Where `VACUUM INTO` writes. Beside the database rather than inside `raw/`,
-#: because `raw/` is the provenance root for BROKER-SUPPLIED files and a snapshot
-#: is derived data.
-SNAPSHOT_DIR = "snapshots"
+    started_at: str
+    query_id: str
+    #: The statement it fetched, None when it fetched none: the cooldown met a
+    #: fold that read statements or named one it could not, which is then the
+    #: run's whole work.
+    archive: str | None
+    raw_path: str | None
+    raw_bytes: int
+    reused_archive: bool
+    already_ingested: bool
+    duplicate_of: str | None
+    #: The archive this sync folded in before the fetch, as `optjournal ingest`
+    #: reports one, when the journal held no statement of its own and the archive
+    #: held a file named as one, else None.
+    folded: IngestData | None
+    #: How many statements the fold read, of those it met.
+    archived: int
+    #: A COUNT. `new_trade_rows` is the list, under a name that says so.
+    new_trades: int
+    new_trade_rows: list[NewFill]
+    new_cash: int
+    #: Same-session fills the statement settled: confirm rows it restated, and
+    #: those it dropped for recording their days without them.
+    settled: int
+    positions_written: int
+    #: The fetched statement's warnings, and its snapshot's; the fold's are its
+    #: files' own (`folded`).
+    warnings: list[str]
+    changed: bool
+    snapshot: str | None
+    #: The sync's one sentence, which `optjournal sync`, the page and the ledger
+    #: print: what it folded in, the period it chose, what it brought and settled.
+    summary: str
 
 
 def sync_journal(
     *,
-    conn: sqlite3.Connection,
+    db_path: Path,
     archive_dir: Path,
     query_id: str,
-    assets: tuple[str, ...] = DEFAULT_ASSET_FILTER,
-    from_date: str | None = None,
-    to_date: str | None = None,
-    force: bool = False,
-    lock_timeout_s: float = FETCH_LOCK_WAIT_S,
-    today: date | None = None,
-) -> dict[str, Any]:
-    """Fetch the newest statement, fold it in, snapshot. THE one sync path.
+    from_date: str | None,
+    to_date: str | None,
+    force: bool,
+    interactive: bool,
+    token: str | None,
+) -> SyncResult:
+    """Fetch the newest statement, fold it in, snapshot. THE one sync path: see
+    the module docstring for why it is one, and why it raises.
 
-    ONE FUNCTION, THREE CALLERS: `POST /api/sync`, `optjournal sync`, and the
-    `sync` job. They previously did different things, which is this project's
-    recurring bug shape rather than an inconvenience -- `new_trades` held a COUNT
-    in one and the row LIST in the other, one name and two types, and nothing
-    broke only because each consumer had met just one producer.
+    The statement is folded in as one unit of work (`db.write`), opened once it
+    has arrived, so the fetch waits with no write lock held.
 
-    RAISES rather than returning an error dict, unlike the `_do_sync` it replaces.
-    That is the point of the rewrite: `FetchCooldown` and `TokenMissing` are the
-    two outcomes callers must distinguish, and each caller wants a different
-    shape for them -- an HTTP body, an exit code, a ledger status. Flattening them
-    into a dict here forced every caller to re-derive the distinction from a
-    string, which is how the 2026-08-07 keychain failure became exit 1.
+    It ends with one snapshot when it brought a new fill or cash row
+    (`IngestResult.new_activity`): the write unit takes it
+    (`unit.snapshot_due`), or, when no statement was fetched or a stop came after
+    the fold, `backup` takes it for the fold's rows.
 
-    Takes an open CONNECTION rather than a path, so the job can run inside the
-    transaction that already holds its `running` claim.
-
-    It ends with a snapshot, and the placement is deliberate: beside the write it
-    protects, so it cannot be the thing that silently stopped running.
-
-    WHAT IT IS FOR IS THE PERISHABLE HALF, and the split is lopsided enough after
-    this change that "it backs up `price_bars`" would name the wrong thing.
-    Counted on the real journal: 1,816 `price_bars` rows, of which **329 are hourly
-    option bars** that no later run can recover -- an option's intraday series
-    exists only while its session is running (the README's asymmetric retention).
-    Everything else in that table comes back for the cost of one keyless request.
-
-    Widening `bars.WATCH_LOOKBACK_DAYS` from 60 to 1100 multiplies the RE-FETCHABLE
-    half and leaves the perishable count untouched, which is the point worth
-    stating rather than the growth. The arithmetic, from the probe behind that
-    constant (755 daily closes per symbol at 1100 days) against six watched symbols
-    holding ~270 rows between them today: ~4,500 rows where there were ~270, so the
-    table lands near 6,000 once the daily job has run at the new window, roughly
-    three quarters of it daily closes. Those are two measurements multiplied, not a
-    count of the table as it stands, and it is written that way on purpose -- the
-    figure that matters is unchanged either way: **329**, plus `market_events` and
-    `watchlist`, the two tables holding what no source will re-serve (a feed's
-    week, and what you typed). A `raw/` backup would protect none of it: the Flex
-    query is `Last30CalendarDays`, so every statement comes back for a request.
+    Statements the archive held that the journal had not read are folded in
+    first (`_fold_archive`), and what the fold did is reported whatever comes
+    after it: the cooldown after a fold that read statements or named one it
+    could not returns the fold as the run's result, and any other stop, in the
+    fetch or in the fetched statement's unit, says the fold's clause first. A bug
+    is raised as it was.
     """
-    started = _now()
-    day = today or datetime.now(MARKET_TZ).date()
-    first_sync = from_date is None and to_date is None and _is_new_journal(conn)
-    gap: tuple[str, str] | None = None
-    if first_sync:
-        # Still ONE request under the same lock and cooldown, so the lockout
-        # guard is untouched; it only asks that request for a longer period.
-        from_date, to_date = first_sync_window(day)
-        log.info("new journal: requesting %s to %s", from_date, to_date)
-    elif from_date is None and to_date is None:
-        # The same single request, asked for the days since the newest statement
-        # when they are more than the query's 30 (`gap_window`).
-        gap = gap_window(conn, day)
-        if gap is not None:
-            from_date, to_date = gap
-            log.info("newest statement is over %s days old: requesting %s to %s",
-                     GAP_DAYS, from_date, to_date)
-    result = fetch(
-        query_id, archive_dir=archive_dir,
-        from_date=from_date, to_date=to_date, force=force,
-        lock_timeout_s=lock_timeout_s,
-    )
-    ingested = ingest_file(conn, result.raw_path, assets=assets)
-    # `first_seen_at` is stamped per row at insert, so anything at or after this
-    # run's start is genuinely new rather than a row re-presented by an
-    # overlapping statement. And from THIS statement: a confirm poll can land a
-    # fill while the sync runs.
-    new_trade_rows = [
-        dict(row) for row in conn.execute(
-            "SELECT trade_date, symbol, buy_sell, open_close, quantity,"
-            " trade_price, ib_commission, currency FROM trades"
-            " WHERE first_seen_at >= ? AND source_file = ?"
-            " ORDER BY COALESCE(date_time, trade_date)",
-            (started, result.raw_path.name),
-        )
-    ]
-    new_cash = conn.execute(
-        "SELECT COUNT(*) AS n FROM cash_transactions"
-        " WHERE first_seen_at >= ? AND source_file = ?",
-        (started, result.raw_path.name),
-    ).fetchone()["n"]
-    changed = bool(new_trade_rows or new_cash)
-
-    snapshot = None
-    if changed:
-        # Only when something changed: a snapshot per no-op sync would be seven
-        # identical copies a week, and the retention would then evict the one
-        # taken before the change that mattered.
-        snapshot = _snapshot(conn)
-
-    summary = (
-        "statement byte-identical to a previous fetch, nothing to do"
-        if ingested.already_ingested
-        else f"{len(new_trade_rows)} new trade(s), {new_cash} new cash row(s)"
-        if changed
-        else f"no new activity (positions refreshed: {ingested.positions_written})"
-    )
-    if first_sync:
-        summary = f"first sync, fetched {from_date} to {to_date}: {summary}"
-    elif gap is not None:
-        summary = f"caught up a gap, fetched {from_date} to {to_date}: {summary}"
+    started = clock.stamp()
+    day = clock.today()
+    # Folded in first, which asks IBKR nothing, so the request below and the
+    # history import after it ask only for what the archive does not hold. The
+    # fold's rows are this run's writes, so they call for its snapshot.
+    folded, fold_changed = _fold_archive(db_path, archive_dir)
+    try:
+        with open_journal(db_path) as conn:
+            # No statement, rather than no trades: a quiet year has statements and no
+            # trades, and keying on trades would re-request the year on every sync.
+            first_sync = from_date is None and to_date is None and coverage(conn).last is None
+            #: The period this sync chose to ask for, rather than the query's own.
+            asked: tuple[str, str] | None = None
+            if first_sync:
+                # Still ONE request under the same lock and cooldown, so the lockout
+                # guard is untouched; it only asks that request for a longer period.
+                asked = first_sync_window(day)
+                log.info("new journal: requesting %s to %s", *asked)
+            elif from_date is None and to_date is None:
+                # The same single request, asked for the days since the newest
+                # statement when they are more than the query's 30 (`gap_window`).
+                asked = gap_window(coverage(conn).last, day)
+                if asked is not None:
+                    log.info("newest statement is over %s days old: requesting %s to %s",
+                             GAP_DAYS, *asked)
+            if asked is not None:
+                from_date, to_date = asked
+        try:
+            result: FetchResult | None = fetch(
+                query_id, archive_dir=archive_dir,
+                from_date=from_date, to_date=to_date, force=force, interactive=interactive,
+                token=token,
+            )
+        except FetchCooldown as exc:
+            # A fold that read statements and then met the cooldown is the run's
+            # whole work: the statement the cooldown guards is likely the one it read.
+            # So is one that named a file it could not read, which fails the run as
+            # it fails `optjournal ingest`.
+            if not (_read(folded) or fold_unread(folded)):
+                raise
+            result, not_fetched = None, exc
+        if result is None:
+            ingested, new_trade_rows = IngestResult(source_file=""), []
+            snapshot, missed = backup(db_path) if fold_changed else (None, None)
+            warnings = [missed] if missed else []
+        else:
+            unit = write(db_path)
+            with unit as conn:
+                ingested = ingest_file(conn, result.raw_path)
+                new_trade_rows = _reported(conn, ingested.new_trade_ids)
+                # Only when something changed: a snapshot per no-op sync would fill the
+                # retention with identical copies and evict the one taken before the
+                # change that mattered.
+                unit.snapshot_due = fold_changed or ingested.new_activity
+            snapshot, warnings = unit.snapshot, [*unit.warnings, *ingested.warnings]
+    except Exception as exc:
+        if fold_changed:
+            backup(db_path)
+        if (said := _folded_says(folded)) and isinstance(getattr(exc, "cause", None), Cause):
+            # The run keeps a stop's message (`runner.outcome_of`), so it says
+            # what the fold did before the stop.
+            exc.args = (" ".join([*said, str(exc)]),)
+        raise
+    summary = (f"Not fetched: {sentence(str(not_fetched))}" if result is None else
+               _synced_says(asked, first_sync, ingested, len(new_trade_rows), result.is_duplicate))
     return {
-        "ok": True,
-        "kind": "synced",
         "started_at": started,
         "query_id": query_id,
-        "archive": result.raw_path.name,
-        "raw_path": str(result.raw_path),
-        "raw_bytes": result.raw_bytes,
-        "reused_archive": result.is_duplicate,
+        "archive": None if result is None else result.raw_path.name,
+        "raw_path": None if result is None else str(result.raw_path),
+        "raw_bytes": 0 if result is None else result.raw_bytes,
+        "reused_archive": result is not None and result.is_duplicate,
         "already_ingested": ingested.already_ingested,
         "duplicate_of": ingested.duplicate_of,
-        #: A COUNT. `new_trade_rows` is the list, under a name that says so.
+        "folded": folded,
+        "archived": _read(folded),
         "new_trades": len(new_trade_rows),
         "new_trade_rows": new_trade_rows,
-        "new_cash": new_cash,
+        "new_cash": ingested.cash_inserted,
+        "settled": ingested.trades_superseded + ingested.confirms_dropped,
         "positions_written": ingested.positions_written,
-        "warnings": ingested.warnings,
-        "changed": changed,
+        "warnings": warnings,
+        "changed": fold_changed or ingested.new_activity,
         "snapshot": None if snapshot is None else snapshot.name,
-        "summary": summary,
+        "summary": " ".join([*_folded_says(folded), summary]),
     }
 
 
-#: Calendar years IBKR keeps before the current one. "Four previous calendar
-#: years plus the current one, the same as any saved Flex query":
-#: `docs/trade-confirmations.md`, Retention.
-HISTORY_YEARS_KEPT = 4
+def _synced_says(asked: tuple[str, str] | None, first_sync: bool, ingested: IngestResult,
+                 new_trades: int, reused: bool) -> str:
+    """What a run's sentence says of the statement it fetched and read: the period
+    it chose to ask for, when it chose one (`asked`), what the statement brought,
+    and the same-session fills it settled."""
+    head = "Synced" if asked is None else (
+        f"{'First sync' if first_sync else 'Caught up a gap'}, fetched "
+        + " to ".join(date.fromisoformat(end).isoformat() for end in asked))
+    said = (
+        f"{head}: {plural(new_trades, 'new trade')}, "
+        f"{plural(ingested.cash_inserted, 'new cash row')}."
+        if ingested.new_activity else f"{head}. Nothing new" + (
+            " — payload identical to the last statement, so no duplicate was archived."
+            if reused else "."))
+    settled = ingested.trades_superseded + ingested.confirms_dropped
+    return f"{said} {plural(settled, 'same-session fill')} settled." if settled else said
 
-#: Seconds between two chunks of a history import. IBKR's published pacing is
-#: 10 requests a minute per token, and one chunk is at least two (SendRequest,
-#: GetStatement). Thirty seconds keeps five chunks near four a minute when every
-#: statement is ready at once, which is the case that would otherwise burst.
-HISTORY_PAUSE_S = 30
 
+def _fold_archive(db_path: Path, archive_dir: Path) -> tuple[IngestData | None, bool]:
+    """Ingest every file the archive at `archive_dir` names as a statement when
+    the journal at `db_path` holds none of its own, as `optjournal ingest` does,
+    which asks IBKR nothing: what it did, else None, and whether it brought new
+    activity (`IngestResult.new_activity`).
 
-def history_chunks(
-    covered_from: date | None, opened: date | None, today: date,
-) -> list[tuple[str, str]]:
-    """The requests a history import makes, NEWEST FIRST, as (fd, td) YYYYMMDD.
+    By the name, read or not: a file that does not read may be the reader's only
+    copy, so the fold names it, as `optjournal ingest` of the archive does.
 
-    It walks back from the oldest statement the journal holds, so a second
-    import asks only for what the first did not reach, and an import that already
-    reached the floor asks for nothing. Gaps between statements are not this
-    function's to fill: the daily sync's 30-day overlap keeps the recent past
-    whole.
-
-    The floor is the later of IBKR's retention (1 January, four years back) and
-    the account's opening day. Each chunk holds IBKR's rules the way
-    `first_sync_window` does: at most 365 days inclusive, no weekend dates, and
-    nothing later than yesterday.
-
-    ADJACENT CHUNKS SHARE A DAY, and so does the first chunk with the oldest
-    statement. Ending a chunk the day before the next one starts leaves a hole
-    whenever that start is a Monday: the day before is a Sunday, which rolls back
-    to Friday, and a cash row dated that weekend is in neither request. Ingest is
-    an idempotent upsert, so the shared day costs nothing.
+    When they are the demo's, the journal is now the demo journal, and it is
+    refused (`Refused`, kind `demo`) as the runner refuses the demo journal's
+    runs, whose check ran before the fold and could not see this.
     """
-    floor = date(today.year - HISTORY_YEARS_KEPT, 1, 1)
-    if opened is not None:
-        floor = max(floor, opened)
-    if covered_from is not None and covered_from <= floor:
+    files = statement_files(archive_dir)
+    with open_journal(db_path) as conn:
+        if not files or coverage(conn).last is not None:
+            return None, False
+    results, unreadable = ingest_files(db_path, files, reingest=False)
+    for _path, exc in unreadable:
+        log.warning("%s", _unreadable(str(exc)))
+    with open_journal(db_path) as conn:
+        if is_demo(accounts(conn)):
+            raise Refused("demo", DEMO_REFUSAL)
+        return (ingest_data(conn, db_path, results, unreadable),
+                any(r.new_activity for r in results))
+
+
+def fold_unread(folded: IngestData | None) -> bool:
+    """Whether a fold met a file it could not read, which fails `optjournal
+    ingest` of the same archive."""
+    return folded is not None and bool(folded["unreadable"])
+
+
+def fold_warnings(folded: IngestData | None) -> list[str]:
+    """What each statement a fold read warned of."""
+    return [] if folded is None else [w for f in folded["files"] for w in f["warnings"]]
+
+
+def _read(folded: IngestData | None) -> int:
+    """How many statements a fold read: a twin of one it read, or one the journal
+    already held, holds nothing new."""
+    return 0 if folded is None else sum(not f["already_ingested"] for f in folded["files"])
+
+
+def _folded_says(folded: IngestData | None) -> list[str]:
+    """What a run's sentence says first of the archive it folded in: how many
+    statements it read, then each it could not, and why."""
+    if folded is None:
         return []
-    end = covered_from if covered_from is not None else today - timedelta(days=1)
-    chunks: list[tuple[str, str]] = []
-    while True:
-        end = _weekday_back(end)
-        reach = end - timedelta(days=FIRST_SYNC_SPAN_DAYS - 1)
-        start = _weekday_forward(max(reach, floor))
-        if end < floor or start > end:
-            return chunks
-        chunks.append((start.strftime("%Y%m%d"), end.strftime("%Y%m%d")))
-        if reach <= floor:
-            return chunks
-        end = start
+    read = _read(folded)
+    return [*([f"Ingested {plural(read, 'archived statement')} first."] if read else []),
+            *(sentence(_unreadable(u["reason"])) for u in folded["unreadable"])]
 
 
-def history_plan(
-    conn: sqlite3.Connection, archive_dir: Path, *, today: date | None = None,
-) -> list[tuple[str, str]]:
-    """`history_chunks` for this journal: what an import would ask for now."""
-    row = conn.execute(
-        "SELECT MIN(from_date) AS earliest FROM statements"
-        " WHERE source_file LIKE 'activity-%'"
-    ).fetchone()
-    opened = account_opened(archive_dir)
-    return history_chunks(
-        date.fromisoformat(row["earliest"]) if row and row["earliest"] else None,
-        datetime.strptime(opened, "%Y%m%d").date() if opened else None,
-        today or datetime.now(MARKET_TZ).date(),
-    )
+def _unreadable(reason: str) -> str:
+    """What a run says of an archived file its fold could not read: why, which
+    names the file (`statement.read_reply`)."""
+    return f"Not ingested: {reason}"
+
+
+def history_plan(conn: sqlite3.Connection) -> list[tuple[str, str]] | None:
+    """`history_chunks` for this journal: what an import would ask for now, or
+    None while it holds no Activity Statement to reach back from
+    (`HISTORY_WAITS`)."""
+    covered = coverage(conn)
+    if covered.first is None:
+        return None
+    return history_chunks(covered.first, covered.opened, clock.today())
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryResult:
+    """What a history import did (`import_history`)."""
+
+    #: Whether any chunk landed.
+    fetched: bool
+    #: What stopped it short, the chunk's own exception, or None.
+    stop: Exception | None
+    #: What its reader should see though it did its work, as a sync's
+    #: (`SyncResult.warnings`): each chunk's, and a snapshot it could not take.
+    warnings: list[str]
+    summary: str
 
 
 def import_history(
     *,
-    conn: sqlite3.Connection,
+    db_path: Path,
     archive_dir: Path,
     query_id: str,
-    assets: tuple[str, ...] = DEFAULT_ASSET_FILTER,
-    pause_s: float = HISTORY_PAUSE_S,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
+    pause: Callable[[float], bool],
+) -> HistoryResult:
     """Fetch and ingest everything IBKR still holds that the journal does not.
 
     One chunk per `history_plan` entry, newest first, so the most useful year
@@ -385,131 +356,115 @@ def import_history(
 
     STOPS AT THE FIRST CHUNK THAT FAILS rather than skipping it. Older chunks
     would meet the same refusal (retention, an account younger than its statement
-    claims) and each would spend a request to learn it. `retryable` says the stop
-    clears by itself (IBKR busy or unreachable, another fetch holding the lock),
-    so the job tries the rest again later; a refusal is final. Credentials are not
-    a stop but a raise: no chunk can succeed without them, and the job maps them
-    to `failed` the way it does for the daily sync.
+    claims) and each would spend a request to learn it. Whatever stopped it is
+    returned as `stop`, the chunk's own exception, for the job to read by its
+    cause as every job's stop is read: the years already fetched are ingested
+    whatever it was.
+
+    The archive is folded in first through the sync's own fold, so it asks only
+    for the years before the statements it holds. With no statement then, it asks
+    nothing, and its stop (`NoStatement`) is no attempt.
     """
-    started = _now()
-    plan = history_plan(conn, archive_dir)
+    folded, changed = _fold_archive(db_path, archive_dir)
+    said = _folded_says(folded)
+    with open_journal(db_path) as conn:
+        plan = history_plan(conn)
+    if plan is None:
+        return HistoryResult(fetched=False, stop=NoStatement(HISTORY_WAITS),
+                             warnings=fold_warnings(folded),
+                             summary=" ".join([*said, HISTORY_WAITS]))
     fetched: list[str] = []
-    files: list[str] = []
+    warnings = fold_warnings(folded)
+    new_trades = new_cash = 0
+    stop: Exception | None = None
     stopped: str | None = None
-    retryable = False
     for i, (fd, td) in enumerate(plan):
-        if i:
-            sleep(pause_s)
+        # The run's checkpoint: `pause` is the run's stop flag's wait, True once
+        # the server is stopping (`jobs.Runs.stop`).
+        if i and pause(PAUSE_S):
+            stop, stopped = Stopped("the server is stopping"), f"{fd} to {td}"
+            log.info("history import stopped before %s: the server is stopping",
+                     stopped)
+            break
         log.info("history import: requesting %s to %s", fd, td)
         try:
             result = fetch(query_id, archive_dir=archive_dir,
                            from_date=fd, to_date=td, force=True)
-        except (FlexBusy, FlexUnreachable) as exc:
-            stopped, retryable = f"{fd} to {td} not answered: {exc}", True
-            log.warning("history import stopped: %s", stopped)
+        except Exception as exc:  # the chunk's stop: the job reads what it is
+            stop, stopped = exc, f"{fd} to {td}"
+            log.warning("history import stopped at %s: %s", stopped, exc)
             break
-        except FlexError as exc:
-            stopped = f"{fd} to {td} refused: {exc}"
-            log.warning("history import stopped: %s", stopped)
-            break
-        except LockTimeout as exc:
-            # Before any chunk, nothing was asked, so it stays the caller's busy.
-            # After one, a stop to retry: the chunks already fetched spent their
-            # requests and are ingested, which "busy, nothing asked" denies.
-            if not fetched:
-                raise
-            stopped = f"{fd} to {td} not asked: another fetch is running ({exc})"
-            retryable = True
-            log.warning("history import stopped: %s", stopped)
-            break
-        ingest_file(conn, result.raw_path, assets=assets)
+        with write(db_path) as conn:
+            ingested = ingest_file(conn, result.raw_path)
         fetched.append(f"{fd}-{td}")
-        files.append(result.raw_path.name)
+        new_trades += ingested.trades_inserted
+        new_cash += ingested.cash_inserted
+        warnings += ingested.warnings
+        changed = changed or ingested.new_activity
 
-    # By file as well as by time, for `sync_journal`'s reason: a confirm poll
-    # landing during a minutes-long import is not this import's.
-    marks = ",".join("?" * len(files))
-    new_trades, new_cash = (
-        conn.execute(
-            f"SELECT COUNT(*) AS n FROM {table} WHERE first_seen_at >= ?"
-            f" AND source_file IN ({marks})", (started, *files),
-        ).fetchone()["n"] if files else 0
-        for table in ("trades", "cash_transactions")
-    )
-    snapshot = _snapshot(conn) if new_trades or new_cash else None
+    # One snapshot for the import, after its last statement, as a sync takes one.
+    if changed and (missed := backup(db_path)[1]):
+        warnings.append(missed)
 
     if not plan:
-        summary = "history already complete back to what IBKR keeps"
+        summary = "History already complete back to what IBKR keeps"
     else:
         summary = (f"{len(fetched)} of {len(plan)} year(s) fetched: "
                    f"{new_trades} new trade(s), {new_cash} new cash row(s)")
-        if stopped:
-            summary += f"; stopped at {stopped}"
+        if stop is not None:
+            summary += f"; stopped at {stopped}: {stop}"
+        summary += "".join(f"; {warning}" for warning in warnings)
+    return HistoryResult(fetched=bool(fetched), stop=stop, warnings=warnings,
+                         summary=" ".join([*said, summary]))
+
+
+def _reported(conn: sqlite3.Connection, trade_ids: list[str]) -> list[NewFill]:
+    """The fills `trade_ids` names, as a sync reports a new one, in the order they
+    happened."""
+    return [{
+        "trade_date": fill.trade_date,
+        "symbol": fill.symbol,
+        "buy_sell": fill.buy_sell,
+        "open_close": fill.open_close,
+        "quantity": fill.quantity,
+        "trade_price": fill.trade_price,
+        "commission": None if fill.commission is None else fill.commission.native,
+        "currency": fill.currency,
+    } for fill in fills(conn, ids=trade_ids, by="happened")]
+
+
+#: One request a history import would make, by the day it reaches back to.
+#: Spelled in the functional form because `from` is a keyword.
+HistoryChunk = TypedDict("HistoryChunk", {"from": str})
+
+
+class HistoryPlan(TypedDict):
+    """The history import's block (`history_plan_data`)."""
+
+    chunks: list[HistoryChunk]
+    pause_s: float
+    floor: str
+    runs: str
+    #: Why no import is offered, while the journal holds no Activity Statement to
+    #: reach back from (`HISTORY_WAITS`), else None.
+    waits: str | None
+
+
+def history_plan_data(conn: sqlite3.Connection, *, when: str,
+                      declined: str | None) -> HistoryPlan:
+    """The history import's block: the requests an import would make now, newest
+    first (`history_plan`), as ISO days, the pause between two (`PAUSE_S`) and
+    the day it reaches back to (`flex.history_floor`), so the page can say what
+    it costs before anyone presses it, and when it runs, which `when` says
+    (`runner.once_says`), and never in a journal that declines it, which
+    `declined` says instead. None while the journal holds no Activity Statement,
+    which `waits` says."""
+    plan = history_plan(conn)
     return {
-        "ok": True,
-        "kind": "history",
-        "planned": len(plan),
-        "fetched": fetched,
-        "stopped": stopped,
-        "retryable": retryable,
-        "new_trades": new_trades,
-        "new_cash": new_cash,
-        "snapshot": None if snapshot is None else snapshot.name,
-        "summary": summary,
+        "chunks": [{"from": date.fromisoformat(fd).isoformat()} for fd, _td in plan or []],
+        "pause_s": PAUSE_S,
+        "floor": history_floor(coverage(conn).opened, clock.today()).isoformat(),
+        "runs": declined or f"{when} It runs on the server, so closing this page does not"
+                            " stop it; Collection details below show how it ended.",
+        "waits": HISTORY_WAITS if plan is None else None,
     }
-
-
-def _snapshot(conn: sqlite3.Connection) -> Path | None:
-    """`VACUUM INTO` a timestamped copy beside the journal. Returns its path.
-
-    One stdlib call: no git, no configurable repo root that could point at the
-    wrong repository, and unlike a file copy it is consistent without stopping
-    writers -- `VACUUM INTO` reads through one transaction.
-
-    Failures are LOGGED AND SWALLOWED for the same reason `record_run`'s are: a
-    backup that fails must not fail the sync it is protecting. The sync's return
-    value carries `snapshot: null` when it did, so the page can say so rather than
-    the absence being invisible.
-    """
-    row = conn.execute("PRAGMA database_list").fetchone()
-    if row is None or not row["file"]:
-        return None                       # in-memory journal: nothing to snapshot
-    live = Path(row["file"])
-    out = live.parent / SNAPSHOT_DIR
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    target = out / f"{live.stem}-{stamp}.db"
-    try:
-        out.mkdir(parents=True, exist_ok=True)
-        # Parameter binding is not available to VACUUM INTO, so the path is
-        # quoted as an SQL string literal. It is derived from the journal's own
-        # filename plus a strftime stamp -- no user input reaches it -- and a
-        # single quote in a directory name would still be escaped correctly.
-        conn.execute(f"VACUUM INTO '{str(target).replace(chr(39), chr(39) * 2)}'")
-    except (sqlite3.Error, OSError) as exc:
-        log.warning("could not snapshot the journal: %s", exc)
-        return None
-    _prune_snapshots(out, live.stem)
-    return target
-
-
-def _prune_snapshots(directory: Path, stem: str) -> int:
-    """Keep the newest `SNAPSHOTS_KEPT`. Returns how many were deleted.
-
-    Sorted by NAME, not mtime: the stamp is in the filename in a format that
-    sorts chronologically, and a name cannot be changed by a file copy the way an
-    mtime can.
-    """
-    try:
-        existing = sorted(directory.glob(f"{stem}-*.db"))
-    except OSError:
-        return 0
-    deleted = 0
-    for stale in existing[:-SNAPSHOTS_KEPT] if len(existing) > SNAPSHOTS_KEPT else []:
-        try:
-            stale.unlink()
-            deleted += 1
-        except OSError as exc:
-            log.warning("could not remove old snapshot %s: %s", stale.name, exc)
-    return deleted
-
-

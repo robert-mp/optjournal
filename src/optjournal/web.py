@@ -1,55 +1,42 @@
 """Local web UI for the options journal.
 
-Deliberately a stdlib HTTP server and one self-contained HTML page. The whole
-project has no runtime dependency beyond py_ibkr and keyring, and a journal
-that reads a 220KB SQLite file for a two-position book does not justify a web
-framework, a build step or a node_modules.
+Deliberately a stdlib HTTP server and files served as they sit on disk:
+`page.html`, `companion.html` and what `static/` holds. A single-user journal
+over one SQLite file does not justify a web framework, a build step or a
+node_modules.
 
 SECURITY. This binds to 127.0.0.1 only and has no authentication. That is a
 deliberate pair: the page exposes an entire brokerage account -- positions,
 realised P&L, account costs -- and one endpoint spends real IBKR requests, so
-it must never be reachable off-host. The bind address is passed explicitly
-rather than defaulted, and `serve()` refuses anything that is not a loopback
-address. Do not put this behind a reverse proxy without adding auth first.
+it must never be reachable off-host: `serve()` binds `envelope.HOST` and takes
+no address to bind instead. Do not put this behind a reverse proxy without
+adding auth first.
 
 TWO different attackers, and the loopback bind only stops one. It keeps the
 journal off the NETWORK; it does nothing about YOUR OWN BROWSER, which will POST
 here on behalf of any page you have open. With no auth and a request-spending
 endpoint, that means a site in another tab could push you toward an IBKR lockout
-while the journal runs. Found by testing it rather than by reasoning: a POST
-carrying `Origin: https://evil.example` ran a real sync. So `do_POST` checks the
-origin BEFORE it routes, which is what makes a write endpoint added later safe by
-default instead of safe by remembering. See `_origin_is_same`.
+while the journal runs. So every API request's origin is checked BEFORE its
+route is looked up, which is what makes an endpoint added later safe by default
+instead of safe by remembering. The check compares scheme, host AND port, since
+every local port is its own origin. See `_origin_is_same`.
 
-That check compares scheme-host-AND-PORT against the socket the server bound,
-because the first version compared only the hostname and a page served on
-`http://127.0.0.1:8799` walked straight through it -- demonstrated in a real
-browser, which is the only place it was visible. "Loopback" is not one origin;
-every local port is its own, so anything that can serve a single file locally
-would otherwise have write access.
-
-The Origin check does nothing about READS, and a third attacker reads. A page
-on a domain it controls can re-point that name at 127.0.0.1 (DNS rebinding), and
-its requests are then same-origin to the browser, so every reply is readable.
+The Origin check does nothing about a third attacker, who reads. A page on a
+domain it controls can re-point that name at 127.0.0.1 (DNS rebinding), and its
+requests are then same-origin to the browser, so every reply is readable.
 What such a request cannot change is its `Host` header, so every route checks
 that `Host` names this server before anything else. See `_host_is_self`.
 
-The page reads a single /api/state payload rather than one endpoint per panel.
-At this data volume the whole journal is a few KB of JSON, so one round trip is
-simpler than five and the panels can never disagree with each other.
+The routes are two tables of exact paths (`GET_ROUTES`, `POST_ROUTES`), and the
+page's payload is `state.py`'s.
 """
 
 from __future__ import annotations
 
 import contextlib
-import http.client
 import http.server
-import ipaddress
 import json
 import logging
-import math
-import os
-import re
 import signal
 import socket
 import sqlite3
@@ -57,230 +44,74 @@ import sys
 import threading
 import time
 import urllib.parse
-import zipfile
-from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+import uuid
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any
+from types import EllipsisType
+from typing import Any, Literal, NotRequired, TypedDict
 
-from py_ibkr import FlexError, FlexLockoutError, FlexRateLimitError
-
-from optjournal import __version__, install, journal, replay, updates
-from optjournal import earnings as earnings_mod
+from optjournal import cards, clock, config, install, journal, updates, watchlist
 from optjournal import settings as prefs
-from optjournal.ahead import WEEKS_SHOWN, refresh_calendar
-from optjournal.bars import fetch_watch_bars
-from optjournal.campaigns import open_underlyings, position_count
-from optjournal.clock import MARKET_TZ, parse_day
-from optjournal.costs import CostScope, build_costs
-from optjournal.db import (
-    CONFIRM_SOURCE,
-    DEFAULT_BROKER,
-    connect,
-    open_journal,
-)
-from optjournal.events import EventFetchError, EventRateLimited
-from optjournal.flex import (
-    FETCH_COOLDOWN_S,
-    TOKEN_MAX_LEN,
-    FetchCooldown,
-    TokenMissing,
-    TokenRejected,
-    TokenUnreadable,
-    cooldown_remaining,
-    last_fetch,
-    read_token,
-    write_token,
-)
-from optjournal.history import build_history
-from optjournal.ingest import DEFAULT_ASSET_FILTER
-from optjournal.iv import IvFetchError, IvRank, fetch_iv_rank
-from optjournal.iv import band as iv_band
+from optjournal.barplan import fetch_requests, fetch_watch_bars
+from optjournal.collection import reader_fix, set_up_then
+from optjournal.config import QUERY_ID_ENV, Home, RefusalKind, Refused, cannot_restart
+from optjournal.db import is_busy, open_journal, probe_accounts, write
+from optjournal.envelope import APP, HOST, PROBE_PATH, READY_LINE
+from optjournal.feeds import Feeds
+from optjournal.fills import JournalKey
 from optjournal.jobs import (
     FIRST_COLLECTION,
-    JOBS,
-    JobBusy,
-    Scheduler,
+    Job,
+    Role,
+    Runs,
     UnknownJob,
-    interrupted_runs,
-    record_manual_sync,
-    run_job,
+    cause_of,
+    job_by_name,
+    job_for,
 )
 from optjournal.jobs import (
     Context as JobContext,
 )
-from optjournal.locks import LockTimeout
-from optjournal.marketdata import BarFetchError, fetch_quote
-from optjournal.serialize import (
-    allocation_data,
-    broker_costs_data,
-    collection_status,
-    history_data,
-    jobs_data,
-    journal_cards,
-    journal_data,
-    journal_review,
-    journal_shown,
-    logbook_data,
-    market_data,
-    odte_context_data,
-    odte_scoring_data,
-    orders_data,
-    portfolio_data,
-    position_marks,
-    positions_data,
-    refresh_odte_bars,
-    statements_data,
-    watchlist_data,
+from optjournal.journal import EntryData
+from optjournal.keychain import (
+    KEYRING_CHECK_TIMEOUT_S,
+    KEYRING_SAVE_TIMEOUT_S,
+    keyring_account,
+    read_token,
+    write_token,
 )
-from optjournal.stats import (
-    EQUITY_CATEGORY,
-    EQUITY_TRADES,
-    annual_stats,
-    available_months,
-    campaigns_for,
-    cohort_data,
-    fx_quotes,
-    month_range,
-    month_stats,
-    monthly_stats,
-    odte_cohorts,
-    odte_scope,
-    scope_for,
-    stats_data,
-    strategy_ranking,
-)
-from optjournal.strategies import (
-    campaign_events,
-    fill_shapes,
-    position_groups,
-)
-from optjournal.sync import history_plan, newest_statement_end, sync_journal
-
-__all__ = ["build_state", "serve", "serve_ephemeral"]
+from optjournal.ledger import interrupted_runs, kept, land, run_by_id
+from optjournal.marketdata import context_requests
+from optjournal.odte import OdteContext, odte_context_data
+from optjournal.outcome import Cause, RunStatus, Tone, sentence, tone_of
+from optjournal.runner import JobBusy, declined, first_collection_wanted, run_job
+from optjournal.scheduler import STOP_WAIT_S, Scheduler
+from optjournal.scope import ALL_TIME
+from optjournal.state import Pulse, ServeConfig, State, build_state, pulse_state
+from optjournal.synthetic import DEMO_REFUSAL, is_demo
+from optjournal.watchlist import QuoteReply
 
 log = logging.getLogger(__name__)
 
-#: Only loopback. Checked rather than documented, because the cost of getting
-#: this wrong is publishing an unauthenticated brokerage dashboard onto a
-#: network.
-def _is_loopback(host: str) -> bool:
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return host == "localhost"
-
-
-#: A symbol is letters, digits, dot, dash -- enough for BRK.B and foreign
-#: listings, and not enough for a path or a quote. Not a ticker universe:
-#: see `_watchlist_write` on why this journal has no such list.
-_SYMBOL_OK = re.compile(r"^[A-Za-z0-9.\-]+$")
-
-
-def watch_symbol(text: str) -> str | None:
-    """`text` as the watchlist stores a symbol, or None when it is not one.
-
-    Stripped and upper-cased, then held to `_SYMBOL_OK` and 24 characters. The
-    endpoint and `optjournal watch` both ask this, so neither stores a symbol
-    the page's Remove would refuse.
-    """
-    symbol = text.strip().upper()
-    return symbol if len(symbol) <= 24 and _SYMBOL_OK.match(symbol) else None
-
-#: A Flex query id as Client Portal shows it: ASCII digits, and not many.
-#: Spelled `[0-9]` rather than `\d` or `str.isdigit()`, both of which also
-#: accept superscripts and other scripts' digits ("²³", "١٢٣") that IBKR can
-#: only refuse.
-_QUERY_ID_OK = re.compile(r"[0-9]{1,32}")
-
-#: How long `/api/settings/token` waits for the OS credential store before
-#: answering "unreadable". Not a guess: `keyring.get_password` was measured on
-#: this machine returning nothing at all within 10s while the keychain waited for
-#: an unlock, so the read needs a deadline or the request never replies. Long
-#: enough that a keychain which merely needs a moment still answers, short enough
-#: that a button does not look stuck.
-KEYRING_TIMEOUT_S = 4.0
-
-#: How large a journal entry POST may be. Eight times `_body`'s default, because
-#: eleven free-text fields -- two exit plans, two "why not", lessons, notes -- run
-#: past 8KB for a reader who writes properly, and this is the one endpoint where
-#: an over-long body must not be read as an empty one: `journal.save` deletes an
-#: entry emptied of every field. See `_journal_write`, which refuses rather than
-#: truncating.
+#: How large a journal entry POST may be. Eight times `Route`'s default, because
+#: its free-text fields -- two exit plans, two "why not", lessons, notes -- run
+#: past 8KB for a reader who writes properly.
 JOURNAL_BODY_LIMIT = 65536
 
-#: The dashboard's tiles, in default order -- a mirror of `TILES` in page.html,
-#: held here so `_settings_write` can refuse a key the page cannot render. Two
-#: copies of one list, pinned together by tests/test_web.py the way `sweep.TABS`
-#: is pinned to the page's `TABS`: the page needs the labels, the server needs
-#: the vocabulary, and neither can import the other.
-DASHBOARD_TILES = (
-    "net_pnl", "trades", "win_rate", "profit_factor",
-    "wins", "losses", "avg_win", "avg_loss",
-    "commissions", "avg_pnl", "gain", "open_premium",
-    "open_positions", "green_days", "red_days", "orders",
-    "best_strategy", "worst_strategy", "largest_win", "largest_loss",
-)
-#: The visible count must be a multiple of this, because `.stats` runs 4, 2 and 1
-#: columns and any other count leaves an empty cell. Mirrors `TILE_STEP` in the
-#: page, pinned by the same test.
-TILE_STEP = 4
-#: What the page shows when nothing is stored. A stored copy of it is stored as
-#: absence instead, so a later change to the default reaches every reader who
-#: never chose.
-TILE_DEFAULT = DASHBOARD_TILES[:12]
-
-
-def _tiles_problem(tiles: Any) -> str | None:
-    """Why a submitted tile list cannot be stored, or None when it can.
-
-    A reason rather than a bool, because the page shows the server's message
-    rather than guessing one -- the same arrangement as the query-id check. Every
-    rule is one the grid or the page depends on: a known key renders, a repeated
-    one would render twice, and a count off the step leaves a hole.
-    """
-    if not isinstance(tiles, list) or not all(isinstance(k, str) for k in tiles):
-        return "tiles must be a list of tile names"
-    unknown = sorted(set(tiles) - set(DASHBOARD_TILES))
-    if unknown:
-        return f"unknown tile(s): {', '.join(unknown)}"
-    if len(set(tiles)) != len(tiles):
-        return "a tile is listed twice"
-    if len(tiles) % TILE_STEP:
-        return (f"{len(tiles)} tiles leaves an empty cell in the grid; "
-                f"show a multiple of {TILE_STEP}")
-    return None
+#: How long a body answered unread (refused for its length, its route or its
+#: origin) is read and dropped once the answer is sent (`_Handler.finish`). A
+#: reply closed over unread bytes is reset, and a client still sending, as a
+#: browser posts a whole body before it reads, loses the answer to the reset.
+#: Bounded, so a client that never stops sending cannot keep the thread.
+DRAIN_S = 2.0
 
 #: The keys `/api/journal` reads for itself. Everything else in the body is a
 #: journal field, and `journal.FIELDS` is what judges it -- see `_journal_write`
 #: on why this endpoint must not do its own filtering.
-_JOURNAL_CONTROL = frozenset({"anchor", "broker", "account", "shows"})
-
-
-def _the_card(cards: list[Any], anchor: str, body: dict[str, Any], *,
-              after: str) -> tuple[Any, str | None]:
-    """The one current card `anchor` names, or None and why not, ending `after`.
-
-    An anchor is unique among the current cards (`campaigns.Campaign.anchor`),
-    so it names one card or none: none where the statements since the page
-    loaded regrouped the card it was drawn on. A `broker` or `account` the body
-    sends must be that card's, so a stale page cannot file writing under the
-    wrong account's row either.
-    """
-    cards = [c for c in cards if c.anchor == anchor and c.key is not None
-             and all(body.get(name) in (None, "", c.key[k])
-                     for name, k in (("broker", 0), ("account", 1)))]
-    if len(cards) == 1:
-        return cards[0], None
-    if not cards:
-        return None, (f"no current position is filed under {anchor}: a statement "
-                      f"since this page loaded has regrouped it. {after}")
-    return None, (f"{anchor} names {len(cards)} current positions, so there is no "
-                  f"telling which one this is about. {after}")
+_JOURNAL_CONTROL = frozenset({"anchor", "shows"})
 
 
 #: What a refused journal write tells the reader to do. Not to reload: the
@@ -288,223 +119,39 @@ def _the_card(cards: list[Any], anchor: str, body: dict[str, Any], *,
 _KEEP_TEXT = ("Copy what you typed before you reload the page, since reloading "
               "closes this editor. Nothing was saved.")
 
+_LINK_REMEDY: dict[RefusalKind, str] = {
+    "stale": " Reload the page and link again. Nothing was linked.",
+    "written": " Copy what you need into one and clear the other first. Nothing was linked.",
+}
 
-def _shows(body: dict[str, Any]) -> tuple[str, str, str] | None | str:
-    """The row the page says the card shows, None for none, or "bad" when
-    `shows` is not null or three strings."""
-    said = body.get("shows")
-    if said is None:
-        return None
-    if isinstance(said, list) and len(said) == 3 and all(isinstance(x, str) for x in said):
-        return (said[0], said[1], said[2])
-    return "bad"
-
-#: The watchlist columns a request may write, in the order the upsert names them.
-#: A tuple rather than "whatever keys the body has", because these names are
-#: interpolated into the SQL: what is writable is a decision of this module's, and
-#: the derived and fetched figures on that table's tab have no column to write.
-_WATCH_FIELDS = ("note", "earnings_on", "alert_above", "alert_below")
-
-
-#: How old a fetched earnings date may be before a refresh asks again. A day:
-#: a company confirming its date is a once-a-quarter event, and one request per
-#: symbol per day is what that is worth.
-EARNINGS_MAX_AGE_S = 20 * 3600
-
-
-def _refresh_earnings(conn: sqlite3.Connection, symbols: list[str], *,
-                      force: bool = False) -> int:
-    """Fetch the next earnings date for symbols whose stored one is stale.
-
-    Returns how many were asked, so the page knows whether its payload is now
-    stale. A symbol with no earnings (a fund) is an answer and is stored as
-    none, while a failed fetch keeps the stored date. Every asked symbol is
-    stamped, success or not, so a dead endpoint costs one request per symbol per
-    day rather than one per refresh.
-
-    EVERY FETCH FIRST, THEN EVERY WRITE in one short transaction. A fetch can
-    take up to `earnings._TIMEOUT_S`, and writing after each one held the
-    journal's write lock across the next, so a watchlist save made meanwhile
-    waited out the busy timeout and got a 503.
-    """
-    now = datetime.now(UTC)
-    stamp = now.isoformat(timespec="seconds")
-    due: list[str] = []
-    for symbol in symbols:
-        row = conn.execute(
-            "SELECT earnings_checked_at FROM watchlist WHERE symbol = ?", (symbol,)
-        ).fetchone()
-        if row is None:
-            continue
-        checked = row["earnings_checked_at"]
-        if not force and checked:
-            try:
-                age = (now - datetime.fromisoformat(checked)).total_seconds()
-            except ValueError:
-                age = EARNINGS_MAX_AGE_S
-            if age < EARNINGS_MAX_AGE_S:
-                continue
-        due.append(symbol)
-    found: dict[str, earnings_mod.Earnings | None] = {}
-    # Side by side: Nasdaq takes seconds a symbol, and the quotes wait on these.
-    with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
-        asked = {symbol: pool.submit(earnings_mod.fetch_earnings, symbol) for symbol in due}
-    for symbol in due:
-        try:
-            found[symbol] = asked[symbol].result()
-        except earnings_mod.EarningsFetchError as exc:
-            log.debug("earnings %s failed: %s", symbol, exc)
-    for symbol in due:
-        if symbol not in found:
-            conn.execute("UPDATE watchlist SET earnings_checked_at = ? WHERE symbol = ?",
-                         (stamp, symbol))
-            continue
-        answer = found[symbol]
-        conn.execute(
-            "UPDATE watchlist SET earnings_next = ?, earnings_confirmed = ?,"
-            " earnings_timing = ?, earnings_checked_at = ? WHERE symbol = ?",
-            (answer.day if answer else None,
-             (1 if answer.confirmed else 0) if answer else None,
-             answer.timing if answer else None,
-             stamp, symbol),
-        )
-    conn.commit()
-    return len(due)
-
-
-def _inverted_alert(conn: sqlite3.Connection, symbol: str,
-                    fields: dict[str, Any]) -> str | None:
-    """Why this alert pair can never be quiet, or None when it can.
-
-    Above 100 and below 900 is crossed at every price, so the bell would ring
-    for ever. Judged with the level already stored for a side the request does
-    not carry, because a request may set one side only. Clearing a side is
-    never refused, so an old inverted pair can always be undone.
-    """
-    stored = conn.execute(
-        "SELECT alert_above, alert_below FROM watchlist WHERE symbol = ?", (symbol,)
-    ).fetchone()
-    pair = []
-    for column in ("alert_above", "alert_below"):
-        value = fields[column] if column in fields else (
-            stored[column] if stored else None)
-        try:
-            pair.append(float(value) if value is not None else None)
-        except (TypeError, ValueError):
-            pair.append(None)
-    above, below = pair
-    if above is None or below is None or above > below:
-        return None
-    return (f"an alert above {above:g} and below {below:g} is crossed at every "
-            f"price: the level above has to be higher than the level below.")
-
-
-#: How long a fetched IV rank is reused. CBOE's quotes are delayed and its
-#: trailing-year bounds move once a day.
-IV_RANK_MAX_AGE_S = 15 * 60
-
-#: Requests in flight at once on /api/quotes. Measured live on 2026-10-16, eight
-#: answered eleven symbols in 1.9 s where one after another took 11.8 s.
-QUOTE_WORKERS = 8
-
-
-def _iv_ranks(symbols: list[str], *, held: dict[str, tuple[float, IvRank | None]],
-              pool: ThreadPoolExecutor) -> dict[str, Any]:
-    """CBOE's IV rank per symbol, and the two absences told apart.
-
-    THREE OUTCOMES, not two, which is the whole reason this is a function rather
-    than a comprehension. A symbol can rank; or CBOE can decline to carry it, which
-    is an ANSWER and belongs in `unranked`; or the request can fail, which is a
-    FAILURE and belongs in `ranks_failed`. Collapsing the last two would let a
-    server having a bad minute render as "this symbol has no options", which is a
-    false statement about the reader's own watchlist. `iv.fetch_iv_rank` draws the
-    same line one level down: None for a 403, raise for anything else.
-
-    One dead symbol does not blank the others, matching `_quotes` above: the loop
-    keeps going and the failure is named in the reply.
-
-    `band` is computed HERE rather than in the page, so the cut point that the two
-    filter chips are worded from lives once, in `iv.py`, beside the comment that
-    says it is the reader's chosen line and not tastytrade's.
-
-    An answer, a rank or "not carried", is kept in `held` for `IV_RANK_MAX_AGE_S`
-    with the monotonic time it was fetched; a failure is not kept, so the next
-    refresh asks again.
-    """
-    def ask(symbol: str) -> IvRank | None:
-        kept = held.get(symbol)
-        if kept is not None and time.monotonic() - kept[0] < IV_RANK_MAX_AGE_S:
-            return kept[1]
-        got = fetch_iv_rank(symbol)
-        held[symbol] = (time.monotonic(), got)
-        return got
-
-    asked = {symbol: pool.submit(ask, symbol) for symbol in symbols}
-    ranks: dict[str, Any] = {}
-    unranked: list[str] = []
-    ranks_failed: list[str] = []
-    for symbol in symbols:
-        try:
-            got = asked[symbol].result()
-        except IvFetchError as exc:
-            log.debug("iv rank %s failed: %s", symbol, exc)
-            ranks_failed.append(symbol)
-            continue
-        if got is None:
-            unranked.append(symbol)
-            continue
-        ranks[symbol] = {
-            "rank": got.rank,
-            "iv30": got.iv30,
-            #: The bounds travel WITH the rank. The same 76.7 inside a two-point
-            #: year is a different fact from one inside a seventy-point year, and
-            #: without them on screen the figure cannot be reproduced or doubted.
-            "low": got.low,
-            "high": got.high,
-            "band": iv_band(got.rank),
-            #: CBOE's own stamp, not the moment of the fetch: outside market hours
-            #: this endpoint keeps serving the last session's reading.
-            "as_of": got.as_of,
-        }
-    return {"ranks": ranks, "unranked": unranked, "ranks_failed": ranks_failed}
 
 
 def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
     """Whether a POST's `Origin` is THIS server, port included.
 
-    Binding loopback keeps the journal off the NETWORK. It does nothing about
-    your own browser, which will POST here on behalf of any page you have open --
-    and these writes are not idempotent reads. `/api/sync` spends an IBKR request
-    against a lockout budget, so an unguarded endpoint means a page in another tab
-    can push you toward a lockout while the journal runs. Confirmed, not
-    theorised: a POST carrying `Origin: https://evil.example` ran a real sync and
-    moved `last_fetch`.
-
-    THE PORT IS PART OF THE ORIGIN, and leaving it out was a real hole in the
-    first version of this function -- caught by a browser test, not by reasoning.
-    Checking only that the hostname was loopback let a page served by ANY local
-    process through: an attacker page on `http://127.0.0.1:8799` POSTed to the
-    journal on 8792 and got past the guard. Anything that can serve one file on a
-    high port -- a dev server, a `python -m http.server` in a downloads folder,
-    another tool's UI -- could then spend the request budget. Same-origin means
-    scheme, host AND port; two ports on one machine are two origins, which is
-    exactly what the browser's own rules say.
+    THE PORT IS PART OF THE ORIGIN. Checking only that the hostname is loopback
+    would let a page served by ANY local process through: an attacker page on
+    `http://127.0.0.1:8799` could POST to the journal on 8765. Anything that can
+    serve one file on a high port -- a dev server, a `python -m http.server` in a
+    downloads folder, another tool's UI -- could then spend the request budget.
+    Same-origin means scheme, host AND port; two ports on one machine are two
+    origins, which is exactly what the browser's own rules say.
 
     `None` is allowed, and that is the load-bearing decision. A browser ALWAYS
     sends `Origin` on a fetch POST -- verified in a real browser against a probe
     server, which reported `Origin: http://127.0.0.1:<port>` plus
     `Sec-Fetch-Site: same-origin` -- so a missing header means the caller is not a
-    browser. curl and a future CLI are not the threat model; a page in a tab is.
+    browser. curl and urllib are not the threat model; a page in a tab is.
     Refusing `None` would break the former and stop nothing.
 
     THE BOUND ADDRESS OR `localhost`, and nothing else on loopback. A journal
     served on `127.0.0.1` accepts its own page loaded as `localhost`, the same
-    server under the name a reader may type. It no longer accepts any loopback
-    host, which it used to: the listener is IPv4 on one address, so a page from
-    `http://[::1]:8765` or `http://127.0.0.2:8765` came from a DIFFERENT process
-    that bound the same port number on another address, which is the same hole
-    the port check above closed. Compared as exact strings, so
-    `http://127.0.0.1.evil.com` and a trailing path both fail.
+    server under the name a reader may type. Not any loopback host: the listener
+    is IPv4 on one address, so a page from `http://[::1]:8765` or
+    `http://127.0.0.2:8765` comes from a DIFFERENT process that bound the same
+    port number on another address, which is the same hole the port check
+    closes. Compared as exact strings, so `http://127.0.0.1.evil.com` and a
+    trailing path both fail.
     """
     if origin is None:
         return True
@@ -513,8 +160,7 @@ def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
     }
 
 
-#: The names a client may put in `Host` for this server, beside the bound
-#: address itself: every spelling of loopback a reader or a tool could type.
+#: The loopback names a client may put in `Host` besides the bound address.
 _HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
 
 
@@ -522,10 +168,10 @@ def _authorities(host: str, port: int, *names: str) -> set[str]:
     """`name:port` for the bound host and each of `names`, lower-cased.
 
     The bare name is included only on port 80, the one port a browser leaves
-    out of a URL's authority.
+    out of a URL's authority. The bound host is an IPv4 address (`_Server`), so it
+    needs no brackets.
     """
-    bound = f"[{host}]" if ":" in host else host
-    every = {bound.lower(), *names}
+    every = {host.lower(), *names}
     return {f"{name}:{port}" for name in every} | (every if port == 80 else set())
 
 
@@ -536,10 +182,9 @@ def _host_is_self(header: str | None, *, host: str, port: int) -> bool:
     that name at 127.0.0.1 once it has loaded, and its script then fetches
     `http://attacker.example:8765/api/state`: to the browser that is the page's
     own origin, so the Origin guard never sees it and the reply, the whole
-    account, is readable. Measured before the fix: 200 and 231 KB. The one
-    thing such a request cannot fake is `Host`, which names the attacker's
-    domain, so every route, GET or POST, refuses a Host that is not this
-    server's address or a loopback name on the bound port.
+    account, is readable. The one thing such a request cannot fake is `Host`,
+    which names the attacker's domain, so every route, GET or POST, refuses a
+    Host that is not this server's address or a loopback name on the bound port.
 
     A missing header is refused too. Unlike `Origin`, every client sends
     `Host` (HTTP/1.1 requires it, and urllib and curl always do), so its absence
@@ -550,686 +195,966 @@ def _host_is_self(header: str | None, *, host: str, port: int) -> bool:
     return header.strip().lower() in _authorities(host, port, *_HOST_NAMES)
 
 
-def _is_busy(exc: sqlite3.OperationalError) -> bool:
-    """Whether SQLite raised because another connection holds the journal.
+def _database_refusal(exc: sqlite3.OperationalError, verb: str,
+                      path: str) -> tuple[int, Refusal]:
+    """What a route whose journal raised answers.
 
-    By the primary result code (the low byte of the extended one), because the
-    wording is SQLite's to change, and BUSY and LOCKED are its only two
-    "someone else has it" answers.
+    A journal another writer holds raises after one `BUSY_TIMEOUT_MS`, and
+    `_failed`'s 500 would name neither the cause nor the fact that waiting
+    fixes it. Answered around every route's call, for the same reason as the
+    `Origin` check: every endpoint added later inherits it instead of
+    remembering.
+
+    Only a busy journal is "locked, try again". A read-only file, a full disk or
+    a damaged database will not change by waiting, so the reply carries SQLite's
+    own words instead.
     """
-    code = getattr(exc, "sqlite_errorcode", None)
-    return code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY,
-                                                  sqlite3.SQLITE_LOCKED)
+    if is_busy(exc):
+        log.warning("%s %s hit a locked database: %s", verb, path, exc)
+        return refuse("locked", "the journal is locked by another writer; try "
+                                "again in a moment.")
+    log.warning("%s %s hit a database error: %s", verb, path, exc)
+    done = "written" if verb == "POST" else "read"
+    return refuse("database", f"the journal could not be {done}: {exc}")
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+def _not_served(path: str) -> tuple[int, Refusal]:
+    return refuse("missing", f"nothing is served at {path}")
 
 
-#: What the Costs tab selects when the reader has not chosen. The journal's own
-#: category, so the tab opens agreeing with every other tab rather than jumping to
-#: an account-wide figure four times larger. Widening is one click, and the
-#: unattributable fees are on screen at every scope, so nothing is hidden by it.
-DEFAULT_COST_SCOPE = ("OPT",)
+#: A JSON reply: the HTTP status and the body, a TypedDict of the route's.
+Reply = tuple[int, Mapping[str, object]]
 
-#: The Costs selector's fourth option. Not an asset category -- it is a subset of
-#: options, classified per round trip -- so it resolves to fills rather than to a
-#: `WHERE` on a column. Named here because the page, the query parameter and this
-#: resolution must share one spelling.
-ODTE_SELECTION = "0DTE"
+#: The kinds this server answers a failure with besides a refusal's
+#: (`config.RefusalKind`), which the page tells failures apart by.
+Kind = Literal[
+    "action", "busy", "database", "download", "empty", "id", "internal",
+    "locked", "malformed", "missing", "origin", "too-long", "unknown", "unreadable",
+]
 
 
-def _broker_costs(
-    conn: sqlite3.Connection,
-    *,
-    selection: list[str] | None,
-    report: Any,
-    asset_category: str,
-) -> dict[str, Any]:
-    """The Costs tab's payload for one reader selection.
+class Refusal(TypedDict):
+    """The one shape every refusal and failure is answered in: `ok` false, the
+    `kind` the page tells it by and the `message` it shows the reader."""
 
-    Translates the wire vocabulary (a repeated `?cost=` parameter, four peer
-    options) into the two independent narrowings `CostScope` models: asset
-    categories, and an explicit fill set for 0DTE. They are different kinds of
-    thing -- 0DTE is a subset of options rather than a sibling of them -- and
-    this is the seam where that is reconciled, so neither the page nor the cost
-    engine has to know both vocabularies.
-
-    Selecting 0DTE alone means the 0DTE options, so the options category is
-    implied: a fill set with no category would also admit a stock fill that
-    happened to share an id, and asking for a subset of options is asking about
-    options.
-    """
-    chosen = [str(c).upper() for c in (selection or ()) if str(c).strip()]
-    if not chosen:
-        chosen = list(DEFAULT_COST_SCOPE)
-    wants_odte = ODTE_SELECTION in chosen
-    categories = [c for c in chosen if c != ODTE_SELECTION]
-    fill_ids = None
-    if wants_odte:
-        # Resolved by the episode layer, which owns the definition -- entry date
-        # against expiry, per round trip. Recomputing it here would give the page
-        # a second answer to the same question.
-        fill_ids = odte_scope(
-            conn, asset_category=asset_category, report=report
-        ).trade_ids or frozenset()
-        if not categories:
-            categories = [asset_category]
-    scope = CostScope.of(
-        categories,
-        fill_ids=fill_ids,
-        subset=ODTE_SELECTION if wants_odte else "",
-    )
-    return broker_costs_data(
-        build_costs(conn, scope=scope)
-    )
+    ok: Literal[False]
+    kind: Kind | RefusalKind
+    message: str
 
 
-def build_state(
-    *,
-    db_path: Path,
-    archive_dir: Path,
-    query_id: str | None,
-    asset_category: str = "OPT",
-    month: str | None = None,
-    trade_type: str | None = None,
-    cost_scope: list[str] | None = None,
-    query_id_source: str | None = None,
-    demo: bool = False,
-    scheduled: bool = True,
-) -> dict[str, Any]:
-    """Everything the page renders, in one JSON-safe payload.
+class BusyRefusal(Refusal):
+    """A run asked for while one of its job is in flight: the run to follow, in
+    the tone a busy run reads in."""
 
-    `query_id` is the id in force and `query_id_source` which step of
-    `settings.query_id`'s precedence supplied it (`settings.query_id_source`).
-    A caller that passes an id without a source resolved it itself, which by
-    that precedence is an argument, so the source defaults to "override".
-    `demo` blanks the confirm query id the same way the handler blanks the
-    statement's: the demo journal shows no real id and fetches with none.
-    `scheduled` is whether this server runs a scheduler, so a journal a
-    scheduler once fed, served with `--no-scheduler`, does not read "stalled".
-
-    Opens its own connection: sqlite3 objects cannot cross threads and the
-    server is threaded, so a shared handle would fail intermittently under the
-    one condition nobody tests for.
-
-    `trade_type` drives the Trade Types control for the four views that carry
-    the filter bar -- Dashboard, Calendar, Trades and Journal. Two kinds of selection
-    hide behind one control: "odte" is a fill-level *scope* within options,
-    while "equities" switches the *category* the summations run over, because
-    stocks are not a subset of options trades. Either way it deliberately
-    reaches no further: Positions, Costs, Annual and 0DTE render no filter
-    bar, so they stay pinned to the journal's home category. The invariant is
-    that a tab's figures change only in response to a control that tab
-    displays.
-    """
-    with open_journal(db_path) as conn:
-        # RESOLVE ABANDONED RUNS FIRST, before anything reads `job_runs`.
-        #
-        # On page load rather than from a scheduled job: a watchdog that is itself
-        # scheduled stops when the scheduler does.
-        #
-        # The KERNEL answers it -- a `running` row whose per-job file lock can be
-        # acquired has no live holder, because OS locks release on process death
-        # including SIGKILL. No PID, no staleness threshold, and correct across
-        # laptop sleep, where every wall-clock rule is wrong (44.6 hours of sleep
-        # measured as excluded from `monotonic` on this machine). Four
-        # sub-millisecond `LOCK_NB` attempts in the common case, and zero when no
-        # row says `running`.
-        interrupted_runs(conn, archive_dir=archive_dir)
-        # BEFORE anything is read: a run finishing mid-build then leaves an old
-        # stamp over new figures, and the next pulse reloads once more for
-        # nothing. Read after, it would leave a new stamp over old figures, and
-        # the page would never reload for that run at all.
-        stamp = data_stamp(conn)
-        plan = history_plan(conn, archive_dir)
-        # One history pass over the home category, reused by the scope, the
-        # cohorts and every period row below.
-        report = build_history(conn, asset_category=asset_category)
-        if (trade_type or "").lower() == EQUITY_TRADES.key:
-            view_category = EQUITY_CATEGORY
-            view_report = build_history(conn, asset_category=view_category)
-            scope = EQUITY_TRADES
-        else:
-            view_category = asset_category
-            view_report = report
-            scope = scope_for(conn, trade_type, asset_category=view_category,
-                              report=view_report)
-        months = available_months(conn, view_category, scope)
-        browsable = month_range(conn)
-        # Any month in the account's lifetime is selectable, not just months
-        # this scope has fills in. The previous rule (`month in months`) made a
-        # month with no option fills silently fall back to the all-time view --
-        # the reader picked May, every figure stayed identical, and nothing on
-        # the page said why. An empty month now shows an honest zero month.
-        # Months outside the account's lifetime still heal to all-time, so a
-        # hand-edited `#month=1999-01` cannot render a calendar of nothing.
-        # `current` is the page's default: the month today falls in, which is
-        # what the reference app opens on. Resolved here because only the server
-        # knows the range. An absent month stays all-time, so the CLI and every
-        # existing caller keep the reading they had.
-        if month == "current":
-            month = browsable[0] if browsable else None
-        selected = month if month in browsable else None
-        # Fill counts per category, so the page can derive which Trade Types
-        # buttons are offerable instead of asserting it in markup.
-        asset_counts = {
-            str(r["asset_category"]): r["n"]
-            for r in conn.execute(
-                "SELECT asset_category, COUNT(*) AS n FROM trades"
-                " GROUP BY asset_category"
-            )
-        }
-        # One fetch, three lenses: `orders`, `strategies` and `lifecycles`
-        # all present the same rows, and neither grouping layer mutates
-        # what it receives (pinned in test_strategies), so fetching per
-        # consumer was three times the queries buying nothing.
-        orders = orders_data(conn, scope.order_ids, view_category)
-        # The campaign linkage, built ONCE per report and handed to everything
-        # that draws a position: the lifecycle cards and the open-position
-        # headline. Indexed against `report.episodes` verbatim, never a
-        # reordering of it: a campaign holds positions into that exact list.
-        view_episodes = view_report.episodes
-        view_campaigns = campaigns_for(conn, view_category, view_episodes)
-        # The home category, all time, unfiltered: the Annual table's total row
-        # and the history's scoreboard.
-        whole = month_stats(conn, None, asset_category=asset_category, report=report)
-        state: dict[str, Any] = {
-            "version": __version__,
-            # The code on disk is newer than the code this process runs, so every
-            # figure below may come from the old version. See `_CODE_MTIME`.
-            "restart_needed": _code_mtime() > _CODE_MTIME,
-            "generated_at": _now(),
-            # What `/api/pulse` is compared against: see `data_stamp`.
-            "stamp": stamp,
-            # Developer-only surfaces on? Resolved per request from the env var or
-            # the stored flag (`settings.dev`), never from anything the browser
-            # sent -- so a page in another tab cannot turn it on over this
-            # unauthenticated server. Off for every friend who never set it.
-            "dev": prefs.dev(),
-            # The demo journal never reaches IBKR, and the server refuses a sync or
-            # a request-spending job under it; the page reads this to disable
-            # those controls rather than offer a click the server will refuse.
-            "demo": demo,
-            "asset_category": asset_category,
-            "asset_counts": asset_counts,
-            "db": str(db_path),
-            "archive": str(archive_dir),
-            "months": months,
-            "month_range": browsable,
-            "selected_month": selected,
-            "trade_type": scope.key,
-            "trade_type_label": scope.label,
-            "stats": stats_data(
-                month_stats(conn, selected, asset_category=view_category,
-                            scope=scope, report=view_report)
-            ),
-            "positions": positions_data(conn),
-            "allocation": allocation_data(conn),
-            # Net liquidation over time against the money put in, for the
-            # Portfolio tab. All-time and unfiltered like `allocation`: an
-            # account's value is not something a trade-type filter narrows.
-            "portfolio": portfolio_data(conn),
-            "orders": orders,
-            # The same orders folded into the strategies they were placed
-            # as (a strangle sold as two same-second orders is one group), and
-            # never across two campaigns, so two positions expiring together
-            # are not labelled one strategy.
-            "strategies": campaign_events(orders, view_campaigns),
-            # ... and further linked into position lifecycles: the open and
-            # the close of one position share an episode, so they are one
-            # card. The union is `campaigns.link`'s, shared with the
-            # open-position count.
-            "lifecycles": position_groups(
-                orders,
-                episodes=view_episodes,
-                campaign_list=view_campaigns,
-                marks=position_marks(conn, view_category),
-            ),
-            "history": history_data(report, whole),
-            "statements": statements_data(archive_dir, conn),
-            # Read-only: a page load never fetches the calendar. The daily
-            # `market` job does (and Refresh, by hand), because the feed rate
-            # limits (429 with a retry-after) and a tab reload is not a reason to
-            # spend a request against it.
-            "market": [market_data(conn, now=datetime.now(UTC), week=week)
-                       for week in range(WEEKS_SHOWN)],
-            # Prices and realised vol from bars already stored, so this
-            # spends nothing. The daily `bars_daily` job is what fills them in.
-            "watchlist": watchlist_data(conn),
-            # What the scheduler has done, and whether it is running at all.
-            # Read-only here: the runner writes, the page renders.
-            "scheduler": _with_request_counts(
-                jobs_data(conn, now=datetime.now(UTC)), plan),
-            # The requests a history import would make now, newest first, so the
-            # Advanced panel can say how many before anyone presses it.
-            "history_plan": [{"from": fd, "to": td} for fd, td in plan],
-            # The header's dateline. Deliberately outside `stats`:
-            # how long the log has been kept is a fact about the JOURNAL, not
-            # about a selected month or a trade-type scope, and a header figure
-            # that moved with a filter the header does not display is the same
-            # defect the Annual total was fixed for.
-            "logbook": logbook_data(conn, today=date.today()),
-            # What the reader wrote, by decision anchor. The whole map in one
-            # payload because the Trades tab asks "was this written up" per card,
-            # and the only table here that a re-ingest cannot rebuild is the one
-            # worth reading in a single query.
-            "journal": journal_data(conn),
-        }
-        # How many POSITIONS the open contracts form, which needs the campaign
-        # grouping and so cannot be computed inside month_stats. Period-invariant:
-        # the open book is the open book whatever month is selected.
-        state["stats"]["open_positions"] = position_count(
-            view_campaigns, view_episodes, in_scope=scope.has_episode,
-        )
-        # The header's open book, over the HOME category's campaigns whatever the
-        # trade type, because the dateline is a fact about the journal and shows on
-        # tabs the trade type does not reach. Only Equities builds other ones.
-        state["logbook"]["carrying"] = open_underlyings(
-            view_campaigns if view_category == asset_category
-            else campaigns_for(conn, asset_category, report.episodes),
-            report.episodes)
-        # The strategy ranking, for the same reason as open_positions: a close is
-        # ranked under its card's opening shape, and the cards are built here
-        # rather than inside month_stats. Unlike open_positions it IS
-        # period-bound, so it ranks the selected period, over the scope the
-        # tiles beside it count.
-        shapes = fill_shapes(state["lifecycles"], view_campaigns, view_episodes)
-        ranking = strategy_ranking(conn, selected, shapes=shapes,
-                                   asset_category=view_category, scope=scope)
-        state["stats"]["best_strategy"] = ranking["best"]
-        state["stats"]["worst_strategy"] = ranking["worst"]
-        # Over the same cards the Trades tab draws, so the review and the cards
-        # are one reading of one scope.
-        state["journal"]["review"] = journal_review(
-            state["lifecycles"], state["journal"]["entries"])
-        # Annual is all-time by construction and ignores both filters. The month
-        # selector because a year-by-year table filtered to one month would have
-        # a single row -- and the trade-type scope because this tab renders no
-        # filter bar. A tab whose numbers move with a control it does not display
-        # gives the reader nothing to explain the change with, which is the same
-        # failure as a total that silently spans a wider scope than its label.
-        state["annual"] = [
-            stats_data(s) for s in annual_stats(
-                conn, asset_category=asset_category,
-                report=report,
-            )
-        ]
-        state["monthly"] = [
-            stats_data(s) for s in monthly_stats(
-                conn, asset_category=asset_category,
-                report=report,
-            )
-        ]
-        # The Annual table's total row. Deliberately not `stats` at All time, which
-        # is the Dashboard's figure and therefore scoped: under an active filter the
-        # year rows stayed whole while that total shrank, so the table stopped
-        # adding up -- destroying the one reconciliation it exists to show.
-        state["annual_total"] = stats_data(whole)
-        # Cohorts are the whole book by definition -- they exist to compare the
-        # 0DTE subset against everything else, so scoping them to 0DTE would
-        # leave nothing on the other side of the comparison.
-        odte, rest = odte_cohorts(conn, asset_category=asset_category, report=report)
-        # Inside the connection block, unlike where it is ASSIGNED below: the
-        # journal closes before the settings and sync blocks are built, and reading
-        # a closed connection there raised `Cannot operate on a closed database`
-        # across 24 tests at once. Computed here, attached there, so the payload's
-        # reading order still matches how a reader thinks about it.
-        provisional = _provisional(conn)
-        statements_end = newest_statement_end(conn)   # for `collection`, likewise
-        state["odte"] = {
-            "cohort": cohort_data(odte),
-            "rest": cohort_data(rest),
-            # Whether the filter is offerable at all, derived rather than
-            # asserted in the page.
-            "selectable": odte.total_trades > 0,
-            # The pre-open planner: the day's expected range from the S&P close
-            # and the VIX, both read from stored bars. None until a `bars` fetch
-            # has landed them, and the page draws that absence as "run bars"
-            # rather than an empty gauge -- it is context on top of the cohort
-            # comparison, not a reason to blank the tab.
-            "context": odte_context_data(conn, now=datetime.now(UTC)),
-            # The settled sessions behind that planner, so the rails can be SCORED
-            # rather than only drawn: one row per closed session carrying the close
-            # a band was drawn from, the VIX it was drawn at, and what the index
-            # actually did. `static/zdte.railScores` turns it into hit rates, from
-            # the same rails the ladder uses -- no level is stored on either side.
-            # Empty until two sessions of bars have landed, which the page renders
-            # the same way it renders the absent planner.
-            "history": odte_scoring_data(conn),
-        }
-        state["fx"] = {"base": report.base_currency,
-                       "quotes": fx_quotes(conn, report.base_currency)}
-        replay.attach(conn, state)
-        state["broker_costs"] = _broker_costs(
-            conn,
-            selection=cost_scope,
-            report=report,
-            asset_category=asset_category,
-        )
-
-    # WHERE the effective id came from, so the settings page can offer to edit it
-    # only when editing would actually take effect. A `--query-id` flag or an
-    # exported variable outranks the stored setting (see `settings.query_id`), and
-    # a form that saved into a value something else overrides is a form that lies
-    # about having worked.
-    state["settings"] = {
-        "query_id": query_id,
-        "query_id_source": (query_id_source
-                            or ("override" if query_id else "unset")),
-        # The intraday query. No `_source` twin: it has no `--confirm-query-id`
-        # flag, so the stored value is the only thing that can be in force and a
-        # form offering to edit it can never be lying about taking effect.
-        "confirm_query_id": None if demo else prefs.confirm_query_id(),
-        # The reader's dashboard tiles, or null for the default arrangement.
-        "tiles": prefs.tiles(),
-        # Deliberately NOT a keyring lookup. `flex.read_token` reaches the OS
-        # credential store, which has been measured at 8.2s on this machine when
-        # the keychain needs unlocking -- once per page load, on every tab. The
-        # page asks `GET /api/settings/token` from a button instead, so the cost
-        # is paid by someone who wants the answer.
-        "token": None,
-    }
-    # WHAT IN THIS PAYLOAD IS NOT SETTLED YET.
-    #
-    # Same-session fills reach the journal through the Trade Confirmation query,
-    # which carries no realised P&L and no FX rate -- so their base-currency
-    # figures are converted at a live rate and every headline that sums them
-    # contains an estimate. `docs/design-notes.md` otherwise forbids a modelled
-    # number reaching a headline card; this is the one sanctioned exception, and
-    # the price of it is that the page must SAY SO. Hence a payload block rather
-    # than a detail buried in a row: the caption needs one number to decide
-    # whether to warn at all.
-    state["provisional"] = provisional
-    # What the launcher and the updater need the page to know. `previous` is
-    # empty unless this journal is: see `install.previous_journals`.
-    supervised = bool(os.environ.get("OPTJOURNAL_SUPERVISED"))
-    state["install"] = {
-        "home": str(db_path.parent),
-        "supervised": supervised,
-        # The same answer under a key only a server with `/api/restart` sends,
-        # so a page in front of an older one shows the restart banner's text alone.
-        "restartable": supervised,
-        "previous": [str(p) for p in install.previous_journals(db_path.parent)],
-    }
-    state["sync"] = {
-        "query_id": query_id,
-        "configured": bool(query_id),
-        "last_fetch": last_fetch(archive_dir, query_id) if query_id else None,
-        "cooldown_s": FETCH_COOLDOWN_S,
-        "cooldown_remaining_s": (
-            cooldown_remaining(archive_dir, query_id) if query_id else 0
-        ),
-    }
-    # The header's one answer to "is this journal being fed", which replaced the
-    # Dashboard's Collection card: see `collection_status`.
-    state["collection"] = _collection(state["scheduler"], statements_end,
-                                      query_id=query_id, demo=demo, scheduled=scheduled)
-    return state
+    tone: Tone | None
+    run_id: int | None
 
 
-def _collection(scheduler: dict[str, Any], newest: date | None, *, query_id: str | None,
-                demo: bool, scheduled: bool) -> dict[str, Any]:
-    """`collection_status` as both `/api/state` and `/api/pulse` call it."""
-    return collection_status(scheduler, configured=bool(query_id), demo=demo,
-                             newest=newest, today=datetime.now(MARKET_TZ).date(),
-                             scheduled=scheduled)
+#: The one HTTP status each kind of refusal or failure answers with, whichever
+#: route meets it.
+_STATUS: dict[Kind | RefusalKind, int] = {
+    "action": 400, "busy": 409, "database": 500, "download": 502,
+    "empty": 400, "id": 400, "internal": 500, "locked": 503, "malformed": 400,
+    "missing": 404, "origin": 403, "too-long": 413, "unknown": 400,
+    # A keyring that did not answer: the route answered, and read nothing.
+    "unreadable": 200,
+    "alert": 400, "confirm_query_id": 400, "current": 409, "date": 400, "demo": 400,
+    "host": 403, "journal": 400, "keyring": 503, "link": 400, "newer": 500,
+    "older": 500, "period": 400, "query_id": 400, "refused": 409, "relocate": 400, "settings": 409,
+    "stale": 409, "stopping": 503, "symbol": 400, "tiles": 400, "token": 400, "written": 409,
+}
 
 
-def data_stamp(conn: sqlite3.Connection) -> str:
-    """What moves when something the page shows changed outside the page: the
-    newest run that wrote anything. Every way data arrives records one (the
-    scheduler, Sync, the CLI), and `ok` is the status that means it wrote:
-    `nothing` changed nothing, so it reloads nothing.
-
-    Never the heartbeat, which moves every minute and would reload an idle page
-    with it. A journal entry or a watchlist edit is made BY the page, which
-    reloads after its own writes.
-    """
-    row = conn.execute("SELECT MAX(id) FROM job_runs WHERE status = 'ok'").fetchone()
-    return str(row[0] or 0)
+def refuse(kind: Kind | RefusalKind, message: str) -> tuple[int, Refusal]:
+    """A refusal or failure (`Refusal`) with its kind's one status, its message
+    a sentence (`sentence`) whatever error it repeats."""
+    return _STATUS[kind], {"ok": False, "kind": kind, "message": sentence(message)}
 
 
-def pulse_state(*, db_path: Path, archive_dir: Path, query_id: str | None, demo: bool,
-                scheduled: bool) -> dict[str, Any]:
-    """What an open page checks every minute (`GET /api/pulse`): `stamp`, to
-    reload when the data moved, and `collection`, which moves with the clock
-    alone (a sync failing overnight, a scheduler that stopped) and is cheap.
+class Replies:
+    """The requests a server is answering, which its stop waits for once it no
+    longer listens (`serve`): a handler thread is a daemon, so a reply still
+    being written when the process exits is lost, a run's reply after the run's
+    own end among them."""
 
-    A full `/api/state` every minute would cost the whole payload and a redraw
-    for the few times a day anything changes.
-    """
-    with open_journal(db_path) as conn:
-        # As `build_state` does, so a run whose process died reads as such here
-        # too, rather than as `running` until the next full load.
-        interrupted_runs(conn, archive_dir=archive_dir)
-        stamp = data_stamp(conn)
-        scheduler = jobs_data(conn, now=datetime.now(UTC))
-        newest = newest_statement_end(conn)
-    return {"stamp": stamp, "collection": _collection(
-        scheduler, newest, query_id=query_id, demo=demo, scheduled=scheduled)}
+    def __init__(self) -> None:
+        self._open = 0
+        self._sent = threading.Condition()
 
-
-def _with_request_counts(
-    scheduler: dict[str, Any], plan: list[tuple[str, str]],
-) -> dict[str, Any]:
-    """Stamp each job row with the IBKR requests one run of it would spend.
-
-    `spends_request` says WHETHER; the confirm dialogue also has to say HOW MANY,
-    and for `history` that is the plan's length, which only this layer can see
-    (it needs the archive as well as the database). One count per spending run
-    for the rest.
-    """
-    for row in scheduler.get("jobs", []):
-        row["requests"] = (len(plan) if row["job"] == "history"
-                           else int(bool(row.get("spends_request"))))
-    return scheduler
-
-
-def _provisional(conn: sqlite3.Connection) -> dict[str, Any]:
-    """How much of this journal is same-session rather than settled.
-
-    Three counts, because they answer different questions. `fills` is how many
-    rows carry an ESTIMATED FX rate, which is what makes a base-currency total
-    approximate. `unsettled` is how many came from a Trade Confirmation at all,
-    estimated rate or not, because their P&L is the journal's FIFO estimate until
-    the statement lands. `unpriced` is the closes among them that estimate could
-    not price, which have no realised P&L at all yet.
-
-    Whole-journal rather than scoped to the current filter. A caption that appeared
-    and vanished as the reader changed month would be read as a glitch, and the
-    claim being made is about the DATA, not about the selection.
-    """
-    row = conn.execute(
-        "SELECT"
-        " COALESCE(SUM(fx_rate_estimated), 0)                        AS fills,"
-        " COALESCE(SUM(source_kind = ?), 0)                          AS unsettled,"
-        " COALESCE(SUM(source_kind = ? AND open_close LIKE '%C%'"
-        "              AND fifo_pnl_realized IS NULL), 0)            AS unpriced,"
-        " MAX(trade_date)                                            AS newest"
-        " FROM trades WHERE source_kind = ? OR fx_rate_estimated = 1",
-        (CONFIRM_SOURCE, CONFIRM_SOURCE, CONFIRM_SOURCE),
-    ).fetchone()
-    return {
-        "fills": int(row["fills"] or 0) if row else 0,
-        "unsettled": int(row["unsettled"] or 0) if row else 0,
-        "unpriced": int(row["unpriced"] or 0) if row else 0,
-        "newest": str(row["newest"]) if row and row["newest"] else None,
-    }
-
-
-def _do_sync(
-    *, db_path: Path, archive_dir: Path, query_id: str, assets: tuple[str, ...]
-) -> dict[str, Any]:
-    """The `POST /api/sync` reply: `sync_journal` plus this endpoint's own shapes.
-
-    Thin by design. The `except` clauses are the whole reason it exists: the
-    page needs `retry_after_s` as a number to render a countdown, and a cooldown
-    is not an error the way a missing token is. `sync_journal` raises so that each
-    caller can make that distinction in its own vocabulary.
-
-    EVERY FAILURE ANSWERS AND IS RECORDED. Only the cooldown and the two token
-    errors used to be caught, so any other FlexError (no network, IBKR's rate
-    limit, a lockout) left the page with an empty reply and the ledger with no
-    row. `kind` is `throttled` when IBKR asked for a pause, `flex` for any other
-    refused request, `busy` when another process held the fetch lock past its
-    timeout (the route answers that 409), and `internal` for anything else (500).
-    A failure is ROLLED BACK before its ledger row is committed on the same
-    connection, so a sync that raised mid-ingest cannot commit half a statement.
-    A locked or unwritable journal is re-raised for `do_POST` to answer, since
-    the ledger write would fail the same way.
-    """
-    with open_journal(db_path) as conn:
+    @contextmanager
+    def answering(self) -> Iterator[None]:
+        with self._sent:
+            self._open += 1
         try:
-            reply = sync_journal(
-                conn=conn, archive_dir=archive_dir, query_id=query_id, assets=assets,
-            )
-        except sqlite3.OperationalError:
-            conn.rollback()
-            raise
-        except Exception as exc:  # noqa: BLE001 - every failure is answered below
-            conn.rollback()
-            # RECORDED, not just reported. Until this call existed, a sync from the
-            # page wrote no ledger row, so pressing Sync could fix the journal and
-            # leave the scheduler's backoff counter exactly where it was.
-            record_manual_sync(conn, exc)
-            return _sync_refusal(exc)
-        record_manual_sync(conn, reply)
-        return reply
-
-
-def _sync_refusal(exc: Exception) -> dict[str, Any]:
-    """The page's reply for a sync that raised `exc`. See `_do_sync`."""
-    if isinstance(exc, FetchCooldown):
-        return {
-            "ok": False,
-            "kind": "cooldown",
-            "retry_after_s": exc.retry_after_s,
-            "message": str(exc),
-        }
-    if isinstance(exc, TokenMissing | TokenRejected):
-        return {"ok": False, "kind": "config", "message": str(exc)}
-    if isinstance(exc, FlexRateLimitError | FlexLockoutError):
-        return {"ok": False, "kind": "throttled",
-                "message": f"IBKR asked for a pause: {exc}"}
-    if isinstance(exc, FlexError):
-        return {"ok": False, "kind": "flex",
-                "message": f"the Flex request failed: {exc}"}
-    if isinstance(exc, LockTimeout):
-        return {"ok": False, "kind": "busy", "message": str(exc)}
-    log.exception("sync failed")
-    return {"ok": False, "kind": "internal",
-            "message": f"the sync failed: {type(exc).__name__}: {exc}"}
-
-
-#: The HTTP status of a `_do_sync` reply, by kind. The rest answer 200 with
-#: `ok: false`, which is what the page has always read.
-_SYNC_STATUS = {"busy": 409, "internal": 500}
-
-
-def _keyring_call(
-    work: Callable[[], tuple[str, str]], busy: threading.Lock,
-) -> tuple[str, str] | None:
-    """Run one keyring WRITE with a deadline. `None` means it never answered.
-
-    THE DEADLINE IS THE POINT, and it is measured rather than defensive:
-    `keyring.get_password` on this machine did not return at all within 10s while
-    the keychain waited for an unlock the HTTP caller could not provide, and a
-    write waits on the same unlock. Without a cap the request stays open with no
-    reply and the Save button spins forever. Reads do not come here: `flex`
-    bounds them, shared with the fetches (see `_token_status`).
-
-    The worker is a DAEMON so a still-blocked call cannot keep the process alive;
-    the OS resolves or cancels its own prompt in its own time. A late answer lands
-    in a list nobody reads any more, which is why `work` must not have a side
-    effect the caller reports as not having happened. Storing is idempotent, so a
-    write that lands after the deadline is reported as a timeout and is still
-    stored -- the page's advice, try again, costs nothing in that case.
-
-    ONE WORKER AT A TIME, per server, and that bound is the other half of the
-    daemon choice. A keychain waiting on an unlock never lets its worker
-    finish, so a thread per call leaked one stuck thread per click, or per
-    `<img src>` on a page elsewhere: 50 checks, 50 threads for the life of the
-    process. `busy` is held by the worker until its call returns, so a new
-    call first waits, inside the same deadline, for the one still pending, and
-    answers `None` like any other timeout if it never frees up. The keyring
-    answers one question at a time anyway.
-
-    `work` returns its own (kind, message); any exception becomes ('error', str).
-    """
-    deadline = time.monotonic() + KEYRING_TIMEOUT_S
-    if not busy.acquire(timeout=KEYRING_TIMEOUT_S):
-        return None
-    outcome: list[tuple[str, str]] = []
-
-    def run() -> None:
-        try:
-            outcome.append(work())
-        except Exception as exc:  # pragma: no cover - backend failures
-            outcome.append(("error", str(exc)))
+            yield
         finally:
-            busy.release()
+            with self._sent:
+                self._open -= 1
+                self._sent.notify_all()
 
-    worker = threading.Thread(target=run, name="keyring-write", daemon=True)
-    worker.start()
-    worker.join(max(0.0, deadline - time.monotonic()))
-    return outcome[0] if outcome else None
+    def wait(self, timeout_s: float) -> None:
+        with self._sent:
+            self._sent.wait_for(lambda: self._open == 0, timeout_s)
+
+
+class Stopping:
+    """Why this server stops, once anything has asked it to: its one stop
+    reason, which `serve`'s wait, its exit and the routes that restart or run a
+    job read.
+
+    A signal (`signals`) is the reader's stop: Ctrl+C, the window closed,
+    launchd's stop. It wins whenever it comes, so a stop during a restart's wait
+    ends optjournal rather than having the launcher start it again. A restart
+    (`restart`, once a restarting route's ok reply is out) begins a stop only
+    where none has begun, and a route that restarts is refused once one has,
+    or once a signal lands while it works (`_Handler._dispatch`), as a run is
+    once one has (`_job_run`).
+    """
+
+    def __init__(self) -> None:
+        #: The signals that arrived, in order. Appended to by `serve`'s handler,
+        #: which may take no lock.
+        self.signals: list[int] = []
+        self._restart = False
+
+    def restart(self) -> None:
+        self._restart = True
+
+    @property
+    def reason(self) -> Literal["signal", "restart"] | None:
+        if self.signals:
+            return "signal"
+        return "restart" if self._restart else None
+
+
+#: Why a route that restarts or runs a job is refused once a stop has begun, by
+#: its reason.
+_REFUSED_WHILE = {"signal": "the server is stopping, so nothing more starts.",
+                  "restart": "the server is restarting, so nothing more starts until it is back."}
 
 
 @dataclass(frozen=True)
-class ServeConfig:
-    """Everything a request handler needs, bound at serve() time.
+class WebConfig(ServeConfig):
+    """How this server serves its journal: what the payload needs
+    (`state.ServeConfig`), and what only the server holds."""
 
-    Injected per instance rather than written onto the handler class. Class
-    attributes are process-global mutable state: two serve() calls in one
-    process (which the test suite performs routinely) would silently
-    reconfigure each other's handlers, and nothing marks the writes as the
-    dependency wiring they are. A frozen dataclass makes the configuration
-    explicit, immutable, and local to one server.
+    #: Why it stops (`Stopping`): `serve` exits 0 for a signal, and for an
+    #: update, a journal import or the page's Restart now exits with the code
+    #: the launcher starts it again on (`envelope.RESTART`).
+    stopping: Stopping = field(default_factory=Stopping)
+    #: The public feeds this server and the jobs it runs ask, with what they keep
+    #: between asks.
+    feeds: Feeds = field(default_factory=Feeds)
+    #: GitHub's last answer about the newest release (`updates.check`).
+    releases: updates.Checked = field(default_factory=updates.Checked)
+    #: The runs this server starts, its scheduler's and the page's, which its
+    #: stop waits for (`serve`).
+    runs: Runs = field(default_factory=Runs)
+    #: The requests it is answering, which its stop waits for too (`serve`).
+    replies: Replies = field(default_factory=Replies)
+    #: This server's own id, which its successor does not share, so a restart
+    #: onto the same version is still seen to have happened (`_ping`).
+    boot: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass(frozen=True, slots=True)
+class Request[B]:
+    """One API request as its handler reads it: this server's configuration,
+    the query string and the body its route parsed (`Route.parse`)."""
+
+    cfg: WebConfig
+    params: dict[str, list[str]]
+    body: B
+
+
+@dataclass(frozen=True, slots=True)
+class Route[B]:
+    """One API endpoint: what answers it, how its body is read, and what the
+    server checks first."""
+
+    handler: Callable[[Request[B]], Reply]
+    #: The body as the handler takes it, from the JSON object sent (`{}` for
+    #: none), or `BadBody`.
+    parse: Callable[[dict[str, Any]], B]
+    #: The largest body read, in bytes; a longer one is refused 413. 8KB is far
+    #: more than any body but a journal entry needs.
+    limit: int = 8192
+    #: Whether an answer `ok` restarts this server once it is sent. Refused before
+    #: the handler runs where nothing would start it again (`cannot_restart`).
+    restarts: bool = False
+
+
+class BadBody(Exception):
+    """A body its route cannot read as what the route takes: refused as its `kind`
+    says, before the handler runs, so no handler reads a body as empty."""
+
+    def __init__(self, kind: Kind | RefusalKind, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _nothing(_body: dict[str, Any]) -> None:
+    """The parse of a route that reads no body."""
+
+
+def _text(body: dict[str, Any], key: str) -> str:
+    """`key`'s string, empty when the body leaves it out or null. A body that sends
+    it as anything but a string is malformed rather than read as one."""
+    said = body.get(key)
+    if said is None:
+        return ""
+    if not isinstance(said, str):
+        raise BadBody("malformed", f"`{key}` must be a string. Nothing was saved.")
+    return said
+
+
+def _names(body: dict[str, Any], key: str) -> list[str] | None:
+    """`key`'s list of strings, None when the body leaves it out or null."""
+    said = body.get(key)
+    if said is None or isinstance(said, list) and all(isinstance(x, str) for x in said):
+        return said
+    raise BadBody("malformed", f"`{key}` must be a list of names. Nothing was saved.")
+
+
+def _flag(body: dict[str, Any], key: str) -> bool:
+    """`key`'s boolean, false when the body leaves it out or null."""
+    said = body.get(key)
+    if said is None:
+        return False
+    if not isinstance(said, bool):
+        raise BadBody("malformed", f"`{key}` must be true or false. Nothing was saved.")
+    return said
+
+
+class Quotes(QuoteReply):
+    """`GET /api/quotes`."""
+
+    ok: Literal[True]
+
+
+def _quotes(req: Request[None]) -> tuple[int, Quotes]:
+    """Last-trade prices for the watched symbols, fetched on demand.
+
+    A GET because it reads, but it is NOT free: every call asks public feeds
+    about every watched symbol. That is exactly why it is a separate route
+    rather than part of `/api/state` -- putting it there would spend those
+    requests on every page load, every tab switch and every month filter, for
+    a column only one tab shows.
+
+    The fan-out, the reuse windows and the earnings writes are the watchlist's
+    (`watchlist.quotes`), through this server's feeds.
     """
+    return 200, {"ok": True, **watchlist.quotes(req.cfg.home.journal, req.cfg.feeds)}
 
-    db_path: Path
-    archive_dir: Path
-    #: ONLY an explicit override: `--query-id` or `$OPTJOURNAL_QUERY_ID`
-    #: (`settings.query_id_override`). Never the stored id, which the settings
-    #: page can change while this runs; `_effective_query_id` resolves that per
-    #: request.
-    query_id: str | None
-    assets: tuple[str, ...]
-    #: Serving the synthetic journal from `optjournal demo`. Nothing may then
-    #: resolve a real query id: not the payload, not Sync, not a job that spends
-    #: an IBKR request. `query_id=None` alone did not do it, because the stored
-    #: id is resolved per request.
-    demo: bool = False
-    #: Serialised because two concurrent syncs would each spend an IBKR
-    #: request and race on the same archive directory. Lives on the config --
-    #: one lock per server -- not on the handler class, where it would be one
-    #: lock per process.
-    sync_lock: threading.Lock = field(default_factory=threading.Lock)
-    #: Held by the one keyring write allowed at a time. See `_keyring_call`.
-    keyring_busy: threading.Lock = field(default_factory=threading.Lock)
-    #: Set by an update, a journal import or the page's Restart now: `serve`
-    #: stops and reports it, and the launcher starts it again (see
-    #: `cli.EXIT_RESTART`).
-    restart: threading.Event = field(default_factory=threading.Event)
-    #: This server's scheduler, so a settings save can ask it to collect now
-    #: (`_Handler._collect_now`). None with `--no-scheduler` and in the demo.
-    collector: Scheduler | None = None
-    #: CBOE's answers by symbol, kept for `IV_RANK_MAX_AGE_S`. See `_iv_ranks`.
-    iv_ranks: dict[str, tuple[float, IvRank | None]] = field(default_factory=dict)
+
+class TokenStatus(TypedDict):
+    """Whether a Flex token is stored, never the token (`GET` and `POST
+    /api/settings/token`)."""
+
+    ok: Literal[True]
+    present: bool
+    usable: NotRequired[bool]
+    account: str
+    message: str
+
+
+def _token_status(req: Request[None]) -> tuple[int, TokenStatus | Refusal]:
+    """Whether a Flex token is in the OS keyring. On demand, and bounded.
+
+    Its own endpoint because the credential store is SLOW, and worse than
+    slow: a keychain waiting on an unlock the caller cannot answer does not
+    return at all (`keychain` has the measurement). On `/api/state` that would
+    hold the whole page hostage to a system dialog; here a button asks and a
+    page load never does.
+
+    A timeout is reported as a refusal of kind `unreadable`, with no `present`
+    at all, which is a different answer from missing. Telling someone their stored token is gone
+    because a dialog was pending would send them to re-enter a credential
+    that is already there. A stored value that cannot be a token at all is
+    `present: true` with `usable: false`: there is one to replace.
+
+    Reports PRESENCE, never the value, and never whether IBKR accepts it:
+    only a real fetch can answer that, and that costs a request.
+    """
+    account = keyring_account()
+    try:
+        read_token(timeout_s=KEYRING_CHECK_TIMEOUT_S)
+    except Exception as exc:  # every way a read fails is an answer here
+        cause = cause_of(exc)
+        if cause is Cause.TOKEN_MISSING:
+            return 200, {"ok": True, "present": False,
+                         "account": account, "message": str(exc)}
+        if cause is Cause.TOKEN_REJECTED:
+            return 200, {"ok": True, "present": True, "usable": False,
+                         "account": account, "message": str(exc)}
+        # Unanswered, asleep or a backend failure: nothing was read.
+        log.warning("keyring unreadable: %s", exc)
+        return refuse("unreadable", str(exc))
+    return 200, {"ok": True, "present": True,
+                 "account": account,
+                 "message": "a token is stored for this account"}
+
+
+def _token(body: dict[str, Any]) -> str:
+    """`POST /api/settings/token`'s body: the token, stripped."""
+    return _text(body, "token").strip()
+
+
+def _token_write(req: Request[str]) -> tuple[int, TokenStatus | Refusal]:
+    """Store a new Flex token from the settings page.
+
+    A brokerage credential in an HTTP body, on a server with no
+    authentication. What makes that acceptable:
+
+    1. NO AUTHENTICATION, but not no guard. `do_POST` checks `Origin` against
+       the socket this server bound before it routes anything, so a page you
+       have open cannot post here. A local process can, and a local process
+       running as you can read the keyring directly anyway; what it still
+       cannot do is READ the token back, because no endpoint returns it.
+    2. FORM STATE: the field is `type=password`, `autocomplete=off`, and the
+       page clears it on success, so the value is not sitting in a tab hours
+       later.
+    3. DEVTOOLS HISTORY is unfixable for anything a browser submits, and is
+       local to the machine that already stores the token.
+
+    What it buys: rotating an expired token is a paste into the page, not a
+    terminal command, and `optjournal setup` is a poor answer to hand somebody
+    you gave a trading journal to.
+
+    Storing is not verifying, and the save does not fetch. It ASKS this
+    server's scheduler for the first collection (`Scheduler.request`,
+    `jobs.FIRST_COLLECTION`), whose sync runs as the schedule's does: under the
+    fetch lock and the statement cooldown, so saving twice in a minute costs one
+    request, not two. With no scheduler (`--no-scheduler`) a reply whose query id
+    is set says to press Sync. The demo journal runs no scheduler and holds Sync
+    back (`runner.declined`), so its reply says it never tries the token.
+    """
+    account, token = keyring_account(), req.body
+    try:
+        write_token(token, timeout_s=KEYRING_SAVE_TIMEOUT_S)
+    except Refused as exc:
+        # Nothing was written, so the previous token is untouched and this
+        # endpoint has learned nothing about it.
+        log.warning("the token was not stored: %s", exc)
+        return refuse(exc.kind, str(exc))
+    log.info("stored a new Flex token for account %s", account)
+    prefs.token_stored(req.cfg.home)
+    if _collect_now(req.cfg):
+        then = f", and {_COLLECTING}."
+    elif declined(job_for(Role.SYNC), probe_accounts(req.cfg.home.journal)):
+        then = f", but {DEMO_REFUSAL}"
+    elif not req.cfg.settings().collection_configured:
+        then = f". Save the query id too{set_up_then(req.cfg.collector is not None)}."
+    else:
+        then = (". Press Sync to try it against IBKR, which is the only thing that can "
+                "confirm it works.")
+    return 200, {"ok": True, "present": True, "account": account,
+                 "message": f"Token stored in the OS keyring{then}"}
+
+
+#: What a save that asked for the first collection (`_collect_now`) started.
+_COLLECTING = "fetching from IBKR now, which is the only thing that can confirm it works"
+
+
+def _collect_now(cfg: WebConfig) -> bool:
+    """Ask this server's scheduler for the first collection, when the journal
+    wants it (`runner.first_collection_wanted`). False with no scheduler
+    (`--no-scheduler`, or the demo journal), when the reader has to press Sync."""
+    clock = cfg.collector
+    if clock is None or not first_collection_wanted(_job_context(cfg)):
+        return False
+    clock.request(*FIRST_COLLECTION)
+    return True
+
+
+class SettingsWrite(TypedDict):
+    """`POST /api/settings`: whether the save started collection, and when it did,
+    what it says it started. What was stored is the next payload's to say."""
+
+    ok: Literal[True]
+    collecting: bool
+    message: NotRequired[str]
+
+
+def _settings(body: dict[str, Any]) -> dict[str, str | list[str] | None]:
+    """`POST /api/settings`'s body: the settings the page may write that it names,
+    the tiles a list of names and the query ids strings, each held to its rule by
+    `settings.update`."""
+    changes = {key: _names(body, key) if key == "tiles" else _text(body, key)
+               for key in prefs.PAGE_KEYS if key in body}
+    if not changes:
+        raise BadBody("empty", "no known setting in the request")
+    return changes
+
+
+def _settings_write(req: Request[dict[str, str | list[str] | None]]
+                    ) -> tuple[int, SettingsWrite]:
+    """Save preferences from the settings page, through `settings.update`,
+    which refuses a value it would not store and says why.
+
+    The token is not settable here: it goes to the OS keyring instead of
+    `.optjournal.json`, the call needs a deadline, and the reply is a token
+    status. `POST /api/settings/token` does it.
+    """
+    changes = req.body
+    req.cfg.settings().refuse_outranked(changes)
+    prefs.update(req.cfg.home, **changes)
+    # A statement id saved is setup finished, so collection starts now; see
+    # `_token_write` for why a save may ask for it.
+    collecting = "query_id" in changes and _collect_now(req.cfg)
+    saved: SettingsWrite = {"ok": True, "collecting": collecting}
+    if collecting:
+        saved["message"] = f"Saved, and {_COLLECTING}."
+    return 200, saved
+
+
+class WatchWrite(TypedDict):
+    """`POST /api/watchlist`."""
+
+    ok: Literal[True]
+    action: Literal["add", "remove"]
+    symbol: str
+    changed: int
+    fetch_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WatchAsk:
+    """`POST /api/watchlist`'s body: one symbol, what to do with it, and the
+    fields to store (`watchlist.fields`)."""
+
+    action: Literal["add", "remove"]
+    symbol: str
+    fields: dict[str, str | float | None]
+
+
+def _watch_ask(body: dict[str, Any]) -> WatchAsk:
+    if unknown := sorted(set(body) - {"symbol", "action", *watchlist.FIELDS}):
+        raise BadBody("malformed", f"the watchlist has no {', '.join(map(repr, unknown))}: "
+                                   f"a write names `symbol`, `action` and the fields "
+                                   f"{', '.join(watchlist.FIELDS)}. Nothing was saved.")
+    said = _text(body, "action")
+    symbol = watchlist.symbol(_text(body, "symbol"))
+    if not said:
+        raise BadBody("action", "a watchlist write names its action, `add` or `remove`. "
+                                "Nothing was saved.")
+    if said not in ("add", "remove"):
+        raise BadBody("action", f"unknown action {said!r}")
+    # A body is checked whole, whatever its action.
+    return WatchAsk("remove" if said == "remove" else "add", symbol, watchlist.fields(
+        {key: _text(body, key) for key in watchlist.FIELDS if key in body}))
+
+
+def _watchlist_write(req: Request[WatchAsk]) -> tuple[int, WatchWrite]:
+    """Add or remove one watched symbol, and write the fields the body carries,
+    through `watchlist`, the writer `optjournal watch` shares.
+
+    One symbol per request rather than a submitted list, because the UI edits
+    one row at a time and a list would need a merge rule (is an absent symbol
+    a removal?) that nothing asks for. A field absent from the body is left
+    alone and one present and empty is cleared (`watchlist`'s docstring).
+    """
+    action, symbol = req.body.action, req.body.symbol
+    inserted = False
+    with write(req.cfg.home.journal) as conn:
+        if action == "remove":
+            changed = watchlist.remove(conn, symbol)
+        else:
+            inserted, stored = watchlist.write(conn, symbol, req.body.fields)
+            changed = int(stored)
+    # A new watch: fetch its bars and its earnings date now, so the row arrives
+    # with its figures rather than dashes until the next job. A bars failure is
+    # reported rather than refused -- the symbol is watched either way and the
+    # job will fill it in. A re-add fetches nothing: its row is already there.
+    fetched = None
+    if action == "add" and inserted:
+        feeds = req.cfg.feeds
+        fetched = "; ".join(fetch_watch_bars(req.cfg.home.journal, symbol, fetch=feeds.bars,
+                                             now=clock.now()).failures) or None
+        watchlist.refresh_earnings(req.cfg.home.journal, [symbol], feeds, force=True)
+    return 200, {"ok": True, "action": action,
+                 "symbol": symbol, "changed": changed, "fetch_error": fetched}
+
+
+class JournalWrite(TypedDict):
+    """`POST /api/journal`: the entry as written, None when the write emptied it."""
+
+    ok: Literal[True]
+    entry: EntryData | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalAsk:
+    """`POST /api/journal`'s body: the anchor of the decision written up, the row
+    the page says its card shows, and the fields as sent."""
+
+    anchor: str
+    #: By the key its entry was sent with (`journal.Entry.payload`), None for
+    #: none, and `...` where the body does not say (`cards.file`).
+    shows: JournalKey | None | EllipsisType
+    #: Everything but `anchor` and `shows`, each a string, passed through: see
+    #: `_journal_write`.
+    values: dict[str, str]
+
+
+def _journal_ask(body: dict[str, Any]) -> JournalAsk:
+    anchor = _text(body, "anchor").strip()
+    if not anchor:
+        raise BadBody("journal", f"{journal.UNFILED} Nothing was saved.")
+    shows: JournalKey | None | EllipsisType = ...
+    if "shows" in body:
+        said = body["shows"]
+        if said is not None and not (isinstance(said, list) and len(said) == 2
+                                     and all(isinstance(x, str) for x in said)):
+            raise BadBody("journal", "`shows` must be null or the key of the entry the "
+                                     "card shows. Nothing was saved.")
+        shows = None if said is None else JournalKey(*said)
+    return JournalAsk(anchor, shows, {k: _text(body, k) for k in body
+                                      if k not in _JOURNAL_CONTROL})
+
+
+def _journal_write(req: Request[JournalAsk]) -> tuple[int, JournalWrite | Refusal]:
+    """Write one decision's journal entry.
+
+    The request carries the ANCHOR and the text, and nothing else. Which
+    account the decision belongs to, which underlying, and when it opened are
+    read here from the fills the anchor named -- broker facts, so a form has
+    no business sending them and no way to send them wrong. It also means an
+    anchor no fill matches is refused: the journal cannot hold writing about a
+    decision this journal has never seen, and a row keyed on a typo would be
+    invisible from every surface afterwards.
+
+    KEY-PRESENT SEMANTICS, matching `watchlist.write` and for the same
+    reason: a field absent from the body is left alone, a field present and
+    empty is cleared. That is what lets the entry form and the close review be
+    two surfaces without either erasing the other's fields -- a whole-row
+    write would mean the review blanks the plan it is reviewing.
+    """
+    # The fields are PASSED THROUGH rather than filtered to `journal.FIELDS`.
+    # Filtering would drop a name the journal does not declare and answer `ok` --
+    # so a typo in the page's form would post successfully and the text would
+    # never be seen again, which for this table means gone, since nothing can
+    # re-derive it. `journal.save` decides what is writable, in one place, and
+    # refuses the rest loudly.
+    anchor, told, values = req.body.anchor, req.body.shows, req.body.values
+    # One unit for the check and the write, so no other write lands between them.
+    # A unit that raises is rolled back whole, so nothing of this write was saved.
+    try:
+        with write(req.cfg.home.journal) as conn:
+            entry = cards.file(conn, anchor, values, shows=told)
+    except Refused as exc:
+        return refuse(exc.kind, f"{exc} {_KEEP_TEXT}" if exc.kind == "stale"
+                      else f"{exc} Nothing was saved.")
+    except sqlite3.OperationalError as exc:
+        status, reply = _database_refusal(exc, "POST", "/api/journal")
+        reply["message"] += " Nothing was saved."
+        return status, reply
+    return 200, {
+        "ok": True,
+        # None when the write emptied the entry, which the page renders as an
+        # un-journalled card again rather than leaving a stale badge on it.
+        "entry": entry.payload() if entry else None,
+    }
+
+
+class OdteRefresh(TypedDict):
+    """`POST /api/odte/refresh`: the calculator's reading after the fetch, and
+    what the fetch met (`error`), which leaves the reading answered."""
+
+    ok: Literal[True]
+    error: str | None
+    context: OdteContext | None
+
+
+def _odte_refresh(req: Request[None]) -> tuple[int, OdteRefresh]:
+    """Fetch the S&P and VIX now and answer the calculator's reading.
+
+    What the 0DTE tab calls on open and on a timer while open. A fetch that
+    fails still answers 200 with the stored reading and its verdict, because
+    the reading's own `fresh` flag is what the page acts on: a failed network
+    call is one reason a reading can be stale, not a different kind of reply.
+    """
+    now = clock.now()
+    failures = fetch_requests(req.cfg.home.journal, context_requests(now),
+                              fetch=req.cfg.feeds.bars, now=now).failures
+    error = sentence("; ".join(failures)) if failures else None
+    with open_journal(req.cfg.home.journal) as conn:
+        context = odte_context_data(conn, now=now)
+    return 200, {"ok": True, "error": error, "context": context}
+
+
+class LinkWrite(TypedDict):
+    """`POST /api/links`: the link was made. The page names it by the pair it
+    sent, and reads the pair as stored off the payload (`LifecycleData.links`)."""
+
+    ok: Literal[True]
+
+
+class Unlinked(TypedDict):
+    """`POST /api/links` with `unlink`: whether a stored link went."""
+
+    ok: Literal[True]
+    removed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LinkAsk:
+    """`POST /api/links`'s body: the pair a link is named by, and whether to undo
+    it."""
+
+    pair: tuple[str, str]
+    unlink: bool
+
+
+def _link_ask(body: dict[str, Any]) -> LinkAsk:
+    pair = body.get("pair")
+    a, b = ([end.strip() if isinstance(end, str) else "" for end in pair]
+            if isinstance(pair, list) and len(pair) == 2 else ("", ""))
+    if not a or not b:
+        raise BadBody("link", "a link needs two positions to join.")
+    return LinkAsk((a, b), _flag(body, "unlink"))
+
+
+def _link_write(req: Request[LinkAsk]) -> tuple[int, LinkWrite | Unlinked | Refusal]:
+    """Join two decisions by hand, or undo a join.
+
+    The body names the link by its `pair`, the two keys it is stored under: to
+    make it, the two cards' own (`LifecycleData.filed`), and to remove it, with
+    `unlink: true`, the pair as stored (`LifecycleData.links`), which is the same
+    pair. So a link has one name, and the body that made it undoes it.
+    `cards.link` says what it refuses.
+    """
+    a, b = req.body.pair
+    with write(req.cfg.home.journal) as conn:
+        if req.body.unlink:
+            return 200, {"ok": True, "removed": journal.unlink(conn, a, b)}
+        try:
+            cards.link(conn, a, b)
+        except Refused as exc:
+            return refuse(exc.kind, f"{exc}{_LINK_REMEDY.get(exc.kind, '')}")
+    return 200, {"ok": True}
+
+
+#: How long the page waits for this server's successor to answer the probe. The
+#: old one answers until its runs stop, which waits out a run's fetch
+#: (`scheduler.STOP_WAIT_S`), and then the successor starts: three minutes for the
+#: first start after an update, which installs dependencies before it answers.
+RESTART_WAIT_S = STOP_WAIT_S + 180
+
+
+class Restarting(TypedDict):
+    """The answer of a route that restarts this server (`Route.restarts`), with
+    what the page waits for: the probe answering a boot other than this one's,
+    within `wait_s`, and for an update the version it restarts onto."""
+
+    ok: Literal[True]
+    boot: str
+    wait_s: int
+    version: NotRequired[str]
+
+
+def _restarting(req: Request[Any]) -> tuple[int, Restarting]:
+    """Restart onto the code on disk once the reply is out: the restart banner's
+    Restart now, and how an update and an import end."""
+    return 202, {"ok": True, "boot": req.cfg.boot,
+                 "wait_s": RESTART_WAIT_S}
+
+
+def _update_apply(req: Request[None]) -> tuple[int, Restarting | Refusal]:
+    """Download and stage the latest release, then restart to swap it in."""
+    try:
+        release = req.cfg.releases.latest()
+        updates.stage(release)
+    except updates.UpdateFailed as exc:
+        return refuse("download", str(exc))
+    status, reply = _restarting(req)
+    reply["version"] = release.version
+    return status, reply
+
+
+class PreviousJournals(TypedDict):
+    """`GET /api/install/import`."""
+
+    ok: Literal[True]
+    previous: list[str]
+
+
+def _previous_journals(req: Request[None]) -> tuple[int, PreviousJournals]:
+    """The journals other downloads left that this one could adopt
+    (`install.previous_journals`), for the page's offer."""
+    return 200, {"ok": True, "previous": [
+        str(found) for found in install.previous_journals(req.cfg.home)]}
+
+
+def _source(body: dict[str, Any]) -> Path:
+    """`POST /api/install/import`'s body: the journal to adopt."""
+    return Path(_text(body, "source"))
+
+
+def _import_journal(req: Request[Path]) -> tuple[int, Restarting]:
+    """Adopt a journal another download left, then restart to move it.
+
+    The source must be one `install.previous_journals` found: `choose_import`
+    checks that, so this endpoint cannot move an arbitrary folder.
+    """
+    install.choose_import(req.body, req.cfg.home)
+    return _restarting(req)
+
+
+#: The page's words for the stops a Flex fetch can meet whose own message, its
+#: row's detail, is not the whole sentence (`jobs.cause_of`), whichever job met
+#: them; any other stop reads as the run's own words (`_says`), and those only
+#: the reader can clear as the header's (`reader_fix`).
+_STOPS: dict[Cause, str] = {
+    Cause.TRANSIENT: "IBKR could not be reached or asked to wait; try again later: {detail}",
+    Cause.THROTTLED: "IBKR asked for a pause: {detail}",
+    Cause.REFUSED: "the Flex request failed: {detail}",
+    Cause.NOT_CONFIGURED: "No Flex query ID configured. Set one in Settings, or run "
+                          "`optjournal setup`.",
+}
+
+#: The jobs whose row's detail is the page's own sentence for how the run went,
+#: as the job wrote it (`jobs._synced`, `jobs._refreshed`, `sync.import_history`).
+_WORDED = frozenset({Role.SYNC, Role.CALENDAR, Role.HISTORY})
+
+
+def _says(name: str, status: RunStatus, cause: Cause | None,
+          detail: str | None) -> tuple[str, Tone | None]:
+    """What the page says of an ended run of the job `name` by what its ledger
+    row holds, as a sentence (`sentence`) in the run's tone (`tone_of`): a stop
+    that ended it short in the page's words for the stop, whatever the job; the
+    job's own sentence, where it writes one (`_WORDED`), for a run that finished or
+    that has a cause, so not for one that failed or was interrupted with none;
+    else the job, how it ended and its detail. The one wording of an ended run,
+    which its own reply (`_job_run`) and a poll of its row (`_job_status`) both
+    give, so they cannot differ."""
+    try:
+        job: Job | None = job_by_name(name)
+    except UnknownJob:
+        job = None
+    role = job.role if job else None
+    said = None
+    if cause is not None and cause.needs_reader:
+        # The header's own words, so a run and the header say one thing.
+        said = reader_fix(cause, install.remedy())
+    elif cause in _STOPS and detail and status is not RunStatus.OK:
+        # Not a history import that brought years before IBKR refused an older
+        # one, which reads as the run it was.
+        said = _STOPS[cause].format(detail=detail)
+    elif role in _WORDED and (cause is not None or status in (RunStatus.OK, RunStatus.NOTHING)):
+        said = detail
+    return sentence(said or f"{job.label if job else name} {status}"
+                    + (f" — {detail}" if detail else "")), tone_of(status, cause)
+
+
+class RunReply(TypedDict):
+    """How a run asked for now ended (`_job_run`)."""
+
+    ok: Literal[True]
+    message: str
+    tone: Tone | None
+
+
+def _job(body: dict[str, Any]) -> Job:
+    """`POST /api/jobs/run`'s body: the registered job its `job` names."""
+    name = _text(body, "job").strip()
+    try:
+        return job_by_name(name)
+    except UnknownJob:
+        raise BadBody("unknown", f"no job named {name or '(empty)'}") from None
+
+
+def _job_run(req: Request[Job]) -> tuple[int, RunReply | BusyRefusal]:
+    """Run one registered job now, inline, by its name in the body, for the page's
+    Sync, the calendar's Refresh and the history import, and answer how it ended
+    in one shape whatever the job: the note the page shows (`message` and its
+    `tone`). Busy (409) only while a run of it is in flight, with that run's id,
+    which the page follows (`_job_status`).
+
+    The target is in the request BODY, not the path, matching `/api/watchlist`.
+    That is what keeps the routes a table of exact paths (`POST_ROUTES`), which a
+    prefix match would end: a path like `/api/jobs/run/sync` would need one, and
+    a prefix match is where an unguarded route hides.
+    """
+    job = req.body
+    if (stop := req.cfg.stopping.reason) is not None:
+        # Started now, it would only hold the stop up.
+        raise Refused("stopping", _REFUSED_WHILE[stop])
+    try:
+        outcome = run_job(job, ctx=_job_context(req.cfg))
+    except JobBusy as exc:
+        status, refusal = refuse("busy", f"The {job.label} is already running; this "
+                                         "follows that run.")
+        return status, {**refusal, "tone": tone_of(Cause.BUSY.status, Cause.BUSY),
+                        "run_id": exc.run_id}
+    except Refused as exc:
+        if exc.kind != "stopping":
+            raise
+        # A stop that began after the check above; one with no reason ends the server.
+        raise Refused("stopping", _REFUSED_WHILE[req.cfg.stopping.reason or "signal"]) from None
+    message, tone = _says(job.name, outcome.status, outcome.cause, kept(outcome.detail))
+    ran: RunReply = {"ok": True, "message": message, "tone": tone}
+    return 200, ran
+
+
+def _job_context(cfg: WebConfig) -> JobContext:
+    """What a job run from this server needs: its feeds, and the query id as the
+    override only, like the scheduler's: the job resolves the stored id per run,
+    so one saved in Settings since startup is the one a run uses."""
+    return JobContext(cfg.home, query_id=cfg.query_id, feeds=cfg.feeds, runs=cfg.runs)
+
+
+class RunStatusReply(TypedDict):
+    """`GET /api/jobs/run`: what the page says of one ledger row once its run has
+    ended, in its tone, and neither while it is in flight."""
+
+    ok: Literal[True]
+    tone: Tone | None
+    message: str | None
+
+
+def _job_status(req: Request[None]) -> tuple[int, RunStatusReply | Refusal]:
+    """What the page says of one run, by its id: its note's tone and sentence
+    once it has ended, and neither while it runs, which the page polls while a
+    run it found in flight is still running. In flight only while its job's lock
+    is held, so a row whose process died is resolved first
+    (`ledger.interrupted_runs`) and read as the interrupted run it is."""
+    try:
+        run_id = int((req.params.get("id") or ["0"])[0])
+    except ValueError:
+        return refuse("id", "id must be an integer")
+    if not 0 < run_id < 2**63:
+        # No run has it, and SQLite cannot bind an integer past 64 bits
+        # (OverflowError), so this is answered before asking.
+        return refuse("missing", f"no run {run_id}")
+    interrupted_runs(req.cfg.home)
+    with open_journal(req.cfg.home.journal) as conn:
+        run = run_by_id(conn, run_id)
+    if run is None:
+        return refuse("missing", f"no run {run_id}")
+    message, tone = (None, None) if run.in_flight else _says(run.job, run.status, run.cause,
+                                                             run.detail)
+    return 200, {"ok": True, "tone": tone, "message": message}
+
+
+def _state(req: Request[None]) -> tuple[int, State | Refusal]:
+    """The page's payload (`state.build_state`) for the query the page sends."""
+    if unknown := sorted(set(req.params) - {"month", "type", "cost"}):
+        return refuse("malformed", f"the payload is asked for by `month`, `type` and "
+                                   f"`cost`, not {', '.join(map(repr, unknown))}.")
+    month, trade_type = req.params.get("month"), req.params.get("type")
+    return 200, build_state(
+        req.cfg,
+        month=month[0] if month else ALL_TIME,
+        trade_type=trade_type[0] if trade_type else None,
+        # Repeatable, so `?cost=OPT&cost=CASH` is a multi-select
+        # rather than a delimiter this layer has to invent and the
+        # page has to match. parse_qs already hands us the list.
+        cost_scope=req.params.get("cost"),
+    )
+
+
+def _pulse(req: Request[None]) -> tuple[int, Pulse]:
+    """What an open page checks every minute (`state.pulse_state`)."""
+    return 200, pulse_state(req.cfg)
+
+
+def _update_check(req: Request[None]) -> tuple[int, updates.UpdateCheck]:
+    """Whether a newer release is out. A GET that may reach GitHub, once per
+    `updates.CHECK_EVERY_S`. Its own route rather than a key on /api/state, so a
+    slow or absent network never delays the page itself."""
+    return 200, updates.check(req.cfg.releases)
+
+
+class Ping(TypedDict):
+    """`GET` of the probe path: who answers on this port."""
+
+    app: str
+    boot: str
+    stopping: bool
+
+
+def _ping(req: Request[None]) -> tuple[int, Ping]:
+    """Who answers on this port: the app, which the launcher and `optjournal
+    update` ask, and this server's boot, which the page's wait across a restart
+    tells two servers apart by, on one version or two. Opens nothing, so it
+    answers while the journal is busy.
+
+    `stopping` once a signal has begun this server's stop: it answers until its
+    runs have ended, then exits for good, so a Start file opened meanwhile waits
+    for the port rather than opening a page about to go. Not a restart's stop,
+    since its launcher starts it again on this port."""
+    return 200, {"app": APP, "boot": req.cfg.boot,
+                 "stopping": req.cfg.stopping.reason == "signal"}
+
+
+#: Every API route, by exact path. The guards in `_Handler` run before a route
+#: is looked up, so an entry added here is guarded the moment it exists.
+GET_ROUTES: dict[str, Route[Any]] = {
+    "/api/state": Route(_state, _nothing),
+    "/api/pulse": Route(_pulse, _nothing),
+    "/api/settings/token": Route(_token_status, _nothing),
+    "/api/quotes": Route(_quotes, _nothing),
+    "/api/jobs/run": Route(_job_status, _nothing),
+    "/api/update": Route(_update_check, _nothing),
+    "/api/install/import": Route(_previous_journals, _nothing),
+    PROBE_PATH: Route(_ping, _nothing),
+}
+POST_ROUTES: dict[str, Route[Any]] = {
+    "/api/watchlist": Route(_watchlist_write, _watch_ask),
+    "/api/journal": Route(_journal_write, _journal_ask, limit=JOURNAL_BODY_LIMIT),
+    "/api/jobs/run": Route(_job_run, _job),
+    "/api/links": Route(_link_write, _link_ask),
+    "/api/odte/refresh": Route(_odte_refresh, _nothing),
+    "/api/settings": Route(_settings_write, _settings),
+    "/api/settings/token": Route(_token_write, _token),
+    "/api/update": Route(_update_apply, _nothing, restarts=True),
+    "/api/install/import": Route(_import_journal, _source, restarts=True),
+    "/api/restart": Route(_restarting, _nothing, restarts=True),
+}
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    server_version = f"optjournal/{__version__}"
+    server_version = f"optjournal/{config.current_version()}"
 
-    def __init__(self, cfg: ServeConfig, *args: Any, **kwargs: Any) -> None:
+    def __init__(self, cfg: WebConfig, *args: Any, **kwargs: Any) -> None:
         # Assigned before super().__init__, which handles the request inside
         # the constructor -- stdlib quirk, not a style choice.
         self.cfg = cfg
         #: Whether a status line has gone out, so `_failed` never sends a
         #: second response into one that is already half written.
         self._replied = False
+        #: Whether this request's answer restarts the server (`Route.restarts`),
+        #: which `finish` does once the answer is flushed.
+        self._restarts = False
+        #: Whether the request names a body `_body` has not read, which `finish`
+        #: drops, whatever answered it.
+        self._unread = False
         super().__init__(*args, **kwargs)
+
+    def parse_request(self) -> bool:
+        parsed = super().parse_request()
+        self._unread = parsed and (self.headers.get("Content-Length") or "0").strip() != "0"
+        return parsed
+
+    def finish(self) -> None:
+        super().finish()
+        if self._unread:
+            self._drop()
+        if self._restarts:
+            self.cfg.stopping.restart()
+
+    def _drop(self) -> None:
+        """Read and drop what the client still sends until it closes or `DRAIN_S`
+        passes, the write side shut first, so a client waiting for the reply to
+        end sees it end."""
+        deadline = time.monotonic() + DRAIN_S
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_WR)
+            while (wait := deadline - time.monotonic()) > 0:
+                self.connection.settimeout(wait)
+                if not self.connection.recv(65536):
+                    break
 
     def log_message(self, fmt: str, *args: Any) -> None:
         log.debug("%s - %s", self.address_string(), fmt % args)
@@ -1240,26 +1165,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         # No external resources are loaded, so lock that down rather than relying on
-        # the page never gaining a <script src>.
-        #
-        # `'unsafe-inline'` IS SCOPED TO SCRIPTS, and it used to sit on `default-src`,
-        # where it also licensed inline STYLE -- an `<style>` block and every
-        # `style="..."` attribute, which is the easiest thing for an injected string
-        # to reach and the hardest to notice. Nothing here needs it: the 20 inline
-        # style attributes were converted to classes, `app.css` is an external
-        # stylesheet, and there are no `.style.x =` assignments anywhere in the page.
-        # That is not a hope, it is pinned -- see the inline-style and CSP tests in
-        # tests/test_web.py. So style falls back to `default-src 'self'` and stays
-        # strict, while the one thing that genuinely needs the exemption keeps it.
-        #
-        # The exemption is for page.html's single inline <script>, 6000 lines of it.
-        # A hash (`script-src 'self' 'sha256-...'`) would remove it entirely and was
-        # considered and not done: the page is read from disk per request, so the
-        # hash would have to be recomputed per response over bytes extracted by
-        # parsing the document, and any drift between what is hashed and what is
-        # served is not a degraded page but a completely blank one. On a
-        # loopback-only, single-user server that is a bad trade. Revisit it if this
-        # ever listens on anything but 127.0.0.1.
+        # the page never gaining a <script src>. Nothing inline runs either, script
+        # or style: both documents import their code from /static/, and the page
+        # writes no `style="..."` and no `.style.x =` -- pinned by the inline-style
+        # and CSP tests in tests/test_web.py.
         #
         # NOTHING HERE MAY BE FRAMED, not even by this server's own pages: a page
         # in another tab could load the journal in an invisible frame and have
@@ -1269,17 +1178,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # one. The Broker Companion is a `window.open` window, not a frame.
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'",
+            "default-src 'self'; frame-ancestors 'none'",
         )
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
         # NOTHING HERE IS CACHEABLE. The page is read from disk per request and the
         # payload is a live brokerage account, so a cached copy is a stale copy in
-        # both cases. Sent because the absence bit: with no headers at all a
-        # browser may reuse the page indefinitely, and an edit to page.html then
-        # appears to have no effect -- which cost real time during a fix, with the
-        # server correctly serving new code to a tab still running the old.
-        # Everything is loopback and a few KB, so there is no bandwidth to save.
+        # both cases. With no headers at all a browser may reuse the page
+        # indefinitely, and an edit to page.html then appears to have no effect,
+        # the server serving new code to a tab still running the old. Everything
+        # is loopback, so there is no bandwidth to save.
         self.send_header("Cache-Control", "no-store, must-revalidate")
         self.end_headers()
         self.wfile.write(body)
@@ -1293,188 +1201,87 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         `BaseHTTPRequestHandler` has no error handler of its own. An exception
         that escapes a handler closes the connection with no reply at all, which
         the page can only show as "Failed to fetch", naming neither the route nor
-        the cause. Found on several shapes (a huge run id, a NUL in a static path,
-        deeply nested JSON, a download that was not a zip), each fixed where it
-        happens; this is for the next one. Called from an `except` block, so the
-        log line carries the traceback.
+        the cause. Each shape known to raise is answered where it happens; this is
+        for the rest. Called from an `except` block, so the log line carries the
+        traceback.
         """
         log.exception("%s %s failed", self.command, self.path.partition("?")[0])
         if not self._replied:
-            self._json(500, {"ok": False, "kind": "internal",
-                             "message": f"{type(exc).__name__}: {exc}"})
+            self._json(*refuse("internal", f"{type(exc).__name__}: {exc}"))
 
-    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
-        if not self._addressed_here():
-            return
-        path, _, query = self.path.partition("?")
-        # EVERY API GET, not a list of the ones that do work today, for the
-        # reason the POST guard sits ahead of its router: a route added later is
-        # covered by default. Several do work a page elsewhere could trigger with
-        # an `<img src>`: /api/quotes spends Yahoo, CBOE and Nasdaq requests and
-        # writes the journal, /api/settings/token wakes the keyring, /api/update
-        # reaches GitHub. The page, its assets and the companion are not under
-        # /api/ and stay reachable from a link.
-        if path.startswith("/api/") and self._from_another_site():
-            self._json(403, {
-                "ok": False, "kind": "origin",
-                "message": "requests from another site's page are refused: this "
-                           "journal has no authentication.",
-            })
-            return
-        try:
-            self._route_get(path, urllib.parse.parse_qs(query))
-        except Exception as exc:  # noqa: BLE001 - the last resort, see `_failed`
-            self._failed(exc)
-
-    def _route_get(self, path: str, params: dict[str, list[str]]) -> None:
-        """The GET routing, so `do_GET` can wrap all of it in one guard."""
-        if path in ("/", "/index.html"):
-            self._send(200, page_html().encode(), "text/html; charset=utf-8")
-        elif path == "/companion":
-            # The 0DTE tab's Broker Companion window. A document of its own rather
-            # than the page in a narrow window: it needs no payload, so it makes no
-            # request here beyond this one and the two modules it shares with the
-            # page. Everything it renders arrives in its own URL hash.
-            self._send(200, companion_html().encode(), "text/html; charset=utf-8")
-        elif path.startswith("/static/"):
-            # Same-origin only, and only the files shipped beside the page: the
-            # CSP is `default-src 'self'`, and a path that could escape this
-            # directory would turn a local journal viewer into a file server.
-            name = path[len("/static/"):]
-            if "\0" in name:
-                # `Path.resolve` raises on a NUL rather than answering False.
-                self._json(404, {"error": "not found"})
+    def do_GET(self) -> None:
+        with self.cfg.replies.answering():
+            if not self._addressed_here():
                 return
+            path, _, query = self.path.partition("?")
+            try:
+                # The page, its assets and the companion stay reachable from a link.
+                # Everything under /api/ is guarded like a write, because several
+                # reads do work a page elsewhere could trigger with an `<img src>`:
+                # /api/quotes spends Yahoo, CBOE and Nasdaq requests and writes the
+                # journal, /api/settings/token wakes the keyring, /api/update reaches
+                # GitHub.
+                if not path.startswith("/api/"):
+                    self._document(path)
+                elif self._from_this_site():
+                    self._dispatch(GET_ROUTES, path, query)
+            except Exception as exc:  # the last resort, see `_failed`
+                self._failed(exc)
+
+    def _document(self, path: str) -> None:
+        """The page, the Broker Companion, or a file shipped beside them."""
+        if (read := DOCUMENTS.get(path)) is not None:
+            self._send(200, read().encode(), "text/html; charset=utf-8")
+            return
+        # Same-origin only, and only the files shipped beside the page: the
+        # CSP is `default-src 'self'`, and a path that could escape this
+        # directory would turn a local journal viewer into a file server.
+        name = path.removeprefix("/static/")
+        # `Path.resolve` raises on a NUL rather than answering False.
+        if name and name != path and "\0" not in name:
             asset = (Path(__file__).parent / "static" / name).resolve()
             root = (Path(__file__).parent / "static").resolve()
             ctype = STATIC_TYPES.get(asset.suffix)
-            if name and ctype and root in asset.parents and asset.is_file():
+            if ctype and root in asset.parents and asset.is_file():
                 self._send(200, asset.read_bytes(), ctype)
-            else:
-                self._json(404, {"error": "not found"})
-        elif path == "/api/state":
-            try:
-                month = params.get("month")
-                trade_type = params.get("type")
-                self._json(200, build_state(
-                    db_path=self.cfg.db_path,
-                    archive_dir=self.cfg.archive_dir,
-                    # RESOLVED per request, not taken from the frozen config: the
-                    # settings page can save a new id while this process runs, and
-                    # reading `cfg.query_id` here left the page showing "no query
-                    # id" immediately after a save that had genuinely worked.
-                    query_id=self._effective_query_id(),
-                    query_id_source=("unset" if self.cfg.demo
-                                     else prefs.query_id_source(self.cfg.query_id)),
-                    demo=self.cfg.demo,
-                    scheduled=self.cfg.collector is not None,
-                    month=month[0] if month else None,
-                    trade_type=trade_type[0] if trade_type else None,
-                    # Repeatable, so `?cost=OPT&cost=CASH` is a multi-select
-                    # rather than a delimiter this layer has to invent and the
-                    # page has to match. parse_qs already hands us the list.
-                    cost_scope=params.get("cost"),
-                ))
-            except sqlite3.OperationalError as exc:
-                self._json(500, {"error": f"database not readable: {exc}"})
-        elif path == "/api/pulse":
-            try:
-                self._json(200, pulse_state(
-                    db_path=self.cfg.db_path, archive_dir=self.cfg.archive_dir,
-                    query_id=self._effective_query_id(), demo=self.cfg.demo,
-                    scheduled=self.cfg.collector is not None))
-            except sqlite3.OperationalError as exc:
-                self._json(500, {"error": f"database not readable: {exc}"})
-        elif path == "/api/settings/token":
-            self._json(*self._token_status())
-        elif path == "/api/quotes":
-            self._json(*self._quotes())
-        elif path == "/api/jobs/run":
-            self._json(*self._job_status(params))
-        elif path == "/api/update":
-            # A GET that may reach GitHub, once per `updates.CHECK_EVERY_S`. Its
-            # own route rather than a key on /api/state, so a slow or absent
-            # network never delays the page itself.
-            self._json(200, updates.check())
-        else:
-            self._json(404, {"error": "not found"})
+                return
+        self._json(*_not_served(path))
 
-    def _quotes(self) -> tuple[int, dict[str, Any]]:
-        """Last-trade prices for the watched symbols, fetched on demand.
+    def _dispatch(self, routes: Mapping[str, Route[Any]], path: str, query: str) -> None:
+        """Answer `path` from `routes`, the one lookup both verbs make.
 
-        A GET because it reads, but it is NOT free: one HTTP request per symbol to
-        a public endpoint. That is exactly why it is a separate route rather than
-        part of `/api/state` -- putting it there would spend N requests on every
-        page load, every tab switch and every month filter, for a column only one
-        tab shows. The page asks when the Watchlist opens and when Refresh is
-        pressed, and nothing else triggers it.
-
-        Never written to `price_bars`. A live intraday price is not a settled
-        close, and storing one would feed a half-formed session into
-        `realised_vol` -- a measurement quietly corrupted by a display feature.
-        The quote lives in the response and nowhere else.
-
-        A symbol that fails is reported as a null price rather than failing the
-        whole request: one dead ticker should not blank the other three.
+        Exact paths only, by construction: a dict cannot prefix-match, so a
+        route is reached by its own path or not at all.
         """
-        with open_journal(self.cfg.db_path) as conn:
-            symbols = [str(row["symbol"]) for row in conn.execute(
-                "SELECT symbol FROM watchlist ORDER BY symbol")]
-            # Earnings ride along, but only for dates over a day old: one request
-            # per symbol per day, whatever the quote cadence.
-            earnings_asked = _refresh_earnings(conn, symbols)
-        with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
-            asked = {symbol: pool.submit(fetch_quote, symbol) for symbol in symbols}
-            ranked = _iv_ranks(symbols, held=self.cfg.iv_ranks, pool=pool)
-        quotes: dict[str, Any] = {}
-        failed: list[str] = []
-        for symbol in symbols:
-            try:
-                quote = asked[symbol].result()
-            except BarFetchError as exc:
-                log.debug("quote %s failed: %s", symbol, exc)
-                failed.append(symbol)
-                continue
-            quotes[symbol] = {
-                "price": quote.price,
-                "at": quote.at,
-                "previous_close": quote.previous_close,
-                "currency": quote.currency,
-                #: The company name rides HERE rather than in `/api/state`, and
-                #: that is the split this route exists for: it is fetched fact,
-                #: already inside the reply this request pays for, so it costs
-                #: nothing extra -- while a per-symbol name on the state payload
-                #: would spend a request on every page load and every tab switch.
-                #: The consequence is designed for rather than hidden: a row shows
-                #: its bare symbol until Refresh has run.
-                "name": quote.name,
-            }
-        return 200, {
-            "ok": True,
-            "quotes": quotes,
-            "failed": failed,
-            #: How many earnings dates were re-asked; nonzero means the state
-            #: payload's dates may have moved, so the page reloads it.
-            "earnings_asked": earnings_asked,
-            #: IV ranks ride this route for the reason the route exists, and they
-            #: are the most expensive thing on it: TWO requests per symbol, because
-            #: CBOE serves the current implied vol and its trailing-year bounds from
-            #: two different paths, at most once per `IV_RANK_MAX_AGE_S`. That is
-            #: why nothing on the state payload triggers it.
-            #:
-            #: A SEPARATE KEY, not a field on each quote, and the reason is
-            #: provenance rather than tidiness: a quote is Yahoo's and a rank is
-            #: CBOE's, and the page prints whose each figure is. Merging them into
-            #: one per-symbol dict would put two sources under one name and make the
-            #: attribution a thing the renderer has to remember rather than a thing
-            #: the shape carries.
-            **ranked,
-            #: The server's clock at the moment it answered, so the page renders
-            #: an AGE rather than a timestamp it would have to trust its own clock
-            #: to interpret. A quote is meaningless without one -- run on a
-            #: Saturday every one of these is Friday's close, 22 hours old.
-            "asked_at": int(datetime.now(UTC).timestamp()),
-        }
+        route = routes.get(path)
+        if route is None:
+            self._json(*_not_served(path))
+            return
+        body = self._body(route.limit) if self.command == "POST" else {}
+        if not isinstance(body, dict):
+            self._json(*body)
+            return
+        try:
+            if route.restarts and (why := cannot_restart()) is not None:
+                raise Refused("refused", why)
+            if route.restarts and (stop := self.cfg.stopping.reason) is not None:
+                raise Refused("stopping", _REFUSED_WHILE[stop])
+            # After the Host and Origin checks (`do_GET`, `do_POST`), so nothing
+            # from another site's page is read at all.
+            request = Request(cfg=self.cfg, params=urllib.parse.parse_qs(query),
+                              body=route.parse(body))
+            status, reply = route.handler(request)
+            if route.restarts and reply.get("ok") is True and self.cfg.stopping.signals:
+                # Signalled while the handler worked: no restart follows this stop.
+                raise Refused("stopping", _REFUSED_WHILE["signal"])
+            self._json(status, reply)
+            self._restarts = route.restarts and reply.get("ok") is True
+        except BadBody as exc:
+            self._json(*refuse(exc.kind, str(exc)))
+        except Refused as exc:
+            self._json(*refuse(exc.kind, str(exc)))
+        except sqlite3.OperationalError as exc:
+            self._json(*_database_refusal(exc, self.command, path))
 
     def _bound(self) -> tuple[str, int]:
         """The address and port the listening socket really bound.
@@ -1488,23 +1295,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return "", 0
         return str(address[0]), int(address[1])
 
-    def _same_origin(self) -> bool:
-        """`Origin` against the socket this server actually bound."""
-        host, port = self._bound()
-        return _origin_is_same(self.headers.get("Origin"), host=host, port=port)
+    def _from_this_site(self) -> bool:
+        """Whether this request comes from this server's own page or from a
+        client that is not a browser. Answers the refusal itself when not.
 
-    def _from_another_site(self) -> bool:
-        """Whether the browser says another site's page made this request.
-
-        `Sec-Fetch-Site` is set by the browser and cannot be changed by a page's
-        script. `same-origin` is this server's own page and `none` a typed URL
-        or a bookmark; `same-site` and `cross-site` are someone else's page,
-        and `same-site` includes another port on 127.0.0.1. A missing header is
-        a client that is not a browser (curl, urllib, the CLI), the same
-        reading `_origin_is_same` gives a missing `Origin`.
+        Two headers the browser sets and a page's script cannot change.
+        `Origin` against the socket this server actually bound
+        (`_origin_is_same`). `Sec-Fetch-Site`: `same-origin` is this server's own
+        page and `none` a typed URL or a bookmark; `same-site` and `cross-site`
+        are someone else's page, and `same-site` includes another port on
+        127.0.0.1. A missing header is a client that is not a browser (curl,
+        urllib, the CLI), the same reading `_origin_is_same` gives a missing
+        `Origin`.
         """
+        host, port = self._bound()
         site = (self.headers.get("Sec-Fetch-Site") or "none").strip().lower()
-        return site not in ("same-origin", "none")
+        if (_origin_is_same(self.headers.get("Origin"), host=host, port=port)
+                and site in ("same-origin", "none")):
+            return True
+        self._json(*refuse("origin", "requests from another site's page are refused: this "
+                                     "journal has no authentication, so a page you have open "
+                                     "could otherwise read your account or spend your IBKR "
+                                     "request budget."))
+        return False
 
     def _addressed_here(self) -> bool:
         """Whether this request's `Host` names this server. See `_host_is_self`.
@@ -1515,893 +1328,57 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         host, port = self._bound()
         if _host_is_self(self.headers.get("Host"), host=host, port=port):
             return True
-        self._json(403, {
-            "ok": False, "kind": "host",
-            "message": f"this journal answers only to its own address on port "
-                       f"{port} (127.0.0.1 or localhost). A request naming another "
-                       f"host is how a web page reads a local server, so it is "
-                       f"refused.",
-        })
+        self._json(*refuse("host", f"this journal answers only to its own address on "
+                                   f"port {port} (127.0.0.1 or localhost). A request "
+                                   f"naming another host is how a web page reads a local "
+                                   f"server, so it is refused."))
         return False
 
-    def _body(self, limit: int = 8192) -> dict[str, Any]:
-        """The request's JSON object, or {}.
+    def _body(self, limit: int) -> dict[str, Any] | Reply:
+        """The request's JSON object, `{}` for no body, or the refusal of a body
+        no route reads: one past `limit` (413), or one that is not a JSON object
+        (400). Refused here rather than read as `{}`, which a route takes for a
+        body with every field absent: a journal entry run past its limit would
+        read as one emptied of every field, which deletes it.
 
         Length-capped because `rfile.read` on a Content-Length the client chose is
-        an unbounded allocation, and this server has no framework to do it for us.
-        8KB is four orders of magnitude more than any body here needs.
+        an unbounded allocation, and this server has no framework to do it for us:
+        a refused body is read only to drop it, after the refusal (`DRAIN_S`).
         """
+        malformed = refuse("malformed", "the request's body is not a JSON object. "
+                                        "Nothing was saved.")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            return malformed
+        if length == 0:
             return {}
-        if length <= 0 or length > limit:
-            return {}
+        if length < 0:
+            return malformed
+        if length > limit:
+            return refuse("too-long", f"the request is {length:,} bytes, over the "
+                                      f"{limit:,} this endpoint accepts. Nothing was "
+                                      f"saved and nothing was changed.")
+        self._unread = False
         try:
-            parsed = json.loads(self.rfile.read(length) or b"{}")
+            parsed = json.loads(self.rfile.read(length))
         except (ValueError, OSError, RecursionError):
             # RecursionError is what deeply nested JSON raises ("[" repeated
             # 60,000 times fits the journal endpoint's cap), and it is not a
             # ValueError.
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
+            return malformed
+        return parsed if isinstance(parsed, dict) else malformed
 
-    def _market_fetch(self) -> tuple[int, dict[str, Any]]:
-        """Refresh the calendar and the days ahead of it. No IBKR request, no lock.
-
-        Deliberately NOT behind the sync lock: that lock exists to stop two IBKR
-        fetches racing on the archive, and this touches neither. It does hit a
-        rate-limited feed, so a 429 comes back as its own `kind` and the page says
-        so rather than reporting a failure -- nothing is lost, the same week is
-        served tomorrow.
-        """
-        with open_journal(self.cfg.db_path) as conn:
-            done = refresh_calendar(conn, now=datetime.now(UTC))
-        ahead = ({"ahead": 0, "ahead_error": str(done.ahead)}
-                 if isinstance(done.ahead, EventFetchError)
-                 else {"ahead": done.ahead.stored, "ahead_error": None})
-        if isinstance(done.error, EventRateLimited):
-            return 429, {"ok": False, "kind": "throttled",
-                         "message": str(done.error), **ahead}
-        if done.error is not None:
-            return 502, {"ok": False, "kind": "feed", "message": str(done.error),
-                         **ahead}
-        return 200, {"ok": True, "kind": "market", "fetched": done.fetched,
-                     "stored": done.stored, **ahead}
-
-    def _effective_query_id(self) -> str | None:
-        """The id a sync would actually use, resolved per request.
-
-        Read here rather than trusted from `self.cfg`, because the settings page
-        can change it while this process runs and `ServeConfig` is frozen. The
-        alternative was telling the reader to restart the server after saving,
-        which for a setting this basic is not a workable answer.
-
-        None for the demo, whatever is stored: one Sync there fetched the real
-        statement into `demo/` and the synthetic database.
-        """
-        if self.cfg.demo:
-            return None
-        return prefs.query_id(self.cfg.query_id)
-
-    def _token_status(self) -> tuple[int, dict[str, Any]]:
-        """Whether a Flex token is in the OS keyring. On demand, and bounded.
-
-        Its own endpoint because the credential store is SLOW, and worse than
-        slow: measured on this machine, `keyring.get_password` did not return AT
-        ALL within 10s when the keychain wanted an unlock the caller could not
-        answer. On `/api/state` that would hold the whole page hostage to a
-        system dialog; here a button asks and a page load never does.
-
-        A timeout is reported as `present: null` -- UNREADABLE, which is a
-        different answer from missing. Telling someone their stored token is gone
-        because a dialog was pending would send them to re-enter a credential
-        that is already there.
-
-        Reports PRESENCE, never the value, and never whether IBKR accepts it:
-        only a real fetch can answer that, and that costs a request.
-
-        The read is `flex.read_token` with twice this endpoint's write deadline,
-        on the request's own thread. NOT through `_keyring_call`: `flex` already bounds
-        the keychain calls, shared with the fetches, and a check that took the
-        one-worker slot while it waited on a stuck call made a Save pressed
-        straight after it answer 503, "Nothing was stored".
-        """
-        import getpass
-
-        account = getpass.getuser()
-        try:
-            # Two of the write's deadline: a read never takes an answer asked for
-            # before it began, so behind a fetch's read it waits for that one and
-            # then asks, two round trips where a write makes one.
-            read_token(account, timeout_s=2 * KEYRING_TIMEOUT_S)
-        except TokenUnreadable as exc:
-            # A `TokenMissing`, but not absent: a pending unlock prompt is this.
-            log.warning("keyring unreadable: %s", exc)
-            return 200, {"ok": False, "kind": "keyring", "present": None,
-                         "account": account, "message": str(exc)}
-        except TokenMissing as exc:
-            return 200, {"ok": True, "kind": "token", "present": False,
-                         "account": account, "message": str(exc)}
-        except Exception as exc:  # noqa: BLE001 - a backend failure is an answer
-            log.warning("keyring unreadable: %s", exc)
-            return 200, {"ok": False, "kind": "keyring", "present": None,
-                         "account": account, "message": str(exc)}
-        return 200, {"ok": True, "kind": "token", "present": True,
-                     "account": account,
-                     "message": "a token is stored for this account"}
-
-    def _token_write(self) -> tuple[int, dict[str, Any]]:
-        """Store a new Flex token from the settings page.
-
-        THIS REVERSES A DELIBERATE REFUSAL, so the reasoning that refused it is
-        answered rather than deleted. `_settings_write` still declines the token,
-        and used to say that putting a brokerage credential in an HTTP body on a
-        server with no authentication was reason enough not to have this at all.
-        What changed:
-
-        1. NO AUTHENTICATION, but not no guard. `do_POST` checks `Origin` against
-           the socket this server bound before it routes anything, so a page you
-           have open cannot post here -- the concrete attack that objection was
-           about. A local process can, and a local process running as you can
-           read the keyring directly anyway; what it still cannot do is READ the
-           token back, because no endpoint returns it.
-        2. FORM STATE was a real cost, and is paid down rather than argued with:
-           the field is `type=password`, `autocomplete=off`, and the page clears
-           it on success, so the value is not sitting in a tab hours later.
-        3. DEVTOOLS HISTORY is unfixable for anything a browser submits, and is
-           local to the machine that already stores the token. Named here so the
-           trade is on the record instead of implied.
-
-        What it buys: rotating an expired token is a paste into the page, not a
-        terminal command. That case is not hypothetical -- this journal sat dead
-        for two weeks on an expired token, and `optjournal setup` is a poor answer
-        to hand somebody you gave a trading journal to.
-
-        Storing is not verifying, and the save does not fetch. It ASKS this
-        server's scheduler for the first collection (`Scheduler.request`), which
-        runs the same `sync` job as the schedule: under the fetch lock and the
-        statement cooldown, so saving twice in a minute costs one request, not
-        two. It used to say "press Sync", which left a new user's setup one step
-        short of collecting anything. With no scheduler (`--no-scheduler`) the
-        reply still says to press Sync.
-        """
-        import getpass
-
-        account = getpass.getuser()
-        if self.cfg.demo:
-            # The keyring entry is the REAL journal's credential.
-            return 400, {
-                "ok": False, "kind": "demo", "present": None, "account": account,
-                "message": "the demo never fetches from IBKR, so it stores no token; "
-                           "set it from your real journal's Settings.",
-            }
-        token = str(self._body().get("token") or "").strip()
-        # Shape-checked only for length and whitespace inside, and the reasoning
-        # is `write_token`'s: IBKR does not document the format, so a stricter
-        # rule here could refuse a token that works. Every limb answers with
-        # `present: null` -- nothing was written, so the previous token is
-        # untouched and this endpoint has learned nothing about it.
-        if not token:
-            return 400, {
-                "ok": False, "kind": "token", "present": None, "account": account,
-                "message": "no token in the request: paste the one from Client "
-                           "Portal → Settings → Flex Web Service.",
-            }
-        if len(token) > TOKEN_MAX_LEN:
-            return 400, {
-                "ok": False, "kind": "token", "present": None, "account": account,
-                "message": f"that is {len(token)} characters; IBKR's tokens are "
-                           f"under {TOKEN_MAX_LEN}, so it is not one.",
-            }
-        if any(c.isspace() for c in token):
-            return 400, {
-                "ok": False, "kind": "token", "present": None, "account": account,
-                "message": "that has a space or line break inside it, which "
-                           "no request can carry: copy the token again from "
-                           "Client Portal → Settings → Flex Web Service.",
-            }
-
-        def store() -> tuple[str, str]:
-            write_token(token, account)
-            return "stored", "the token is in the OS keyring"
-
-        # Bounded like the read, and for the same measurement: a keychain waiting
-        # on an unlock dialog blocks the call, and an unbounded write would hold
-        # this request open with the Save button spinning forever.
-        answer = _keyring_call(store, self.cfg.keyring_busy)
-        if answer is None:
-            log.warning("keyring did not accept a write within %ss",
-                        KEYRING_TIMEOUT_S)
-            return 503, {
-                "ok": False, "kind": "keyring", "present": None,
-                "account": account,
-                "message": f"the OS keyring did not answer within "
-                           f"{KEYRING_TIMEOUT_S}s, usually because it is waiting "
-                           f"for you to unlock it. Nothing was stored. Check for "
-                           f"a system prompt and try again.",
-            }
-        kind, message = answer
-        if kind == "error":  # pragma: no cover - backend failures
-            # The MESSAGE, never the token: a keyring backend that echoes its
-            # input into an exception string would otherwise put the credential
-            # in this log line.
-            log.warning("keyring refused a write: %s", message)
-            return 503, {"ok": False, "kind": "keyring", "present": None,
-                         "account": account,
-                         "message": f"the OS keyring refused the write: {message}"}
-        log.info("stored a new Flex token for account %s", account)
-        # Only with a query id to fetch with: without one the sync would record a
-        # failure the reader has not caused yet, mid-setup.
-        has_query = bool(self._effective_query_id())
-        collecting = has_query and self._collect_now()
-        return 200, {
-            "ok": True, "kind": "token", "present": True, "account": account,
-            "collecting": collecting,
-            "message": ("stored in the OS keyring, and fetching from IBKR now, which "
-                        "is the only thing that can confirm it works" if collecting
-                        else "stored in the OS keyring. Save the query id too, and "
-                             "collection starts by itself" if not has_query
-                        else "stored in the OS keyring — press Sync to try it against "
-                             "IBKR, which is the only thing that can confirm it works"),
-        }
-
-    def _collect_now(self) -> bool:
-        """Ask this server's scheduler for the first collection. False with none
-        (`--no-scheduler`), when the reader has to press Sync. The demo never gets
-        here: it refuses both saves that call this."""
-        clock = self.cfg.collector
-        if clock is None:
-            return False
-        clock.request(*FIRST_COLLECTION)
-        return True
-
-    def _settings_write(self) -> tuple[int, dict[str, Any]]:
-        """Save preferences from the settings page.
-
-        Only the keys `settings.update` knows, and it refuses the rest -- so a
-        renamed field fails loudly here instead of silently storing a preference
-        nothing reads.
-
-        The token is not settable HERE, which is now a matter of shape rather than
-        of principle: it goes to the OS keyring instead of `.optjournal.json`, the
-        call needs a deadline, and the reply is a token status. `POST
-        /api/settings/token` does it, and carries the reasoning.
-        """
-        body = self._body()
-        # The demo reads the REAL journal's settings file, and shows its ids as
-        # unset, so a Save beside a blank field there deleted the real ids and a
-        # typed one replaced them. Refused, like every other way the demo could
-        # reach the real account.
-        if self.cfg.demo and {"query_id", "confirm_query_id"} & set(body):
-            return 400, {"ok": False, "kind": "demo",
-                         "message": "the demo never fetches from IBKR, and shares its "
-                                    "settings file with your real journal, so its "
-                                    "query ids are set from the real one"}
-        changes: dict[str, Any] = {}
-        if "query_id" in body:
-            raw = str(body.get("query_id") or "").strip()
-            # Length- and shape-checked, not verified: only IBKR can say whether
-            # a well-formed id exists, and an id that does not simply fails the
-            # next fetch with a message that says so.
-            if raw and not _QUERY_ID_OK.fullmatch(raw):
-                return 400, {"ok": False, "kind": "query_id",
-                             "message": f"{raw!r} is not a Flex query id: "
-                                        "Client Portal shows it as digits."}
-            changes["query_id"] = raw or None
-        if "confirm_query_id" in body:
-            raw = str(body.get("confirm_query_id") or "").strip()
-            # Same shape rule as the statement's, and the same reasoning: only IBKR
-            # can say whether a well-formed id exists. Absence is a real choice here
-            # rather than an error -- clearing the field turns the intraday poll off,
-            # which is the supported way to stop it.
-            if raw and not _QUERY_ID_OK.fullmatch(raw):
-                return 400, {"ok": False, "kind": "confirm_query_id",
-                             "message": f"{raw!r} is not a Flex query id: "
-                                        "Client Portal shows it as digits."}
-            changes["confirm_query_id"] = raw or None
-        if "tiles" in body:
-            tiles = body.get("tiles")
-            if tiles in (None, []):
-                # An explicit reset. Absence is the default.
-                changes["tiles"] = None
-            else:
-                problem = _tiles_problem(tiles)
-                if problem:
-                    return 400, {"ok": False, "kind": "tiles", "message": problem}
-                changes["tiles"] = None if tuple(tiles) == TILE_DEFAULT else list(tiles)
-        if not changes:
-            return 400, {"ok": False, "kind": "empty",
-                         "message": "no known setting in the request"}
-        stored = prefs.update(**changes)
-        if self.cfg.demo:
-            # The file is the real journal's: its ids are not the demo's to show.
-            stored = {k: v for k, v in stored.items()
-                      if k not in ("query_id", "confirm_query_id")}
-        # A statement id saved is setup finished, so collection starts now; see
-        # `_token_write` for why a save may ask for it.
-        collecting = bool(changes.get("query_id")) and self._collect_now()
-        return 200, {"ok": True, "kind": "settings", "stored": stored,
-                     "query_id": self._effective_query_id(), "collecting": collecting}
-
-    def _watchlist_write(self) -> tuple[int, dict[str, Any]]:
-        """Add or remove one watched symbol, and write the fields the body carries.
-
-        One symbol per request rather than a submitted list, because the UI edits
-        one row at a time and a list would need a merge rule (is an absent symbol
-        a removal?) that nothing asks for.
-
-        The symbol is upper-cased and length-checked but NOT validated against a
-        ticker universe: this journal has no such list, and inventing one would
-        reject a legitimate foreign listing. A symbol that does not exist simply
-        stores a row with no bars, which the tab already renders as a dash.
-
-        KEY-PRESENT SEMANTICS, and they are the fix rather than a convenience. A
-        field ABSENT from the body is left alone; a field PRESENT and empty is
-        written NULL. The two readings were previously collapsed by
-        `str(note) if note else None`, which maps "" to None, which the upsert's
-        `COALESCE(excluded.note, note)` then reads as "keep the old value" -- so a
-        note could be set and never cleared, and the endpoint answered `ok` while
-        doing nothing. Presence is what tells the two apart, and it has to be
-        presence rather than emptiness because the add form deliberately sends no
-        `note` key at all: that is what makes a bare re-add keep an existing note,
-        which is behaviour with its own test.
-
-        `earnings_on` is validated as a YYYY-MM-DD day and refused with kind
-        `"date"` otherwise. A FORMAT check only, in the spirit of `_SYMBOL_OK`:
-        this journal cannot know whether a company reports that day, and refusing
-        a date for being implausible would be inventing a calendar it does not
-        have. What it can know is that `27/08/2026` is not a day this journal
-        writes, and that a countdown derived from `2026-13-45` would be arithmetic
-        over something that does not exist -- see `clock.parse_day`.
-        """
-        body = self._body()
-        typed = str(body.get("symbol") or "")
-        symbol = watch_symbol(typed)
-        action = str(body.get("action") or "add")
-        if symbol is None:
-            return 400, {"ok": False, "kind": "symbol",
-                         "message": f"{typed.strip().upper() or '(empty)'} is not a symbol"}
-        if action not in ("add", "remove"):
-            return 400, {"ok": False, "kind": "action",
-                         "message": f"unknown action {action!r}"}
-        # The typed fields, from a LITERAL tuple rather than from the body's own
-        # keys: the column names are interpolated into SQL below, so what may be
-        # written is decided here and not by the caller.
-        fields: dict[str, str | float | None] = {}
-        for column in _WATCH_FIELDS:
-            if column not in body:
-                continue
-            typed = str(body[column] or "").strip()
-            if column == "earnings_on" and typed and parse_day(typed) is None:
-                return 400, {
-                    "ok": False, "kind": "date",
-                    "message": f"{typed} is not a YYYY-MM-DD date. An earnings "
-                               f"date is typed, so it is checked for spelling "
-                               f"rather than against a calendar this journal "
-                               f"does not have.",
-                }
-            # Blank means CLEAR. Stripped first, so a field emptied to spaces by a
-            # textarea clears rather than storing whitespace that renders as a
-            # value the reader cannot see or delete.
-            if column.startswith("alert_") and typed:
-                # ASCII only, and no digit separators: `float` reads "1_000"
-                # and other scripts' digits, SQLite does not, and the level
-                # used to be stored as the typed TEXT, which never fires.
-                try:
-                    level = (float(typed) if typed.isascii() and "_" not in typed
-                             else -1.0)
-                except ValueError:
-                    level = -1.0
-                if not (level > 0 and math.isfinite(level)):
-                    return 400, {
-                        "ok": False, "kind": "alert",
-                        "message": f"{typed} is not a price. An alert is a level "
-                                   f"above zero, or empty to clear it.",
-                    }
-                fields[column] = level
-                continue
-            fields[column] = typed or None
-        with open_journal(self.cfg.db_path) as conn:
-            if action == "add" and ("alert_above" in fields or "alert_below" in fields):
-                problem = _inverted_alert(conn, symbol, fields)
-                if problem:
-                    return 400, {"ok": False, "kind": "alert", "message": problem}
-            if action == "remove":
-                cursor = conn.execute(
-                    "DELETE FROM watchlist WHERE symbol = ?", (symbol,))
-                changed = cursor.rowcount
-            else:
-                # Only the columns the body actually carried are assigned, so an
-                # absent one is untouched by construction rather than by a
-                # COALESCE that cannot tell "" from missing. DO NOTHING when the
-                # body carried none, which is the bare re-add.
-                updates = ", ".join(
-                    f"{column}=excluded.{column}"
-                    for column in _WATCH_FIELDS if column in fields
-                )
-                conn.execute(
-                    "INSERT INTO watchlist (symbol, note, earnings_on, alert_above,"
-                    " alert_below, added_at)"
-                    " VALUES (:symbol, :note, :earnings_on, :alert_above,"
-                    " :alert_below, :added_at)"
-                    " ON CONFLICT(symbol) DO "
-                    + (f"UPDATE SET {updates}" if updates else "NOTHING"),
-                    {"symbol": symbol, "added_at": _now(),
-                     **{column: fields.get(column) for column in _WATCH_FIELDS}},
-                )
-                changed = 1
-            conn.commit()
-            # A bare add (no fields) is a new watch: fetch its history now, so the
-            # row arrives with its figures rather than dashes until the next job.
-            # One request, and a failure is reported rather than refused -- the
-            # symbol is watched either way and the job will fill it in.
-            fetched = (fetch_watch_bars(conn, symbol)
-                       if action == "add" and not fields else None)
-            if action == "add" and not fields:
-                _refresh_earnings(conn, [symbol], force=True)
-        return 200, {"ok": True, "kind": "watchlist", "action": action,
-                     "symbol": symbol, "changed": changed, "fetch_error": fetched}
-
-    def _journal_write(self) -> tuple[int, dict[str, Any]]:
-        """Write one decision's journal entry.
-
-        The request carries the ANCHOR and the text, and nothing else. Which
-        account the decision belongs to, which underlying, and when it opened are
-        read here from the fills the anchor named -- broker facts, so a form has
-        no business sending them and no way to send them wrong. It also means an
-        anchor no fill matches is refused: the journal cannot hold writing about a
-        decision this journal has never seen, and a row keyed on a typo would be
-        invisible from every surface afterwards.
-
-        KEY-PRESENT SEMANTICS, matching `_watchlist_write` and for the same
-        reason: a field absent from the body is left alone, a field present and
-        empty is cleared. That is what lets the entry form and the close review be
-        two surfaces without either erasing the other's fields -- a whole-row
-        write would mean the review blanks the plan it is reviewing.
-
-        THE BODY LIMIT IS RAISED, and that is not a nicety. `_body` answers `{}`
-        for a body over its cap, which here would parse as "no fields", which
-        `journal.save` reads as an entry emptied -- so a reader whose lessons ran
-        long would get `ok` back and find their writing deleted. The length is
-        therefore checked explicitly and refused with 413, because this is the one
-        table where a silent loss is unrecoverable: everything else in the
-        database can be rebuilt from `raw/`.
-        """
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = 0
-        if length > JOURNAL_BODY_LIMIT:
-            return 413, {
-                "ok": False, "kind": "too-long",
-                "message": f"that entry is {length:,} bytes, over the "
-                           f"{JOURNAL_BODY_LIMIT:,} this endpoint accepts. Nothing "
-                           f"was saved and nothing was changed: shorten it and "
-                           f"save again, or the text would have been lost.",
-            }
-        body = self._body(limit=JOURNAL_BODY_LIMIT)
-        anchor = str(body.get("anchor") or "").strip()
-        if not anchor:
-            return 400, {"ok": False, "kind": "anchor",
-                         "message": "no decision named: this position has no "
-                                    "fills in the archive, so there is no order "
-                                    "to attach an entry to."}
-        # Everything except this endpoint's own control keys, PASSED THROUGH rather
-        # than filtered to `journal.FIELDS`. Filtering here would drop a name the
-        # journal does not declare and answer `ok` -- so a typo in the page's form
-        # would post successfully and the text would never be seen again, which for
-        # this table means gone, since nothing can re-derive it. `journal.save`
-        # decides what is writable, in one place, and refuses the rest loudly.
-        told = _shows(body)
-        if told == "bad":
-            return 400, {"ok": False, "kind": "journal",
-                         "message": "`shows` must be null or the [broker, account, "
-                                    "anchor] of the entry the card shows. Nothing "
-                                    "was saved."}
-        values = {k: v for k, v in body.items() if k not in _JOURNAL_CONTROL}
-        with open_journal(self.cfg.db_path) as conn:
-            if anchor.startswith("t:"):
-                seen = conn.execute("SELECT 1 FROM trades WHERE trade_id = ? LIMIT 1",
-                                    (anchor[2:].partition("~")[0],)).fetchone()
-            else:
-                seen = conn.execute("SELECT 1 FROM trades WHERE ib_order_id = ? LIMIT 1",
-                                    (anchor,)).fetchone()
-            if seen is None:
-                return 404, {
-                    "ok": False, "kind": "anchor",
-                    "message": f"no fill in this journal is {anchor}, so there is "
-                               f"no decision to write up.",
-                }
-            cards = journal_cards(conn)
-            card, why = _the_card(cards, anchor, body, after=_KEEP_TEXT)
-            if card is None:
-                return 409, {"ok": False, "kind": "stale", "message": why}
-            # The row the card shows is the one the write edits, IN PLACE under
-            # its own key: a key names a fill, which stays with its card, so the
-            # row stays on the card it was written on whatever links and later
-            # statements do. A card showing none starts one under its own key.
-            # The page says which row it shows, and is refused where that is no
-            # longer this card's, which a write could only get wrong.
-            shown = journal_shown(journal.entries(conn), cards).get(anchor)
-            showing = (None if shown is None else
-                       (shown.broker, shown.account_id, shown.anchor_order_id))
-            own = (card.key, (card.key[0], card.key[1], card.anchor))
-            if ("shows" in body and told != showing) or (
-                    "shows" not in body and showing is not None and showing not in own):
-                return 409, {
-                    "ok": False, "kind": "stale",
-                    "message": "this position's write-up has changed since the page "
-                               f"loaded, so saving here could overwrite other text. "
-                               f"{_KEEP_TEXT}"}
-            if shown is not None:
-                broker, account, filed = shown.broker, shown.account_id, shown.anchor_order_id
-                underlying, opened_on = shown.underlying_symbol, shown.opened_on
-            else:
-                broker, account, filed = card.key
-                trades = sorted({part.partition("~")[0] for _b, part in card.parts})
-                target = conn.execute(
-                    # Options carry the underlying; equities ARE it.
-                    "SELECT COALESCE(underlying_symbol, symbol) AS underlying,"
-                    f" MIN(trade_date) AS opened_on FROM trades WHERE broker = ?"
-                    f" AND trade_id IN ({', '.join('?' for _ in trades)})",
-                    (broker, *trades),
-                ).fetchone()
-                underlying, opened_on = target["underlying"], target["opened_on"]
-            try:
-                entry = journal.save(
-                    conn, filed, account_id=account, values=values,
-                    underlying_symbol=underlying, opened_on=opened_on, broker=broker,
-                )
-            except journal.JournalError as exc:
-                return 400, {"ok": False, "kind": "journal", "message": str(exc)}
-        return 200, {
-            "ok": True, "kind": "journal", "anchor": anchor,
-            # None when the write emptied the entry, which the page renders as an
-            # un-journalled card again rather than leaving a stale badge on it.
-            "entry": entry.payload() if entry else None,
-        }
-
-    def _odte_refresh(self) -> tuple[int, dict[str, Any]]:
-        """Fetch the S&P and VIX now and answer the calculator's reading.
-
-        What the 0DTE tab calls on open and on a timer while open. A fetch that
-        fails still answers 200 with the stored reading and its verdict, because
-        the reading's own `fresh` flag is what the page acts on: a failed network
-        call is one reason a reading can be stale, not a different kind of reply.
-        """
-        now = datetime.now(UTC)
-        with open_journal(self.cfg.db_path) as conn:
-            error = refresh_odte_bars(conn, now=now)
-            context = odte_context_data(conn, now=datetime.now(UTC))
-        return 200, {"ok": error is None, "kind": "odte", "error": error,
-                     "context": context}
-
-    def _link_write(self) -> tuple[int, dict[str, Any]]:
-        """Join two decisions by hand, or undo a join.
-
-        The body names two ANCHORS, the handles of the two cards, and
-        `unlink: true` to remove the pair instead, as stored (`Lifecycle.links`).
-        Both must be current cards, on one underlying: a roll continues a
-        position, and joining two symbols would merge two decisions the reader
-        can then only see as one. The pair is stored under the two cards' keys,
-        their first fills, so it stays with the fills it joined.
-
-        REFUSED when it would hide writing. A card shows one write-up, so where
-        BOTH cards show one, whatever id each was filed under, the joined card
-        would show one of them and the other would stop showing on any card. It
-        would still be in the table, but nothing on the page reaches it, and for
-        the one table a re-ingest cannot rebuild that reads as lost. Where only
-        one shows a write-up, the joined card shows it.
-        """
-        body = self._body()
-        a = str(body.get("anchor") or "").strip()
-        b = str(body.get("joins") or "").strip()
-        broker = str(body.get("broker") or DEFAULT_BROKER).strip()
-        if not a or not b:
-            return 400, {"ok": False, "kind": "link",
-                         "message": "a link needs two positions to join."}
-        if a == b:
-            return 400, {"ok": False, "kind": "link",
-                         "message": "a position cannot be linked to itself."}
-        with open_journal(self.cfg.db_path) as conn:
-            if body.get("unlink"):
-                gone = journal.unlink(conn, a, b, broker=broker)
-                return 200, {"ok": True, "kind": "link", "removed": gone}
-            # Each end the one current card it names, as a journal write's is:
-            # the anchor alone, never the order, which can name two cards.
-            cards = journal_cards(conn)
-            ends = []
-            for end in (a, b):
-                card, why = _the_card(cards, end, {"broker": broker},
-                                      after="Reload the page and link again. Nothing "
-                                            "was linked.")
-                if card is None:
-                    return 409, {"ok": False, "kind": "stale", "message": why}
-                ends.append(card)
-            unders = [conn.execute(
-                "SELECT COALESCE(underlying_symbol, symbol) AS u FROM trades"
-                " WHERE broker = ? AND trade_id = ?",
-                (card.key[0], card.key[2][2:].partition("~")[0])).fetchone()["u"]
-                for card in ends]
-            if unders[0] != unders[1]:
-                return 400, {"ok": False, "kind": "link",
-                             "message": f"{unders[0]} and {unders[1]} are different "
-                                        f"underlyings, so they cannot be one "
-                                        f"position."}
-            shown = journal_shown(journal.entries(conn), cards)
-            if all(card.anchor in shown for card in ends):
-                return 409, {"ok": False, "kind": "link",
-                             "message": "both positions have a write-up, and the "
-                                        "joined card shows one, so the other would "
-                                        "stop showing. Copy what you need into one "
-                                        "and clear the other first. Nothing was "
-                                        "linked."}
-            try:
-                # Filed under the two cards' keys, their first fills, so the link
-                # stays with the fills it joined; see `campaigns.link`.
-                pair = journal.link(conn, ends[0].key[2], ends[1].key[2], broker=broker)
-            except journal.JournalError as exc:
-                return 400, {"ok": False, "kind": "link", "message": str(exc)}
-        return 200, {"ok": True, "kind": "link", "pair": list(pair)}
-
-    def _restart_soon(self) -> None:
-        """Ask `serve` to stop once this reply has been sent.
-
-        Deferred, because setting the event here would race the reply: the
-        server can shut down before the page learns that it asked for this.
-        """
-        threading.Timer(0.5, self.cfg.restart.set).start()
-
-    def _update_apply(self) -> tuple[int, dict[str, Any]]:
-        """Download and stage the latest release, then restart to swap it in."""
-        try:
-            release = updates.latest_release()
-            updates.stage(release)
-        except updates.UpdateCurrent as exc:
-            # Its own kind, so a banner from an older check can take itself down.
-            return 409, {"ok": False, "kind": "current", "message": str(exc)}
-        except updates.UpdateRefused as exc:
-            return 409, {"ok": False, "kind": "refused", "message": str(exc)}
-        except (OSError, ValueError, KeyError, zipfile.BadZipFile,
-                http.client.HTTPException) as exc:
-            # BadZipFile for a body that is not a zip (an error page), and
-            # HTTPException for one cut off mid-download (IncompleteRead):
-            # neither is an OSError.
-            return 502, {"ok": False, "kind": "download",
-                         "message": f"could not download the update: {exc}"}
-        self._restart_soon()
-        return 202, {"ok": True, "kind": "restarting", "version": release.version}
-
-    def _import_journal(self) -> tuple[int, dict[str, Any]]:
-        """Adopt a journal another download left, then restart to move it.
-
-        The source must be one `install.previous_journals` found: `choose_import`
-        checks that, so this endpoint cannot move an arbitrary folder.
-        """
-        if not os.environ.get("OPTJOURNAL_SUPERVISED"):
-            return 409, {"ok": False, "kind": "refused",
-                         "message": "start optjournal with its Start file to do this"}
-        source = str(self._body().get("source") or "")
-        try:
-            install.choose_import(Path(source))
-        except install.RelocateRefused as exc:
-            return 400, {"ok": False, "kind": "refused", "message": str(exc)}
-        self._restart_soon()
-        return 202, {"ok": True, "kind": "restarting", "source": source}
-
-    def _restart(self) -> tuple[int, dict[str, Any]]:
-        """Restart onto the code on disk, for the restart banner's Restart now."""
-        if not os.environ.get("OPTJOURNAL_SUPERVISED"):
-            return 409, {"ok": False, "kind": "refused",
-                         "message": "this optjournal was not opened with its Start "
-                                    "file, so nothing would start it again. Stop it "
-                                    "and start it yourself."}
-        self._restart_soon()
-        return 202, {"ok": True, "kind": "restarting"}
-
-    def _job_run(self) -> tuple[int, dict[str, Any]]:
-        """Run one registered job now. The page's only write to the scheduler.
-
-        The target is in the request BODY, not the path, matching `/api/watchlist`.
-        That is what keeps `do_POST`'s routing to exact string comparisons, which is
-        in turn what makes the `Origin` guard's position ahead of the router a
-        STRUCTURAL guarantee for every endpoint added later rather than something
-        each new route has to remember. A path like `/api/jobs/run/sync` would need
-        prefix matching, and a prefix match is where an unguarded route hides.
-
-        Returns 202, not 200: the run has completed by the time this returns (there
-        is no worker thread until step 6), but the status the caller wants is in the
-        ledger row, and `GET /api/jobs/run?id=` is where it lives. Answering 200
-        with a body would invite the page to read an outcome from the wrong place.
-        """
-        body = self._body()
-        name = str(body.get("job") or "").strip()
-        if self.cfg.demo and any(job.name == name and job.spends_broker_request
-                                 for job in JOBS):
-            # The jobs resolve the stored query id themselves, so the demo's
-            # refusal has to be here rather than in an id it hands them.
-            return 400, {"ok": False, "kind": "demo",
-                         "message": f"{name} fetches from IBKR, and the demo journal "
-                                    f"never does."}
-        try:
-            with open_journal(self.cfg.db_path) as conn:
-                run_id = run_job(
-                    conn, name,
-                    ctx=JobContext(
-                        archive_dir=self.cfg.archive_dir,
-                        db_path=self.cfg.db_path,
-                        # The override only, like the scheduler's: the job
-                        # resolves the stored id per run, so one saved in
-                        # Settings since startup is the one this run uses.
-                        query_id=self.cfg.query_id,
-                        assets=self.cfg.assets,
-                    ),
-                )
-        except UnknownJob:
-            return 400, {
-                "ok": False, "kind": "unknown",
-                "message": f"no job named {name or '(empty)'}",
-                "jobs": [job.name for job in JOBS],
-            }
-        except JobBusy as exc:
-            # 409 with the run to watch, so the page polls the run already in
-            # flight instead of showing an error for a working system.
-            return 409, {"ok": False, "kind": "busy", "job": exc.job,
-                         "run_id": exc.run_id,
-                         "message": f"{exc.job} is already running"}
-        return 202, {"ok": True, "kind": "queued", "job": name, "run_id": run_id}
-
-    def _job_status(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
-        """One ledger row by id. Read-only, no migrate, ~1 ms.
-
-        NO MIGRATE, deliberately: this is polled every second or two while a job
-        runs, and `migrate` takes the cross-process lock the job's own writes need.
-        `open_journal` is not used for the same reason.
-        """
-        try:
-            run_id = int((params.get("id") or ["0"])[0])
-        except ValueError:
-            return 400, {"ok": False, "kind": "id", "message": "id must be an integer"}
-        if not 0 < run_id < 2**63:
-            # No run has it, and SQLite cannot bind an integer past 64 bits
-            # (OverflowError), so this is answered before asking.
-            return 404, {"ok": False, "kind": "missing",
-                         "message": f"no run {run_id}"}
-        conn = connect(self.cfg.db_path)
-        try:
-            row = conn.execute(
-                "SELECT id, job, fired_for, started_at, finished_at, status,"
-                " detail, done, total FROM job_runs WHERE id = ?", (run_id,)
-            ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            return 404, {"ok": False, "kind": "missing",
-                         "message": f"no run {run_id}"}
-        return 200, {"ok": True, "kind": "run", **dict(row)}
-
-    def do_POST(self) -> None:  # noqa: N802 - stdlib naming
-        path, _, _q = self.path.partition("?")
-        # BEFORE the route check, so every write endpoint added later is covered
-        # by default rather than by remembering. A 403 here costs a foreign page
-        # nothing; letting it through costs an IBKR request.
-        if not self._addressed_here():
-            return
-        if not self._same_origin():
-            self._json(403, {
-                "ok": False, "kind": "origin",
-                "message": "cross-origin writes are refused: this journal has no "
-                           "authentication, so a page you have open could "
-                           "otherwise spend your IBKR request budget.",
-            })
-            return
-        try:
-            self._route_post(path)
-        except sqlite3.OperationalError as exc:
-            if not _is_busy(exc):
-                # Only a busy journal is "locked, try again". A read-only file,
-                # a full disk or a damaged database will not change by waiting,
-                # so the reply carries SQLite's own words instead.
-                log.warning("POST %s hit a database error: %s", path, exc)
-                self._json(500, {"ok": False, "kind": "database",
-                                 "message": f"the journal could not be written: "
-                                            f"{exc}"})
+    def do_POST(self) -> None:
+        with self.cfg.replies.answering():
+            # Before the route lookup, so a write endpoint added later is guarded by default.
+            if not (self._addressed_here() and self._from_this_site()):
                 return
-            # A LOCKED DATABASE OTHERWISE ANSWERS NOTHING AT ALL, and that was
-            # measured rather than assumed: `do_POST` caught nothing, and
-            # `BaseHTTPRequestHandler` has no error handler, so the exception
-            # escaped the handler and the connection was dropped. A real request
-            # against a journal held by `BEGIN EXCLUSIVE` got
-            # `RemoteDisconnected: Remote end closed connection without response`
-            # after 16.06s -- one BUSY_TIMEOUT_MS -- while the same journal
-            # answered `GET /api/state` in 0.03s, because WAL lets readers through.
-            # The page then shows a browser network error, which names neither the
-            # cause nor the fact that waiting would fix it.
-            #
-            # Guarded HERE, before routing, for the same reason as the `Origin`
-            # check: every endpoint added later inherits it instead of remembering.
-            log.warning("POST %s hit a locked database: %s", path, exc)
-            self._json(503, {
-                "ok": False, "kind": "busy",
-                "message": "the journal is locked by another writer; try again in "
-                           "a moment.",
-            })
-            return
-        except Exception as exc:  # noqa: BLE001 - the last resort, see `_failed`
-            self._failed(exc)
-
-    def _route_post(self, path: str) -> None:
-        """The routing itself, so `do_POST` can wrap all of it in one guard."""
-        if path == "/api/market/fetch":
-            self._json(*self._market_fetch())
-            return
-        if path == "/api/watchlist":
-            self._json(*self._watchlist_write())
-            return
-        if path == "/api/journal":
-            self._json(*self._journal_write())
-            return
-        if path == "/api/jobs/run":
-            self._json(*self._job_run())
-            return
-        if path == "/api/links":
-            self._json(*self._link_write())
-            return
-        if path == "/api/odte/refresh":
-            self._json(*self._odte_refresh())
-            return
-        if path == "/api/settings":
-            self._json(*self._settings_write())
-            return
-        # Its own path rather than a key on /api/settings, because it is a
-        # different KIND of write: a credential to the OS keyring, bounded by a
-        # deadline, with a reply shaped like the token status rather than like a
-        # preferences save. See `_token_write` and `_settings_write`.
-        if path == "/api/settings/token":
-            self._json(*self._token_write())
-            return
-        if path == "/api/update":
-            self._json(*self._update_apply())
-            return
-        if path == "/api/install/import":
-            self._json(*self._import_journal())
-            return
-        if path == "/api/restart":
-            self._json(*self._restart())
-            return
-        if path != "/api/sync":
-            self._json(404, {"error": "not found"})
-            return
-        if self.cfg.demo:
-            self._json(400, {"ok": False, "kind": "demo",
-                             "message": "this is the demo journal, which never "
-                                        "fetches from IBKR."})
-            return
-        query_id = self._effective_query_id()
-        if not query_id:
-            self._json(400, {
-                "ok": False, "kind": "config",
-                "message": "No Flex query ID configured. Set one in Settings, "
-                           "or run `optjournal setup`.",
-            })
-            return
-        # Serialised: two concurrent syncs would each spend a request and race
-        # on the same archive directory.
-        if not self.cfg.sync_lock.acquire(blocking=False):
-            self._json(409, {"ok": False, "kind": "busy",
-                             "message": "A sync is already running."})
-            return
-        try:
-            reply = _do_sync(
-                db_path=self.cfg.db_path,
-                archive_dir=self.cfg.archive_dir,
-                query_id=query_id,
-                assets=self.cfg.assets,
-            )
-            self._json(_SYNC_STATUS.get(str(reply.get("kind")), 200), reply)
-        finally:
-            self.cfg.sync_lock.release()
+            path, _, query = self.path.partition("?")
+            try:
+                self._dispatch(POST_ROUTES, path, query)
+            except Exception as exc:  # the last resort, see `_failed`
+                self._failed(exc)
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -2411,8 +1388,8 @@ class _Server(http.server.ThreadingHTTPServer):
     address_family = socket.AF_INET
     # `http.server` turns SO_REUSEADDR on, which lets a restart bind past the
     # last run's TIME_WAIT on POSIX. On Windows it lets a second socket bind a
-    # port another is listening on, so two Start files opened at once ran two
-    # servers and two schedulers on one journal. asyncio makes the same choice.
+    # port another is listening on, so two Start files opened at once would run
+    # two servers and two schedulers on one journal. asyncio makes the same choice.
     allow_reuse_address = sys.platform != "win32"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -2428,16 +1405,18 @@ class _Server(http.server.ThreadingHTTPServer):
         self.serving.set()
 
 
+class BindFailed(Exception):
+    """`serve` could not listen on the address it was given: the one failure
+    `optjournal serve` reports as a bind failure."""
+
+
 def serve(
     *,
     db_path: Path,
     archive_dir: Path,
-    query_id: str | None = None,
-    assets: tuple[str, ...] = DEFAULT_ASSET_FILTER,
-    host: str = "127.0.0.1",
-    port: int = 8765,
-    scheduler: bool = True,
-    demo: bool = False,
+    query_id: str | None,
+    port: int,
+    scheduler: bool,
 ) -> bool:
     """Serve the UI until interrupted. Loopback only, by construction.
 
@@ -2445,49 +1424,28 @@ def serve(
     is waiting for the launcher, or the page asked), False when it was asked to
     stop.
 
-    `scheduler=True` starts the 60-second reconciler in this process, which is what
-    makes `serve` the application rather than a viewer. In-process for one measured
-    reason: the IBKR fetch cooldown is a check-then-act guard on a hard lockout
-    budget, so the scheduled sync and the browser's Sync button being two threads in
-    one process beats two blind processes sharing a file.
+    `scheduler=True` starts the reconciler (`scheduler.Scheduler`) in this
+    process, which is what makes `serve` the application rather than a viewer;
+    never for the demo journal, which collects nothing. In this process so a
+    settings or token save can ask it to collect now (`_collect_now`).
     """
-    if not _is_loopback(host):
-        raise ValueError(
-            f"refusing to bind {host!r}: this UI has no authentication and "
-            f"exposes an entire brokerage account. Loopback only."
-        )
+    # Each document read once here and discarded. They are read per request, so
+    # without this a missing or unreadable one would not surface until someone
+    # loaded it in the browser and got a 500.
+    for document in set(DOCUMENTS.values()):
+        document()
 
-    # Read once here and discard. The page is now read per request, so without
-    # this a missing or unreadable page.html would not surface until someone
-    # loaded the browser and got a 500. Failing at startup keeps the fast
-    # signal the old import-time read gave us.
-    page_html()
-
-    # `query_id` is the explicit override only, for the reason `ServeConfig`
-    # gives: each run resolves the stored id through `settings.query_id`, so
-    # one saved from the page reaches the next scheduled sync. Built before the
-    # config, which carries it so a settings save can ask it to collect now.
-    clock = Scheduler(ctx=JobContext(
-        archive_dir=archive_dir, db_path=db_path, query_id=query_id,
-        assets=tuple(assets),
-    )) if scheduler else None
-    cfg = ServeConfig(
-        db_path=db_path,
-        archive_dir=archive_dir,
-        query_id=query_id,
-        assets=tuple(assets),
-        demo=demo,
-        collector=clock,
-    )
-
-    # ThreadingHTTPServer instantiates its handler class per request; partial
-    # prepends the config, which is the stdlib-sanctioned way to inject
-    # dependencies into a BaseHTTPRequestHandler.
+    home = Home(db_path, archive_dir)
+    demo = is_demo(probe_accounts(home.journal))
+    cfg = WebConfig(home=home, query_id=query_id)
+    if scheduler and not demo:
+        cfg = replace(cfg, collector=Scheduler(ctx=_job_context(cfg)))
+    clock = cfg.collector
 
     # Install stop handlers BEFORE binding the listener. A parent process can
     # observe the bound socket immediately, and the shutdown tests do exactly
-    # that; installing below `_Server(...)` left a real interval where SIGINT,
-    # SIGTERM or Windows Ctrl+Break took its default action or was missed.
+    # that; handlers installed after `_Server(...)` would leave an interval where
+    # a stop signal takes its default action or is missed.
     #
     # A LIST THE HANDLER APPENDS TO, not an Event it sets, and not a print.
     # CPython runs the handler on the main thread between two bytecodes, and that
@@ -2496,14 +1454,18 @@ def serve(
     # signal lands in the same wait. Observed once on a real `serve` after
     # SIGTERM. `print` has the same shape through the stdout buffer's lock. An
     # append takes no lock, and the main loop below polls for it.
-    stopped: list[int] = []
+    stopping = cfg.stopping
 
     def _bye(signum: int, _frame: Any) -> None:
-        stopped.append(signum)
+        stopping.signals.append(signum)
 
     # Installed only when this is the main thread. `signal.signal` raises
     # ValueError elsewhere, and `serve` is importable and callable from a test.
     stop_signals = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        # The Terminal window closing, which is how the Start file says to stop.
+        # Not where it came ignored (`nohup`), which asks to outlive the terminal.
+        stop_signals.append(signal.SIGHUP)
     if hasattr(signal, "SIGBREAK"):
         # Ctrl+Break is the Windows console event a parent process can send
         # to a new process group. Ctrl+C still arrives as SIGINT.
@@ -2512,30 +1474,33 @@ def serve(
         with contextlib.suppress(ValueError):
             signal.signal(sig, _bye)
 
-    with _Server((host, port), partial(_Handler, cfg)) as httpd:
+    try:
+        listener = _Server((HOST, port), partial(_Handler, cfg))
+    except OSError as exc:
+        raise BindFailed(f"Could not bind {HOST}:{port}: {exc}") from exc
+    with listener as httpd:
         actual = httpd.socket.getsockname()[1]
-        print(f"optjournal UI on http://{host}:{actual}")
+        updates.note_serving(home, actual)
+        print(f"{READY_LINE}http://{HOST}:{actual}", flush=True)
         print("  loopback only, no authentication -- do not expose this port")
-        if not demo and not prefs.query_id(query_id):
+        if not demo and not prefs.read(home, query_id=query_id).collection_configured:
             # NAMES THE SCHEDULER, not just the button. The button being disabled is
             # visible in the page; the sync JOB failing on every due tick is only
-            # visible to someone who opens the ledger, and that is the shape this
-            # went wrong in -- a supervised serve logged `failed -- no Flex query id
-            # configured` for as long as it ran while `optjournal sync` in a shell
-            # worked, because only the CLI read $OPTJOURNAL_QUERY_ID.
-            print("  no query id (Settings, --query-id or $OPTJOURNAL_QUERY_ID):"
-                  " Sync now is disabled until one is set")
+            # visible to someone who opens the ledger.
+            print(f"  no query id (Settings, `optjournal serve --query-id ID` or ${QUERY_ID_ENV}):"
+                  " Sync is disabled until one is set")
             if scheduler:
                 print("  and the scheduled sync job fails until then")
         if clock is None:
-            print("  scheduler OFF (--no-scheduler): nothing runs unless you press it")
+            why = "the demo journal" if demo else "--no-scheduler"
+            print(f"  scheduler OFF ({why}): nothing runs unless you press it")
         else:
             clock.start()
             print(f"  scheduler on, {clock.tick_s}s tick; Settings > Advanced shows "
                   f"what each job did")
 
-        # SERVE_FOREVER ON A THREAD, MAIN THREAD BLOCKED ON AN EVENT, and this
-        # shape is forced rather than stylistic.
+        # SERVE_FOREVER ON A THREAD, and this shape is forced rather than
+        # stylistic.
         #
         # The natural reading -- `serve_forever()` on the main thread plus a
         # `SIGTERM` handler calling `httpd.shutdown()` -- DEADLOCKS. Reproduced from
@@ -2551,17 +1516,12 @@ def serve(
         # be called while serve_forever() is running in another thread, or it will
         # deadlock."
         #
-        # The consequence is worse than a slow exit BECAUSE this process now holds a
+        # The consequence is worse than a slow exit BECAUSE this process holds a
         # scheduler: `clock.stop()` below would never run, so the heartbeat would
-        # keep advancing while the listener was dead -- inverting the one honesty
-        # signal this whole plan was built to provide. The port would also stay
-        # LISTEN-bound, so launchd's respawn fails with Errno 48 and its
-        # `ExitTimeOut` eventually SIGKILLs, orphaning the in-flight run's `running`
-        # row on every NORMAL stop.
-        #
-        # `serve_ephemeral` has always had this shape, which is why the suite never
-        # saw the problem: it exercised the safe arrangement and shipped the unsafe
-        # one.
+        # keep advancing while the listener was dead, saying the app is alive when
+        # it is not. The port would also stay LISTEN-bound, so launchd's respawn
+        # fails with Errno 48 and its `ExitTimeOut` eventually SIGKILLs, orphaning
+        # the in-flight run's `running` row on every NORMAL stop.
         server_thread = threading.Thread(
             target=httpd.serve_forever,
             name="optjournal-http",
@@ -2572,36 +1532,37 @@ def serve(
             if not server_thread.is_alive():
                 raise RuntimeError("HTTP serving thread exited during startup")
         try:
-            # POLLED ON A SHORT SLEEP, for the same reason the `serving` barrier
-            # above is, and this asymmetry was a real bug: a bare `Event.wait()`
-            # parks the main thread in a lock acquire that Windows does not
-            # interrupt, so CPython (which runs signal and console-control
-            # handlers on the main thread only) could not run `_bye` until the
-            # wait returned. Whether that deadlocked depended purely on whether
-            # Ctrl+Break arrived before or after the main thread entered the wait,
-            # which is why it presented as flakiness: three consecutive
-            # windows-latest runs failed `tests/test_shutdown.py`, each on a
-            # different test in the file, while the same suite passed on ubuntu and
-            # on the commit before. A sleep holds no lock the handler could want,
-            # and ends in at most 0.2 s on every platform.
-            #
-            # Waking five times a second costs nothing measurable and makes the stop
-            # deterministic on every platform.
-            while not stopped and not cfg.restart.is_set():
+            # POLLED ON A SHORT SLEEP, like the `serving` barrier above: a bare
+            # `Event.wait()` parks the main thread in a lock acquire that Windows
+            # does not interrupt, so CPython (which runs signal and console-control
+            # handlers on the main thread only) cannot run `_bye` until the wait
+            # returns. Whether that deadlocks depends on whether Ctrl+Break arrives
+            # before or after the main thread enters the wait, so it shows as
+            # flakiness in `tests/test_shutdown.py` on Windows. A sleep holds no
+            # lock the handler could want, and waking five times a second costs
+            # nothing measurable.
+            while stopping.reason is None:
                 time.sleep(0.2)
-            if stopped:
-                print(f"\nsignal {stopped[0]}, stopping")
-        except KeyboardInterrupt:
-            print("\nstopped")
+            if stopping.signals:
+                print(f"\nsignal {stopping.signals[0]}, stopping")
         finally:
-            # ORDER MATTERS: the scheduler stops first, so no tick is mid-write when
-            # the listener goes away, and joined rather than abandoned -- a tick
-            # writing to a journal the caller is about to move is the kind of race
-            # that shows up once.
+            # ORDER MATTERS: every run this server started, the scheduler's and the
+            # page's, ends at its next checkpoint and is waited for, then the
+            # scheduler stops, so no run is mid-write when the listener goes away
+            # -- a run writing to a journal the caller is about to move is the
+            # kind of race that shows up once. A run's end the journal refused is
+            # asked once more, since it is lost with the process. Then the listener
+            # goes and the replies still being written are waited for. One deadline
+            # for every wait, so a run that never ends holds the stop for the one
+            # bound the page's restart wait is sized by (`RESTART_WAIT_S`).
+            deadline = time.monotonic() + STOP_WAIT_S
+            cfg.runs.stop_all(STOP_WAIT_S)
             if clock is not None:
-                clock.stop()
+                clock.stop(max(0.0, deadline - time.monotonic()))
+            land(cfg.home.journal)
             httpd.shutdown()
-    return cfg.restart.is_set()
+            cfg.replies.wait(max(0.0, deadline - time.monotonic()))
+    return stopping.reason == "restart"
 
 
 @contextmanager
@@ -2610,89 +1571,69 @@ def serve_ephemeral(
     db_path: Path,
     archive_dir: Path,
     query_id: str | None = None,
-    assets: tuple[str, ...] = DEFAULT_ASSET_FILTER,
-    demo: bool = False,
     collector: Scheduler | None = None,
+    feeds: Feeds | None = None,
+    releases: updates.Checked | None = None,
 ) -> Iterator[str]:
     """A real server on an OS-picked port, for the duration of the block.
 
-    Yields the base URL. Wired through the same `ServeConfig` and `_Handler` as
+    Yields the base URL. Wired through the same `WebConfig` and `_Handler` as
     `serve()`, so a caller exercises the production request path rather than a
-    lookalike -- which is the whole point, and the reason this lives here rather
-    than in whichever caller needed it first.
+    lookalike. Port 0, so it never collides with a journal already serving on
+    8765.
 
-    It exists because the sweep and the browser-render test had each built this
-    twelve-line spin-up for themselves, byte-identical down to the docstring
-    phrase "not a lookalike", and both reached through `web._Handler` -- a
-    private name, so the copies could not even be called wrong, only kept in
-    step by hand. Port 0 in both, so neither collides with a journal already
-    serving on 8765.
-
-    Unlike `serve()` this does not print, does not block, and does not refuse a
-    non-loopback host, because it never binds one: 127.0.0.1 is hardcoded.
+    Unlike `serve()` this does not print and does not block. It binds `HOST`,
+    as `serve()` does.
 
     IT NEVER STARTS THE SCHEDULER, and that is a safety property rather than a
-    convenience. `tests/conftest.py` points `RAW_DIR` at the LIVE `raw/` directory,
-    and six call sites -- four in `tests/test_web.py`, one in `test_rendered.py`, one
-    in `sweep.py` -- pass it here. A scheduler started by default would let the test
+    convenience. A scheduler started by default would let the test
     suite fire real IBKR fetches against the real archive and the real
     `.fetch-state.json`, spending a rate-limited budget on a `pytest` run. There is
     deliberately no parameter to turn it on: a test that wants the loop constructs
-    `jobs.Scheduler` directly against a scratch database, which is explicit at the
+    `scheduler.Scheduler` directly against a scratch database, which is explicit at the
     call site and cannot be defaulted wrong. Such a test may hand it in as
     `collector`, so a settings save reaches it; it is never started here.
-    """
-    cfg = ServeConfig(
-        db_path=db_path,
-        archive_dir=archive_dir,
-        query_id=query_id,
-        assets=tuple(assets),
-        demo=demo,
-        collector=collector,
-    )
 
-    httpd = _Server(("127.0.0.1", 0), partial(_Handler, cfg))
+    OFFLINE UNLESS HANDED `feeds` and `releases`, for the same reason: a page
+    served for a test or a check reaches no public feed, writes no fetched bar
+    into the journal it serves and asks GitHub nothing (`Feeds.offline`,
+    `updates.Checked.offline`).
+    """
+    cfg = WebConfig(home=Home(db_path, archive_dir), query_id=query_id,
+                    collector=collector, feeds=feeds or Feeds.offline(),
+                    releases=releases or updates.Checked.offline())
+
+    httpd = _Server((HOST, 0), partial(_Handler, cfg))
     port = httpd.socket.getsockname()[1]
     # A twentieth of a second between polls rather than the default half:
     # `shutdown()` waits out one poll, and most tests open one of these.
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
                      daemon=True).start()
     try:
-        yield f"http://127.0.0.1:{port}"
+        yield f"http://{HOST}:{port}"
     finally:
         httpd.shutdown()
 
 
-#: The page is a separate file so it can be edited with HTML/CSS tooling and
-#: diffed sensibly, rather than living as a multi-hundred-line string literal.
 PAGE_PATH = Path(__file__).resolve().parent / "page.html"
 
-#: The 0DTE tab's Broker Companion: the two scratch pads in a window small enough
-#: to float over a broker's order ticket. A SECOND DOCUMENT, and the reason is in
-#: its own comment block -- the shell, the nine tabs and the /api/state fetch are
-#: neither wanted nor needed at 330 pixels, and three numbers in a hash are the
-#: whole of its input. It shares `app.css` and both pure modules with the page, so
-#: nothing about it is a second implementation of anything.
+#: The 0DTE tab's Broker Companion. Why it is a second document is in its own
+#: header.
 COMPANION_PATH = Path(__file__).resolve().parent / "companion.html"
 
 #: What `/static/` will serve, by extension. An allowlist rather than a lookup
-#: through `mimetypes`, and the reason is the 404 above: an extension absent
-#: here is not served at all. The handler used to answer `text/javascript` for
-#: every file it held, which was true while the directory held one .js module
-#: and would have shipped the favicon as a script the moment a second file
-#: arrived -- `nosniff` is set, so the browser would have refused it rather
-#: than guessing. Adding a type is a deliberate act, which is the point.
+#: through `mimetypes`: an extension absent here is not served at all, and
+#: `nosniff` is set, so a file answered with the wrong type is refused by the
+#: browser rather than guessed at. Adding a type is a deliberate act, which is
+#: the point.
 STATIC_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
-    # The stylesheet, extracted from page.html's <style> block. `nosniff` is set,
-    # so the type has to be right or the browser drops it and the page renders
-    # unstyled -- which is the loud failure this allowlist is for.
     ".css": "text/css; charset=utf-8",
     # Geist and Geist Mono, self-hosted under static/fonts/ with their license.
     # Same-origin like everything else here, so `default-src 'self'` covers
-    # them with no CSP change; the license and provenance note beside them are
-    # .txt and .md, which are absent from this table and therefore not served.
+    # them with no CSP change; the license beside them is .txt, which is absent
+    # from this table and therefore not served.
     ".woff2": "font/woff2",
 }
 
@@ -2700,37 +1641,25 @@ STATIC_TYPES = {
 def page_html() -> str:
     """The page markup, read fresh on every call.
 
-    Deliberately not cached at import, which is what it used to do. The stale
-    copy cost real time: a server left running from an earlier session kept
-    serving a pre-edit page, three restart attempts silently failed to bind
-    the port and so appeared to change nothing, and a screenshot taken to
-    verify a UI change showed the old layout -- which would have been reported
-    as the change not working rather than as a stale process.
+    Deliberately not cached at import: a server left running from an earlier
+    session would keep serving the page as it was then, and a UI change checked
+    against it would look like a change that does not work rather than a stale
+    process.
 
-    Re-reading is ~40KB from the page cache on a loopback-only, single-user
-    tool where the page is fetched once per load. That is orders of magnitude
-    cheaper than the failure mode it removes, and it means editing the file is
-    enough: reload the browser and the edit is there.
+    Re-reading comes from the page cache on a loopback-only, single-user tool
+    where the page is fetched once per load. That is far cheaper than the
+    failure mode it removes, and it means editing the file is enough: reload
+    the browser and the edit is there.
     """
     return PAGE_PATH.read_text(encoding="utf-8")
-
-
-#: The folder whose `*.py` files this process imported. The page is re-read per
-#: request (above) but the Python is not, so a server left running across a merge
-#: serves the new page against the old payload and nothing on screen says so.
-_PACKAGE = Path(__file__).resolve().parent
-
-
-def _code_mtime() -> float:
-    """The newest modification time among this package's own Python files."""
-    return max(p.stat().st_mtime for p in _PACKAGE.glob("*.py"))
-
-
-#: `_code_mtime()` when this module was imported. Newer on disk means the code
-#: changed under a running process, and only a restart loads it.
-_CODE_MTIME = _code_mtime()
 
 
 def companion_html() -> str:
     """The Broker Companion's markup, read fresh on every call, like the page."""
     return COMPANION_PATH.read_text(encoding="utf-8")
+
+
+#: What a link reaches outside /api/, by exact path.
+DOCUMENTS: dict[str, Callable[[], str]] = {
+    "/": page_html, "/index.html": page_html, "/companion": companion_html,
+}

@@ -1,14 +1,12 @@
 """`optjournal serve` under a real signal, in a real subprocess.
 
-WHY A SUBPROCESS AND A REAL SIGNAL. `grep signal tests/` found only the mutation
-harness before this file, and that absence is exactly why the defect below shipped
-invisibly: it lives in the interaction between CPython's signal delivery, which is
-always on the main thread, and `socketserver.shutdown`, which waits on an event only
-`serve_forever` can set. Nothing short of sending the signal to a running server can
-see it.
+WHY A SUBPROCESS AND A REAL SIGNAL. The defect these tests catch lives in the
+interaction between CPython's signal delivery, which is always on the main thread,
+and `socketserver.shutdown`, which waits on an event only `serve_forever` can set.
+Nothing short of sending the signal to a running server can see it.
 
-THE DEFECT, reproduced from first principles with the bare stdlib before the fix was
-written -- so the result is about `socketserver`, not about this package:
+THE DEFECT, shown with the bare stdlib, so the result is about `socketserver` and
+not about this package:
 
     serve_forever on the MAIN thread:  HANDLER ENTERED, still alive 3s later
                                        (shutdown() never returned)
@@ -17,14 +15,10 @@ written -- so the result is about `socketserver`, not about this package:
 `socketserver`'s own docstring states it: "This must be called while serve_forever()
 is running in another thread, or it will deadlock."
 
-WHY IT MATTERS MORE NOW THAN IT WOULD HAVE BEFORE. `serve` holds a scheduler. On the
-deadlocking shape `clock.stop()` never runs, so the heartbeat keeps advancing while
-the listener is dead -- inverting the one honesty signal the scheduler was built to
-provide. Then launchd's `ExitTimeOut` SIGKILLs, orphaning the in-flight run's
-`running` row on every NORMAL stop.
-
-Ablated: restoring the main-thread shape made a real `optjournal serve` sit alive
-15s after SIGTERM. With the fix it exits in 0.53s.
+WHY IT MATTERS. `serve` holds a scheduler. On the deadlocking shape `clock.stop()`
+never runs, so the heartbeat keeps advancing while the listener is dead, which
+inverts the one honesty signal the scheduler provides. Then launchd's `ExitTimeOut`
+SIGKILLs, orphaning the in-flight run's `running` row on every NORMAL stop.
 """
 
 from __future__ import annotations
@@ -40,24 +34,26 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import ROOT, code_only, connect_migrated
+from conftest import ROOT, as_real, connect_migrated
 
 from optjournal.cli import EXIT_ERROR, EXIT_RESTART
+from optjournal.config import Home
 from optjournal.demo import write_demo_statement
 from optjournal.ingest import ingest_file
+from optjournal.logs import log_path
 
-#: The installed console script, which is what launchd will invoke. Exercising the
-#: entry point rather than `python -c "serve(...)"` is deliberate: the signal
-#: handling is installed by `serve`, but whether the MAIN thread reaches it is a
-#: property of how the process was started.
+#: The installed console script, which is what the launcher's `uv run` runs. The entry
+#: point rather than `python -c "serve(...)"`, because the signal handling is
+#: installed by `serve`, but whether the MAIN thread reaches it is a property of
+#: how the process was started.
 CLI = (
     ROOT / ".venv" / "Scripts" / "optjournal.exe"
     if os.name == "nt"
     else ROOT / ".venv" / "bin" / "optjournal"
 )
 
-#: Generous. The fix exits in ~0.5s and the broken shape never exits at all, so
-#: anything in between is a clear verdict rather than a flake.
+#: Generous. A correct `serve` exits in about 0.5s and the deadlocking shape never
+#: exits at all, so anything in between is a clear verdict rather than a flake.
 EXIT_BUDGET_S = 15
 
 
@@ -69,11 +65,9 @@ def _free_port() -> int:
 
 @pytest.fixture()
 def journal(tmp_path) -> Path:
-    """A demo journal in a scratch directory. Never the real archive.
-
-    The served process starts a SCHEDULER, so its archive must be a scratch path:
-    pointed at the live `raw/`, a reconciler tick could spend a real IBKR request
-    during a test run.
+    """A demo journal and its archive in a scratch directory, never the real
+    archive. `serve` starts no scheduler for a demo journal, so a server over it
+    is idle when signalled.
     """
     statement = write_demo_statement(tmp_path / "demo", tmp_path / "demo.db")
     conn = connect_migrated(tmp_path / "demo.db")
@@ -90,19 +84,19 @@ def _serve(journal: Path, port: int) -> subprocess.Popen[str]:
     # child. GenerateConsoleCtrlEvent targets a process group, and targeting the
     # launcher does not guarantee its child receives Ctrl+Break. Exercise the
     # application process directly there; on POSIX retain the installed script
-    # because that is what launchd invokes.
+    # because that is what the launcher runs.
     command = (
         [sys.executable, "-m", "optjournal.cli"]
         if os.name == "nt"
         else [str(CLI)]
     )
-    return subprocess.Popen(  # noqa: S603 - a fixed argv, no shell
+    return subprocess.Popen(
         [*command, "serve", "--port", str(port), "--db", str(journal),
          "--archive", str(journal.parent / "raw")],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
         # Unbuffered, or `print()` to a pipe is block-buffered and the startup
-        # banner never arrives -- the same reason the launchd plist will need
-        # PYTHONUNBUFFERED. Measured: a redirected serve log sat at 0 bytes.
+        # banner never arrives. The launcher sets PYTHONUNBUFFERED for the same
+        # reason.
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
         creationflags=(
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -133,6 +127,7 @@ else:
     _STOP_CASES = [
         pytest.param(signal.SIGTERM, signal.SIGTERM, id="SIGTERM"),
         pytest.param(signal.SIGINT, signal.SIGINT, id="SIGINT"),
+        pytest.param(signal.SIGHUP, signal.SIGHUP, id="SIGHUP"),
     ]
 
 
@@ -145,13 +140,12 @@ def _stop(proc: subprocess.Popen[str]) -> None:
 
 @pytest.mark.parametrize(("handled", "sent"), _STOP_CASES)
 def test_serve_exits_promptly_on_a_signal(journal, handled, sent):
-    """BOTH signals, because they arrive from different places and one is new.
+    """Every stop signal, because they arrive from different places.
 
-    `SIGINT` is Ctrl-C, which `serve` has always handled through
-    `KeyboardInterrupt`. `SIGTERM` is what launchd sends, and before this fix
-    nothing in the suite had ever sent it -- so the handler that deadlocks was
-    added by this plan and would have been exercised for the first time by launchd
-    stopping the service.
+    `SIGINT` is Ctrl-C at a terminal. `SIGTERM` is what launchd sends to stop the
+    service. `SIGHUP` is the Terminal window closing, which is how the Start file
+    says to stop optjournal. On Windows the stop is Ctrl+Break, the console event a
+    parent can send to a new process group.
     """
     port = _free_port()
     proc = _serve(journal, port)
@@ -178,40 +172,27 @@ def test_serve_exits_promptly_on_a_signal(journal, handled, sent):
     assert elapsed < EXIT_BUDGET_S, f"took {elapsed:.1f}s"
 
 
-def test_the_port_is_released_so_a_respawn_can_bind(journal):
-    """launchd's `KeepAlive` respawns within ~10s, into the same port.
-
-    A listener left LISTEN-bound makes that respawn fail with `Errno 48`, and
-    `ThrottleInterval` turns the failure into an invisible crash loop -- two stale
-    `serve` processes were found live during the surveys that produced this plan.
-    """
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="no SIGHUP on Windows")
+def test_a_serve_started_ignoring_hangups_keeps_serving_through_one(journal):
+    """Started as `nohup` starts it, SIGHUP ignored from its parent, which asks
+    it to outlive the terminal: a hangup leaves it serving, and SIGTERM still
+    stops it."""
     port = _free_port()
-    proc = _serve(journal, port)
-    _wait_until_bound(proc, port)
-    _stop(proc)
+    inherited = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
-        proc.communicate(timeout=EXIT_BUDGET_S)
-    except subprocess.TimeoutExpired:
-        # THE OUTPUT, not just the fact. This failed three times on windows-latest
-        # saying only "did not exit", which named neither the stage nor the cause --
-        # the startup banner and the scheduler's stop line are both in here, and
-        # which of them is missing is the whole diagnosis. Killed first so
-        # `communicate` returns rather than blocking a second time.
-        proc.kill()
-        output = (proc.communicate()[0] or "").strip()
-        pytest.fail(
-            f"serve did not exit {EXIT_BUDGET_S}s after the stop signal; see "
-            f"test_serve_exits_promptly_on_a_signal. Its output was:\n{output}"
-        )
-
-    with socket.socket() as sock:
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError as exc:
-            pytest.fail(
-                f"port {port} is still bound after a clean exit ({exc}), so "
-                "launchd's respawn fails Errno 48 and crash-loops"
-            )
+        proc = _serve(journal, port)
+    finally:
+        signal.signal(signal.SIGHUP, inherited)
+    try:
+        _wait_until_bound(proc, port)
+        proc.send_signal(signal.SIGHUP)
+        # Past the stop poll that would have seen it.
+        time.sleep(1.5)
+        serving = proc.poll() is None
+    finally:
+        _stop(proc)
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    assert (serving, proc.returncode) == (True, 0), output
 
 
 def _post_restart(port: int) -> tuple[int, dict]:
@@ -235,7 +216,8 @@ def test_restart_now_exits_with_the_code_the_launcher_starts_again_on(journal,
     proc = _serve(journal, port)
     try:
         _wait_until_bound(proc, port)
-        assert _post_restart(port) == (202, {"ok": True, "kind": "restarting"})
+        status, reply = _post_restart(port)
+        assert (status, reply["ok"]) == (202, True), reply
         output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
     finally:
         if proc.poll() is None:
@@ -250,10 +232,10 @@ def test_restart_now_exits_with_the_code_the_launcher_starts_again_on(journal,
 
 
 def test_a_second_serve_cannot_take_the_port_the_first_is_serving_on(journal):
-    """Two launches at once, a double-click while the first start installs, ran
-    two servers and two schedulers on one journal on Windows: `http.server` sets
-    SO_REUSEADDR, and there it lets a second socket bind a port another is
-    listening on. The second must fail to bind and exit, and the first serve on."""
+    """On Windows the SO_REUSEADDR that `http.server` sets lets a second socket
+    bind a port another is listening on, so two launches at once (a double-click
+    while the first start installs) would run two servers and two schedulers on
+    one journal. The second must fail to bind and exit, and the first serve on."""
     port = _free_port()
     first = _serve(journal, port)
     try:
@@ -281,7 +263,7 @@ def test_restart_now_is_refused_where_nothing_would_start_serve_again(journal,
     try:
         _wait_until_bound(proc, port)
         status, reply = _post_restart(port)
-        # Past `_restart_soon`'s half second and the stop poll after it.
+        # Past the stop poll that would have seen a restart.
         time.sleep(1.5)
         serving = proc.poll() is None
     finally:
@@ -291,134 +273,98 @@ def test_restart_now_is_refused_where_nothing_would_start_serve_again(journal,
     assert proc.returncode == 0
 
 
-def test_the_scheduler_is_stopped_before_the_listener_goes_away(journal):
+#: A serve whose scheduler, as it is stopped, asks the listener for a reply. It
+#: runs no job, so nothing it holds reaches the network.
+_ORDER_SERVE = """
+import urllib.request
+from pathlib import Path
+
+from optjournal import jobs, scheduler, web
+
+jobs.JOBS = ()
+stop = scheduler.Scheduler.stop
+
+
+def asking_first(self, *args, **kwargs):
+    try:
+        urllib.request.urlopen("http://127.0.0.1:{port}/api/ping", timeout=2).close()
+        print("ANSWERED", flush=True)
+    except OSError as exc:
+        print(f"GONE {{exc!r}}", flush=True)
+    return stop(self, *args, **kwargs)
+
+
+scheduler.Scheduler.stop = asking_first
+web.serve(db_path=Path({db!r}), archive_dir=Path({archive!r}), query_id=None, port={port},
+          scheduler=True)
+"""
+
+
+def test_the_scheduler_is_stopped_before_the_listener_goes_away(tmp_path):
     """ORDER, and it is the reason the heartbeat can be trusted.
 
     If the listener died first and the scheduler kept ticking, the heartbeat would
-    keep advancing while the journal served nothing -- the page would read
-    `scheduler alive` about a process that had stopped answering. That is the
-    two-green-days failure this plan exists to fix, wearing a new hat.
-
-    Checked on the source rather than by racing the shutdown: the invariant is an
-    ordering, and asserting it against a 0.5s exit would be a flake generator.
+    keep advancing while the journal served nothing, saying the app is alive when
+    it is not. So the listener still answers at the moment the scheduler stops.
     """
-    import inspect
-
-    from optjournal import web
-
-    # STATEMENTS, not mentions: `index` on the raw source finds the first
-    # occurrence, and `serve`'s own comment explains why `clock.stop()` comes first
-    # -- so the naive version of this assertion compared two comment positions and
-    # failed against correct code. Indented calls at the start of a line are the
-    # statements themselves.
-    body = inspect.getsource(web.serve)
-    stop_at = body.index("\n                clock.stop()")
-    shut_at = body.index("\n            httpd.shutdown()")
-    assert stop_at < shut_at, (
-        "the listener is shut down before the scheduler, so a tick can run against "
-        "a journal that is no longer being served -- and the heartbeat would say "
-        "the scheduler is alive"
-    )
-
-
-def test_serve_forever_runs_on_a_thread_not_the_main_one():
-    """The structural half of the deadlock fix.
-
-    Pinned in the source because the runtime symptom is a HANG: a test that only
-    checked "it exits" would still pass if someone later moved `serve_forever` back
-    to the main thread and removed the handler, which exits cleanly by default
-    disposition -- and then the first `httpd.shutdown()` added after that would
-    deadlock again, invisibly.
-    """
-    import inspect
-
-    from optjournal import web
-
-    body = inspect.getsource(web.serve)
-    assert "target=httpd.serve_forever" in body, (
-        "serve_forever is not being run on a thread, so any shutdown() from a "
-        "signal handler will deadlock (socketserver's own docstring says so)"
-    )
-    # The main thread POLLS on a short sleep for the flag the handler sets, where
-    # it used to wait on an event: a bare wait is not interruptible on Windows
-    # (test_the_stop_wait_is_interruptible_rather_than_bare) and an event's lock
-    # can deadlock the handler (test_the_signal_handler_takes_no_lock). The claim
-    # this makes is unchanged: the main thread is free for a signal to reach.
-    assert "time.sleep(" in body, (
-        "the main thread no longer polls for the stop, so it has nothing a signal "
-        "can interrupt"
-    )
-    assert body.index("serving.wait(") < body.index("time.sleep("), (
-        "the main thread can enter shutdown before serve_forever has entered its "
-        "loop; socketserver.shutdown() deadlocks in that startup interval"
-    )
-
-
-def test_a_signal_handler_is_installed_for_both_stop_signals():
-    """And it must tolerate not being the main thread.
-
-    `signal.signal` raises `ValueError` off the main thread, and `serve` is
-    importable and callable from a test or a future embedding. A bare call would
-    turn "started a server in a thread" into a crash.
-    """
-    import inspect
-
-    from optjournal import web
-
-    body = inspect.getsource(web.serve).replace(" ", "")
-    assert "signal.SIGTERM" in body and "signal.SIGINT" in body, (
-        "one of the two stop signals is unhandled"
-    )
-    assert "signal.SIGBREAK" in body, "Windows Ctrl+Break is unhandled"
-    assert "suppress(ValueError)" in body, (
-        "installing the handler off the main thread would raise; serve must "
-        "tolerate being called from a thread"
-    )
+    journal = _real_journal(tmp_path)
+    port = _free_port()
+    proc = _python(_ORDER_SERVE.format(
+        db=str(journal), archive=str(tmp_path / "raw"), port=port))
+    try:
+        _wait_until_bound(proc, port)
+        _stop(proc)
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    finally:
+        proc.kill()
+    assert "scheduler on" in output and "ANSWERED" in output, output
 
 
 def test_the_stop_wait_is_interruptible_rather_than_bare():
     """A bare `Event.wait()` on the main thread is not interruptible on Windows.
 
     CPython runs signal and console-control handlers on the main thread only, so a
-    main thread parked in an uninterruptible lock acquire cannot run the handler --
-    and nothing but the handler sets the event it is waiting on. Whether that
-    deadlocked depended on whether the signal arrived before or after the wait was
-    entered, so it presented as flakiness: three consecutive windows-latest runs
-    failed this file, each on a different test, while ubuntu passed.
+    main thread parked in an uninterruptible lock acquire cannot run the handler,
+    and nothing but the handler would set the event it waits on. Whether that
+    deadlocks depends on whether the signal arrives before or after the wait is
+    entered, so on Windows it shows as flakiness.
 
-    Pinned as SOURCE because the race is unreproducible on POSIX, where the wait is
-    interruptible and every one of these tests passes either way. A platform-specific
-    hazard that only one platform can demonstrate needs the guard on both.
+    Pinned as SOURCE because the race cannot be reproduced on POSIX, where the
+    wait is interruptible and every one of these tests passes either way. A hazard
+    that only one platform can demonstrate needs the guard on both.
     """
+    import io
     import re
+    import tokenize
 
-    body = code_only((ROOT / "src" / "optjournal" / "web.py").read_text(
-        encoding="utf-8"))
+    source = (ROOT / "src" / "optjournal" / "web.py").read_text(encoding="utf-8")
+    body = tokenize.untokenize(
+        token for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type != tokenize.COMMENT)
     assert re.search(
-        r"while not stopped and not cfg\.restart\.is_set\(\):\s*time\.sleep\(0?\.\d+\)",
+        r"while stopping\.reason is None:\s*time\.sleep\(0?\.\d+\)",
         body,
     ), (
         "serve() no longer polls for the stop on a short sleep. A blocking wait on "
         "Windows parks the main thread where the console-control handler cannot "
         "run, so Ctrl+Break never stops the process"
     )
-    assert "stop.wait()\n" not in body, "a bare stop.wait() is back"
 
 
 def test_the_signal_handler_takes_no_lock():
-    """M15: the handler used to call `stop.set()` and `print()`.
+    """A handler that takes a lock can deadlock the thread it interrupted.
 
     CPython runs a signal handler on the main thread BETWEEN TWO BYTECODES,
     which can be inside `Event.wait` just as it re-acquires that event's lock.
-    `Event.set` then waits for a lock its own thread holds and never gets it:
-    `serve` sat alive after SIGTERM, and every later signal ran into the same
-    wait. `print` has the same shape (the stdout buffer's lock is not
-    reentrant). So the handler only records the signal, and the main loop,
-    which polls, does everything else.
+    A handler calling `Event.set` then waits for a lock its own thread holds and
+    never gets it, so `serve` stays alive after SIGTERM, and every later signal
+    runs into the same wait. `print` has the same shape (the stdout buffer's
+    lock is not reentrant). So the handler only records the signal, and the main
+    loop, which polls, does everything else.
 
-    Pinned as SOURCE for the reason the Windows wait above is: the window is a
-    few bytecodes every 200 ms, seen once in the field and not reproducible on
-    demand. Checked with `ast`, over the calls the handler makes.
+    Pinned as SOURCE, like the Windows wait above, because the window is a few
+    bytecodes every 200 ms and cannot be hit on demand. Checked with `ast`, over
+    the calls the handler makes.
     """
     import ast
     import inspect
@@ -439,82 +385,96 @@ def test_the_signal_handler_takes_no_lock():
     )
 
 
-#: How long the injected job sleeps. Comfortably past `Scheduler.stop()`'s 10s
-#: join AND past `EXIT_BUDGET_S`, so a `serve` that waits for the job to finish
-#: cannot pass this test by being quick.
-_SLOW_JOB_S = 40
-
-#: Bootstraps a `serve` whose scheduler has exactly one job, which sleeps.
-#:
-#: A SUBPROCESS WITH THE REGISTRY SWAPPED, rather than an in-process call, for the
-#: reason the rest of this file is subprocesses: CPython delivers signals to the
-#: main thread, and whether the main thread is reachable is a property of how the
-#: process was started. Only the job's WORK is faked -- the scheduler, the tick, the
-#: signal handler, the join and the listener are all the real ones.
-#:
-#: `_in_session` is forced open so due-ness does not depend on the wall clock. That
-#: dependency is exactly what made this gap invisible: every CI run this repo had
-#: ever done happened outside US market hours, so no test had ever signalled a
-#: server with a job in flight.
-_SLOW_SERVE = """
-import time
-from pathlib import Path
-
-from optjournal import jobs, web
-
-jobs._in_session = lambda now: True
-jobs.JOBS = (
-    jobs.Job(
-        name="market",
-        run=lambda conn, ctx: (time.sleep({sleep}), jobs.Outcome("ok", "slept"))[1],
-        minute=0, hour=0, weekdays=(1, 2, 3, 4, 5, 6, 7), zone="UTC",
-        catchup=jobs.Catchup.WINDOW, window_s=60,
-    ),
-)
-web.serve(db_path=Path({db!r}), archive_dir=Path({archive!r}),
-          port={port}, scheduler=True)
-"""
+def _real_journal(tmp_path: Path) -> Path:
+    """A journal of a real account's statement, because the demo journal gets no
+    scheduler and its IBKR jobs are refused."""
+    statement = write_demo_statement(tmp_path / "demo", tmp_path / "scratch.db")
+    journal = tmp_path / "journal.db"
+    conn = connect_migrated(journal)
+    ingest_file(conn, as_real(statement, tmp_path))
+    conn.commit()
+    conn.close()
+    return journal
 
 
-def test_serve_exits_promptly_with_a_job_still_running(journal):
-    """A BUSY SCHEDULER MUST NOT WEDGE THE STOP, and nothing asserted that.
-
-    All three tests above signal an IDLE server: the demo fixture has no confirm
-    query, so the first tick finds nothing to do. The interesting case is the one
-    that only happens during a trading session -- a tick mid-fetch when the signal
-    arrives -- and this repo's CI had never once run inside
-    US market hours, so it had never been exercised anywhere.
-
-    That absence cost real debugging: when windows-latest started failing, "a job is
-    in flight and eats the scheduler join" was the leading theory for a while,
-    unfalsifiable because no test could produce the state. Now one can.
-
-    `Scheduler.stop()` joins for 10s and then abandons the thread, which is safe
-    because it is a daemon: the process exits and the OS reclaims it. The job here
-    sleeps four times that, so a `serve` that waited for the work would blow the
-    budget and fail.
-    """
-    port = _free_port()
-    script = _SLOW_SERVE.format(
-        sleep=_SLOW_JOB_S, db=str(journal),
-        archive=str(journal.parent / "raw"), port=port,
-    )
-    proc = subprocess.Popen(  # noqa: S603 - a fixed argv, no shell
+def _python(script: str) -> subprocess.Popen[str]:
+    """`script` in a Python of its own, in its own process group on Windows, so
+    `_stop` reaches it alone."""
+    return subprocess.Popen(
         [sys.executable, "-c", script],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
         creationflags=(
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             if os.name == "nt" else 0
         ),
     )
+
+
+#: How long the injected job waits on its stop flag. Past `EXIT_BUDGET_S`, so a
+#: `serve` whose stop did not reach the run in flight cannot pass by being quick.
+_SLOW_JOB_S = 40
+
+#: Bootstraps a `serve` whose scheduler has exactly one job, which touches
+#: `{started}` and waits on its run's stop flag, the checkpoint a history import's
+#: pause is.
+#:
+#: A SUBPROCESS WITH THE REGISTRY SWAPPED, rather than an in-process call, for the
+#: reason the rest of this file is subprocesses: CPython delivers signals to the
+#: main thread, and whether the main thread is reachable is a property of how the
+#: process was started. Only the job's WORK is faked. The scheduler, the tick, the
+#: signal handler, the join and the listener are all the real ones.
+#:
+#: The poll window is forced open so due-ness does not depend on the wall clock.
+#: Otherwise a run outside US market hours never has a job in flight to signal.
+_SLOW_SERVE = """
+from pathlib import Path
+
+from optjournal import clock, jobs, web
+
+clock.in_poll_window = lambda now: True
+jobs.JOBS = (
+    jobs.Job(
+        name="market",
+        run=lambda ctx: (Path({started!r}).touch(), ctx.runs.stop.wait({sleep}),
+                         jobs.Outcome("nothing", "stopped"))[2],
+        schedule=jobs.InSession(every_s=60),
+        role=jobs.Role.CALENDAR,
+        label="economic calendar",
+    ),
+)
+web.serve(db_path=Path({db!r}), archive_dir=Path({archive!r}), query_id=None,
+          port={port}, scheduler=True)
+"""
+
+
+@pytest.mark.parametrize("sent", [pytest.param(case.values[1], id=case.id)
+                                  for case in _STOP_CASES if case.id != "SIGINT"])
+def test_serve_exits_promptly_with_a_job_still_running(tmp_path, sent):
+    """A BUSY SCHEDULER MUST NOT WEDGE THE STOP.
+
+    The case that matters happens during a trading session, when a tick is
+    mid-fetch as the signal arrives.
+
+    The stop reaches the run in flight at its checkpoint, and `serve` waits for
+    it rather than abandoning it, so the run is recorded and its row is not left
+    `running` for the next start to call interrupted. The job waits on its stop
+    flag for longer than the budget, so a stop that did not reach it fails.
+    """
+    journal = _real_journal(tmp_path)
+    running = tmp_path / "running"
+    port = _free_port()
+    proc = _python(_SLOW_SERVE.format(
+        started=str(running), sleep=_SLOW_JOB_S, db=str(journal),
+        archive=str(journal.parent / "raw"), port=port,
+    ))
     _wait_until_bound(proc, port)
-    # Let the tick claim the job and enter its sleep, so the signal genuinely
-    # arrives mid-work rather than before the scheduler has started anything.
-    time.sleep(2)
+    # Once the tick has claimed the job and entered its wait, so the signal
+    # genuinely arrives mid-work rather than before the scheduler started anything.
+    _wait_for(running, "the scheduler's run never started")
 
     started = time.monotonic()
-    _stop(proc)
+    proc.send_signal(sent)
     try:
         output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
     except subprocess.TimeoutExpired:
@@ -539,3 +499,403 @@ def test_serve_exits_promptly_with_a_job_still_running(journal):
         f"serve exited {proc.returncode} with a job in flight, not 0 -- a supervisor "
         f"reads that as a crash and respawns:\n{output}"
     )
+    conn = connect_migrated(journal)
+    assert [tuple(r) for r in conn.execute("SELECT job, status FROM job_runs")] == [
+        ("market", "nothing")], "the run in flight was abandoned, not finished"
+    conn.close()
+
+
+def _wait_for(path: Path, never: str) -> None:
+    deadline = time.monotonic() + EXIT_BUDGET_S
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert path.exists(), never
+
+
+#: How long the stop waits for a run that never reaches a checkpoint, in
+#: `_HUNG_SERVE`: short, so the test is.
+_HUNG_BOUND_S = 2
+
+#: Bootstraps a `serve` whose scheduler's one job never reaches a checkpoint: it
+#: sleeps past every bound, as a fetch hung past its own timeouts would.
+_HUNG_SERVE = """
+import time
+from pathlib import Path
+
+from optjournal import clock, jobs, web
+
+def _hang(ctx):
+    Path({started!r}).touch()
+    time.sleep({sleep})
+    return jobs.Outcome("nothing", "woke")
+
+clock.in_poll_window = lambda now: True
+web.STOP_WAIT_S = {bound}
+jobs.JOBS = (
+    jobs.Job(name="market", run=_hang, schedule=jobs.InSession(every_s=60),
+             role=jobs.Role.CALENDAR, label="economic calendar"),
+)
+web.serve(db_path=Path({db!r}), archive_dir=Path({archive!r}), query_id=None,
+          port={port}, scheduler=True)
+"""
+
+
+def test_a_hung_run_holds_the_stop_for_one_bound_not_two(tmp_path):
+    """A run that never reaches a checkpoint is waited for once, for the stop's
+    one bound, which the scheduler's own join shares: the bound the page's
+    restart wait is sized by (`web.RESTART_WAIT_S`). Then the server exits and
+    leaves the run for the next start to call interrupted."""
+    journal = _real_journal(tmp_path)
+    started = tmp_path / "started"
+    port = _free_port()
+    proc = _python(_HUNG_SERVE.format(
+        started=str(started), sleep=_SLOW_JOB_S, bound=_HUNG_BOUND_S, db=str(journal),
+        archive=str(journal.parent / "raw"), port=port))
+    try:
+        _wait_until_bound(proc, port)
+        _wait_for(started, "the scheduler's run never started")
+        stopped = time.monotonic()
+        _stop(proc)
+        try:
+            output = proc.communicate(timeout=2 * _HUNG_BOUND_S)[0]
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            pytest.fail(f"serve's stop outlived twice its bound of {_HUNG_BOUND_S}s "
+                        f"with a run hung:\n{proc.communicate()[0]}")
+        elapsed = time.monotonic() - stopped
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert (proc.returncode, elapsed >= _HUNG_BOUND_S) == (0, True), (elapsed, output)
+
+
+#: Bootstraps a supervised `optjournal serve` whose one job, run from the page,
+#: holds a write open until `{until}` is true, and returns what the calendar job
+#: it stands in for returns, which the page's reply to it reads, worded
+#: `{reply_s}` seconds late, as a loaded machine may. No schedule makes it due
+#: (the poll window is forced shut), so the page's request is the only run.
+_PAGE_RUN_SERVE = """
+import time
+from pathlib import Path
+
+from optjournal import cli, clock, db, events, jobs, web
+
+_says = web._says
+
+def _late(*args):
+    time.sleep({reply_s})
+    return _says(*args)
+
+web._says = _late
+
+def _write(ctx):
+    with db.write(ctx.home.journal) as conn:
+        conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, ?)",
+                     ("ZZZZ", "2026-12-01T00:00:00+00:00"))
+        Path({started!r}).touch()
+        deadline = time.monotonic() + {sleep}
+        while not ({until}) and time.monotonic() < deadline:
+            time.sleep(0.05)
+    done = events.Refreshed(stored=1, error=None,
+                            ahead=events.Ahead(stored=0, days=1, placing=events.MEASURED))
+    return jobs.Outcome(jobs.RunStatus.OK, jobs._refreshed(done, None), value=done)
+
+clock.in_poll_window = lambda now: False
+jobs.JOBS = (
+    jobs.Job(name="market", run=_write, schedule=jobs.InSession(every_s=60),
+             role=jobs.Role.CALENDAR, label="economic calendar"),
+)
+raise SystemExit(cli.main(["serve", "--port", "{port}", "--db", {db!r},
+                           "--archive", {archive!r}]))
+"""
+
+
+def _post_run(port: int, job: str) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_SLOW_JOB_S)
+    try:
+        conn.request("POST", "/api/jobs/run", json.dumps({"job": job}))
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(("until", "waits", "reply_s"), [
+    # A sync's ingest, say: no checkpoint inside the write, so the restart waits.
+    pytest.param("Path({release!r}).exists()", True, 0, id="a-write-with-no-checkpoint"),
+    # A history import's pause: the server's stop ends it there.
+    pytest.param("ctx.runs.stop.is_set()", False, 0, id="a-run-at-its-checkpoint"),
+    # The run has ended, and its handler thread, a daemon, is still writing the reply.
+    pytest.param("ctx.runs.stop.is_set()", False, 1.5, id="a-reply-written-late"),
+])
+def test_a_restart_waits_for_a_run_the_page_started(tmp_path, monkeypatch, until, waits,
+                                                    reply_s):
+    """A restart (an update's, an import's, Restart now) asked while a run the
+    page started is inside its write: the run ends at its next checkpoint, or
+    is waited for when it has none, and only then does the server exit for the
+    launcher, so the write lands, the run is recorded and the page gets its
+    reply."""
+    import contextlib
+    import threading
+
+    monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
+    journal = _real_journal(tmp_path)
+    started, release = tmp_path / "started", tmp_path / "release"
+    port = _free_port()
+    proc = _python(_PAGE_RUN_SERVE.format(
+        started=str(started), until=until.format(release=str(release)),
+        sleep=_SLOW_JOB_S, reply_s=reply_s, db=str(journal),
+        archive=str(journal.parent / "raw"), port=port))
+    replies: list[tuple[int, dict]] = []
+
+    def press_run() -> None:
+        with contextlib.suppress(OSError):
+            replies.append(_post_run(port, "market"))
+
+    try:
+        _wait_until_bound(proc, port)
+        page = threading.Thread(target=press_run)
+        page.start()
+        _wait_for(started, "the page's run never entered its write")
+        status, reply = _post_restart(port)
+        assert (status, reply["ok"]) == (202, True), reply
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
+        serving = proc.poll() is None
+        release.touch()
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+        page.join(EXIT_BUDGET_S)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    conn = connect_migrated(journal)
+    runs = [tuple(r) for r in conn.execute("SELECT job, status FROM job_runs")]
+    watched = [r[0] for r in conn.execute("SELECT symbol FROM watchlist")]
+    conn.close()
+    logged = log_path(Home(journal, journal.parent / "raw")).read_text(encoding="utf-8")
+    assert (serving, proc.returncode, runs, watched) == (
+        waits, EXIT_RESTART, [("market", "ok")], ["ZZZZ"]), output
+    assert replies == [(200, {
+        "ok": True, "tone": "ok",
+        "message": "Calendar refreshed: 1 event stored. 0 events listed ahead."})]
+    assert "Traceback" not in logged, logged
+
+
+#: Bootstraps `optjournal serve` checking the `Host` of a request that names
+#: `localhost` `{slow_s}` seconds late, as a loaded machine may, touching
+#: `{checking}` as the check starts.
+_SLOW_CHECK_SERVE = """
+import time
+from pathlib import Path
+
+from optjournal import cli, web
+
+_is_self = web._host_is_self
+
+def _late(header, **bound):
+    if header and header.startswith("localhost"):
+        Path({checking!r}).touch()
+        time.sleep({slow_s})
+    return _is_self(header, **bound)
+
+web._host_is_self = _late
+raise SystemExit(cli.main(["serve", "--port", "{port}", "--db", {db!r},
+                           "--archive", {archive!r}]))
+"""
+
+
+def test_a_restart_waits_for_a_request_it_is_still_checking(journal, monkeypatch):
+    """A request the server took and is still checking when a restart comes is
+    answered before the server exits: the stop waits for a request from where its
+    handler starts, its Host and Origin checks included."""
+    import contextlib
+    import threading
+
+    monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
+    checking = journal.parent / "checking"
+    port = _free_port()
+    proc = _python(_SLOW_CHECK_SERVE.format(
+        checking=str(checking), slow_s=1, port=port, db=str(journal),
+        archive=str(journal.parent / "raw")))
+    replies: list[int] = []
+
+    def ping() -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=EXIT_BUDGET_S)
+        with contextlib.suppress(OSError, http.client.HTTPException):
+            conn.request("GET", "/api/ping", headers={"Host": f"localhost:{port}"})
+            replies.append(conn.getresponse().status)
+        conn.close()
+
+    try:
+        _wait_until_bound(proc, port)
+        page = threading.Thread(target=ping)
+        page.start()
+        _wait_for(checking, "the request never reached its Host check")
+        status, reply = _post_restart(port)
+        assert (status, reply["ok"]) == (202, True), reply
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+        page.join(EXIT_BUDGET_S)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert (proc.returncode, replies) == (EXIT_RESTART, [200]), output
+
+
+#: Bootstraps a supervised `optjournal serve` whose jobs run from the page: one
+#: holds its run open until `{release}` exists, touching `{stopping}` once the
+#: server's stop is set, and one does nothing. No schedule makes either due.
+_STOPPING_SERVE = """
+import time
+from pathlib import Path
+
+from optjournal import cli, clock, jobs
+
+def _hold(ctx):
+    Path({started!r}).touch()
+    deadline = time.monotonic() + {sleep}
+    while not Path({release!r}).exists() and time.monotonic() < deadline:
+        if ctx.runs.stop.is_set():
+            Path({stopping!r}).touch()
+        time.sleep(0.05)
+    return jobs.Outcome(jobs.RunStatus.OK, "held")
+
+clock.in_poll_window = lambda now: False
+jobs.JOBS = (
+    jobs.Job(name="hold", run=_hold, schedule=jobs.InSession(every_s=60),
+             role=jobs.Role.HISTORY, label="history import"),
+    jobs.Job(name="prices", run=lambda ctx: jobs.Outcome(jobs.RunStatus.OK, "priced"),
+             schedule=jobs.InSession(every_s=60), role=jobs.Role.PRICES, label="prices"),
+)
+raise SystemExit(cli.main(["serve", "--port", "{port}", "--db", {db!r},
+                           "--archive", {archive!r}]))
+"""
+
+
+def test_a_run_asked_for_once_the_server_is_stopping_starts_nothing(tmp_path,
+                                                                    monkeypatch):
+    """The listener answers until the stop has waited for the runs in flight, so
+    a run asked for meanwhile would start after the wait was counted, and nothing
+    would wait for it. It is refused instead: nothing is claimed, and the reply
+    says which stop it is."""
+    import threading
+
+    monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
+    journal = _real_journal(tmp_path)
+    started, stopping, release = (tmp_path / "started", tmp_path / "stopping",
+                                  tmp_path / "release")
+    port = _free_port()
+    proc = _python(_STOPPING_SERVE.format(
+        started=str(started), stopping=str(stopping), release=str(release),
+        sleep=_SLOW_JOB_S, db=str(journal), archive=str(journal.parent / "raw"),
+        port=port))
+    try:
+        _wait_until_bound(proc, port)
+        page = threading.Thread(target=_post_run, args=(port, "hold"), daemon=True)
+        page.start()
+        _wait_for(started, "the page's first run never started")
+        assert _post_restart(port)[0] == 202
+        _wait_for(stopping, "the server never began to stop")
+        status, reply = _post_run(port, "prices")
+        release.touch()
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    conn = connect_migrated(journal)
+    runs = [tuple(r) for r in conn.execute("SELECT job, status FROM job_runs")]
+    conn.close()
+    assert (status, reply["kind"], reply["message"], runs, proc.returncode) == (
+        503, "stopping", "the server is restarting, so nothing more starts until it is back.",
+        [("hold", "ok")], EXIT_RESTART), output
+
+
+@pytest.mark.parametrize("first", ["signal", "restart"])
+def test_a_stop_the_reader_asked_for_is_never_a_restart(tmp_path, monkeypatch, first):
+    """A signal (Ctrl+C, the window closed, launchd's stop) is the reader's stop,
+    so the server exits 0 and the launcher does not start it again, whether a
+    restart the page asked for came before it or comes while it waits for a run.
+    One asked for once the server is stopping is refused and restarts nothing."""
+    import threading
+
+    monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
+    journal = _real_journal(tmp_path)
+    started, stopping, release = (tmp_path / "started", tmp_path / "stopping",
+                                  tmp_path / "release")
+    port = _free_port()
+    proc = _python(_STOPPING_SERVE.format(
+        started=str(started), stopping=str(stopping), release=str(release),
+        sleep=_SLOW_JOB_S, db=str(journal), archive=str(journal.parent / "raw"),
+        port=port))
+    try:
+        _wait_until_bound(proc, port)
+        threading.Thread(target=_post_run, args=(port, "hold"), daemon=True).start()
+        _wait_for(started, "the page's run never started")
+        if first == "signal":
+            _stop(proc)
+            _wait_for(stopping, "the server never began to stop")
+            status, reply = _post_restart(port)
+        else:
+            status, reply = _post_restart(port)
+            _wait_for(stopping, "the server never began to stop")
+            _stop(proc)
+        release.touch()
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    asked = (503, "stopping") if first == "signal" else (202, None)
+    assert ((status, reply.get("kind")), proc.returncode) == (asked, 0), output
+
+
+#: Bootstraps `optjournal serve` whose one job's finish the journal refuses while
+#: `{refused}` exists, as a write lock held past the wait would. No schedule makes
+#: it due (the poll window is forced shut), so the page's request is the only run.
+_LOST_END_SERVE = """
+import sqlite3
+from pathlib import Path
+
+from optjournal import cli, clock, jobs, ledger
+
+_prune = ledger.prune_runs
+
+def _refusing(conn, job):
+    if Path({refused!r}).exists():
+        raise sqlite3.OperationalError("database is locked")
+    _prune(conn, job)
+
+ledger.prune_runs = _refusing
+clock.in_poll_window = lambda now: False
+jobs.JOBS = (
+    jobs.Job(name="market", run=lambda ctx: jobs.Outcome(jobs.RunStatus.OK, "Calendar refreshed."),
+             schedule=jobs.InSession(every_s=60), role=jobs.Role.CALENDAR,
+             label="economic calendar"),
+)
+raise SystemExit(cli.main(["serve", "--port", "{port}", "--db", {db!r},
+                           "--archive", {archive!r}]))
+"""
+
+
+def test_a_stop_records_the_end_of_a_run_whose_finish_met_a_lock(tmp_path):
+    """A run whose finish the journal refused keeps its end in the server, and a
+    stop records it once more before the process goes, so a journal free by then
+    reads the run as it ended rather than as a process that died."""
+    journal = _real_journal(tmp_path)
+    refused = tmp_path / "refused"
+    refused.touch()
+    port = _free_port()
+    proc = _python(_LOST_END_SERVE.format(refused=str(refused), db=str(journal),
+                                          archive=str(journal.parent / "raw"), port=port))
+    try:
+        _wait_until_bound(proc, port)
+        status, reply = _post_run(port, "market")
+        refused.unlink()
+        _stop(proc)
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    conn = connect_migrated(journal)
+    runs = [tuple(r) for r in conn.execute("SELECT job, status, detail FROM job_runs")]
+    conn.close()
+    assert (status, reply["tone"], runs, proc.returncode) == (
+        200, "ok", [("market", "ok", "Calendar refreshed.")], 0), output

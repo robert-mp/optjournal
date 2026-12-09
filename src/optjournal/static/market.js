@@ -1,14 +1,12 @@
-/* Pure selection policy for the Market tab.
+/* Pure selection policy for the Market tab; market-view.js draws it.
  *
- * The DOM rendering stays in page.html. These functions own the state rules that
- * are easy to get subtly wrong: an empty filter means "all", defaults come from
- * the payload, and a hidden selected day must heal to the next visible event.
+ * An empty facet Set filters nothing out, the defaults come from the payload, and
+ * a selected day the filters hide heals to the first visible day from today on,
+ * else to the latest visible day before it.
  */
 
-export function seedFacets(chosen, facets) {
-  return chosen instanceof Set
-    ? chosen
-    : new Set((facets || []).filter((facet) => facet.default).map((facet) => facet.value));
+export function seedFacets(chosen, defaults) {
+  return chosen instanceof Set ? chosen : new Set(defaults);
 }
 
 export function eventPasses(event, countries, impacts) {
@@ -16,9 +14,8 @@ export function eventPasses(event, countries, impacts) {
     && (impacts.size === 0 || impacts.has(event.impact));
 }
 
-export function facetsAtDefault(chosen, facets) {
-  const wanted = (facets || []).filter((facet) => facet.default).map((facet) => facet.value);
-  return chosen.size === wanted.length && wanted.every((value) => chosen.has(value));
+export function facetsAtDefault(chosen, defaults) {
+  return chosen.size === defaults.length && defaults.every((value) => chosen.has(value));
 }
 
 export function chooseMarketDay(visibleDays, today, selected) {

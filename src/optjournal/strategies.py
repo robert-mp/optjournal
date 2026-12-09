@@ -1,74 +1,90 @@
-"""Grouping orders into the strategies they were placed as.
+"""Naming the shape a position's orders form, and drawing its card.
 
-IBKR reports what happened at order granularity, but a strategy is often
-several orders: this account's first strangle was sold as two orders (a call
-and a put) filled within the same second, each with its own ib_order_id --
-so no amount of order-level grouping can ever show it as one position. This
-module groups *orders* into *strategy groups* and names the shape.
+The window groups orders into the decisions they were placed as
+(`campaigns.cluster_orders`), once, and each card's events are its own orders
+in those groups (`campaigns.Campaign.events`). What lives here is naming the
+shape each event's legs form, and drawing the cards and the Calendar's list
+from the campaigns.
 
-Grouping rule, stated so its limits are visible: consecutive orders on the
-same single underlying whose first fills are within `WINDOW_S` seconds are
-one strategy. Legs of a multi-leg position are placed together -- that is
-what makes them a strategy rather than two opinions -- while distinct
-strategies on the same underlying minutes apart stay separate. An order whose
-legs span several underlyings (rare, but IBKR can report combo exercises that
-way) is never merged with anything: the heuristic only trusts itself on
-single-underlying orders.
-
-Classification is derived from the combined legs, never asserted from order
-count: a strangle is put+call, same expiry, same side, different strikes --
-whether it arrived as one combo order or two singles. Mixed open/close legs
-are a roll (one leg closes an expiry, another opens the next), which is a
-statement about the *fills*, not about position lineage: the episode model in
-`history.py` still ends one episode and starts another, unlinked.
-
-The grouping RULE itself lives in `campaigns.py`, not here, because `stats.py`
-and `serialize.py` resolve positions too (the open-position count, the journal).
-What stays here is naming the shape and aggregating the legs.
+What an event did is decided apart from its shape, once (`kind`): legs that
+close one contract and open another are a roll (one leg closes an expiry,
+another opens the next), which is a statement about the *fills*: the lineage is
+`campaigns.link`'s, which joins the episode a roll ends to the one it starts.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+import sqlite3
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import date
+from typing import Any, Literal, TypedDict
 
-from optjournal import campaigns
-from optjournal.money import FILL_MONEY_FIELDS, Money
+from optjournal import campaigns, ibkr, journal
+from optjournal.cards import Shown
+from optjournal.fills import (
+    OrderId,
+    Position,
+    booked_on,
+    fill_of,
+    order_of,
+    taken_first,
+    underlying,
+)
+from optjournal.history import Episode, days_held, win_rate
+from optjournal.journal import EntryData
+from optjournal.money import FillMoney, Money, MoneyData, fill_money, payload_of
+from optjournal.stored import (
+    Fill,
+    Order,
+    OrderData,
+    OrderLeg,
+    ProvisionalSays,
+    Snapshot,
+    order_data,
+    position_of,
+    provisional,
+)
 
-Row = dict[str, Any]
 
-
-def _underlying(order: Row) -> str | None:
-    """The order's single underlying, or None when it has none or several.
-
-    A stock's underlying IS the stock, so `symbol` is the fallback rather than
-    a guess: reading only `underlying_symbol` left every equities lifecycle
-    nameless, and the Trades tab rendered its card heading as a literal "?"
-    for a position whose ticker sat one column away. Real IBKR data happens to
-    populate `underlyingSymbol` on stock rows, which is why this surfaced only
-    on the synthetic journal -- exactly the kind of gap demo data should be
-    exposing rather than hiding.
-    """
-    names = {
-        str(leg.get("underlying_symbol") or leg.get("symbol") or "")
-        for leg in order.get("legs", ())
-    } - {""}
+def _underlying(order: Order) -> str | None:
+    """The order's single underlying (`fills.underlying`), or None when it has none
+    or several."""
+    names = {underlying(leg.underlying_symbol, leg.symbol) for leg in order.legs} - {""}
     return names.pop() if len(names) == 1 else None
 
 
-def classify(legs: list[Row]) -> str:
-    """Name the shape the combined legs form.
+#: What an event did: opened a position, closed one, or both at once, a roll.
+Kind = Literal["open", "close", "roll"]
+
+#: How a Trades card stands: still open, or decided (`Card.is_decided`).
+LifecycleStatus = Literal["open", "closed"]
+
+
+def kind(legs: Sequence[OrderLeg]) -> Kind:
+    """What the legs did, read from their open/close markers: a roll where some
+    contract closed that the event did not open and another opened that it did not
+    close, else a close where any closed."""
+    closing = {leg.conid for leg in legs if ibkr.closes(leg.open_close)}
+    opening = {leg.conid for leg in legs if not ibkr.closes(leg.open_close)}
+    return ("roll" if closing - opening and opening - closing
+            else "close" if closing else "open")
+
+
+def classify(legs: Sequence[OrderLeg]) -> str:
+    """Name the shape the combined legs form, whatever they did (`kind`).
 
     Derived, not assumed: the same rules apply whether the legs arrived as
-    one combo order or as several single-leg orders grouped by time.
+    one combo order or as several single-leg orders grouped by time. Named over
+    the contracts they hold, a leg each, so one contract filled through several
+    orders (a scale-in, a resubmit after a partial fill) is one leg of the shape,
+    read off its first.
     """
-    if not legs:
-        return "Empty"
-    oc = {str(leg.get("open_close") or "").upper() for leg in legs}
-    if len(oc) > 1:
-        return "Roll"
-    closing = oc == {"C"}
-    suffix = " close" if closing else ""
+    first: dict[str | None, OrderLeg] = {}
+    for leg in legs:
+        first.setdefault(leg.conid, leg)
+    legs = list(first.values())
     if len(legs) == 1:
         # Named from the leg itself, like every other shape here -- IBKR
         # sends no strategy field to read (verified against the raw
@@ -76,371 +92,297 @@ def classify(legs: list[Row]) -> str:
         # volatilityOrderLink are all empty on option trades, and no
         # combo/strategy vocabulary exists anywhere in a statement).
         # Direction is the POSITION'S, not the fill's: a BUY that closes
-        # closes a short, so the buyback of a short put reads "Short put
-        # close", never "Long put". A leg without a right (a stock leg in
-        # the equities view) or without an open/close marker keeps the old
-        # generic label rather than guessing a direction.
+        # closes a short, so the buyback of a short put is a "Short put",
+        # never a "Long put". A leg without a right (a stock leg in the
+        # equities view) or without an open/close marker keeps the generic
+        # name rather than guessing a direction; whether it closed is its
+        # kind, known from open_close alone.
         leg = legs[0]
-        right = {"P": "put", "C": "call"}.get(str(leg.get("put_call") or "").upper())
-        side = str(leg.get("buy_sell") or "").upper()
-        oc_leg = str(leg.get("open_close") or "").upper()
-        if right is None or side not in ("BUY", "SELL") or oc_leg not in ("O", "C"):
-            # The suffix still applies. Dropping it here was a real defect
-            # rather than a cosmetic one: a stock leg never has a right, so
-            # every equities lifecycle gave its opening AND its closing event
-            # the identical label "Single leg", and the Trades tab decides an
-            # event's caption by comparing the event label to the lifecycle's
-            # ("X" -> Opened, "X close" -> Closed). Both matched the first
-            # case, so a share SALE that closed the position was captioned
-            # "Opened" while its own action chip beside it read STC. The
-            # direction is what cannot be guessed without a right; whether
-            # the order closed is known from open_close alone.
-            return f"Single leg{suffix}"
-        opened_long = (side == "BUY") == (oc_leg == "O")
-        return f"{'Long' if opened_long else 'Short'} {right}{suffix}"
+        right = {"P": "put", "C": "call"}.get(leg.put_call or "")
+        side = leg.buy_sell or ""
+        marker = leg.open_close
+        if right is None or side not in ("BUY", "SELL") or not (
+                ibkr.closes(marker) or ibkr.opens(marker)):
+            return "Single leg"
+        opened_long = (side == "BUY") != ibkr.closes(marker)
+        return f"{'Long' if opened_long else 'Short'} {right}"
 
-    rights = {str(leg.get("put_call") or "").upper() for leg in legs}
-    strikes = {leg.get("strike") for leg in legs}
-    expiries = {leg.get("expiry") for leg in legs}
-    sides = {str(leg.get("buy_sell") or "").upper() for leg in legs}
+    rights = {leg.put_call or "" for leg in legs}
+    strikes = {leg.strike for leg in legs}
+    expiries = {leg.expiry for leg in legs}
+    sides = {leg.buy_sell or "" for leg in legs}
 
     if len(legs) == 2:
         if rights == {"P", "C"} and len(sides) == 1 and len(expiries) == 1:
-            return ("Straddle" if len(strikes) == 1 else "Strangle") + suffix
+            return "Straddle" if len(strikes) == 1 else "Strangle"
         if len(rights) == 1 and len(expiries) == 1 and len(strikes) == 2:
             name = "Put" if rights == {"P"} else "Call"
-            return f"{name} vertical{suffix}"
+            return f"{name} vertical"
         if len(rights) == 1 and len(expiries) == 2:
-            kind = "calendar" if len(strikes) == 1 else "diagonal"
+            spread = "calendar" if len(strikes) == 1 else "diagonal"
             name = "Put" if rights == {"P"} else "Call"
-            return f"{name} {kind}{suffix}"
+            return f"{name} {spread}"
     if len(legs) == 4 and rights == {"P", "C"}:
-        return ("Iron butterfly" if len(strikes) == 3 else "Iron condor") + suffix
-    return f"{len(legs)}-leg combo{suffix}"
+        return "Iron butterfly" if len(strikes) == 3 else "Iron condor"
+    return f"{len(legs)}-leg combo"
 
 
-def strategy_groups(orders: list[Row]) -> list[Row]:
-    """Orders folded into the strategies they were placed as, newest first.
+@dataclass(frozen=True, slots=True)
+class Event:
+    """Orders one position placed together (`campaigns.Campaign.events`), as the
+    position took them, the shape their legs form and what they did."""
 
-    Input is `orders_data` output (each order carrying its legs); output rows
-    keep every order intact under `orders` so the view can show the strategy
-    as one position with its constituent legs beneath. Totals are sums of the
-    member orders' totals, so a group of one is exactly its order.
+    shape: str
+    kind: Kind
+    orders: tuple[Order, ...]
 
-    The window rule is `campaigns.cluster_orders`, so the Trades tab and the
-    scoreboard group the same fills the same way by construction.
+    @property
+    def label(self) -> str:
+        """The event as a reader is told it: a roll as one, a close as the shape
+        it closed."""
+        if self.kind == "roll":
+            return "Roll"
+        return f"{self.shape} close" if self.kind == "close" else self.shape
+
+    @property
+    def legs(self) -> list[OrderLeg]:
+        return [leg for order in self.orders for leg in order.legs]
+
+    @property
+    def underlying(self) -> str | None:
+        """What it is written on, read off the first order: the window joins
+        orders on one underlying only (`campaigns.cluster_orders`). An order whose
+        legs are written on several reads as its `underlyings`, which lists them."""
+        return _underlying(self.orders[0]) or self.orders[0].underlyings
+
+    @property
+    def first_fill_at(self) -> str:
+        return min(str(order.first_fill_at or "") for order in self.orders)
+
+    @property
+    def money(self) -> FillMoney:
+        """Charged from the legs, not summed from the orders' figures
+        (`money.fill_money` says why)."""
+        return fill_money(self.legs)
+
+    @property
+    def realized_pnl(self) -> Money | None:
+        """What IBKR booked on its fills, or None for an opening, which realises
+        nothing: "realised 0.00" beside an opening credit reads as a trade that
+        made nothing rather than one that has not finished."""
+        return None if self.kind == "open" else self.money.realized_pnl
+
+
+def _event(orders: Sequence[Order]) -> Event:
+    legs = [leg for order in orders for leg in order.legs]
+    return Event(classify(legs), kind(legs), tuple(orders))
+
+
+@dataclass(frozen=True, slots=True)
+class Card:
+    """One position's card: its campaign, the events it draws, and the state of
+    the episodes a trade type keeps of it (`position_groups`)."""
+
+    campaign: campaigns.Campaign
+    #: The episodes of its campaign a trade type keeps (`position_groups`), every
+    #: one where it keeps them all: what its events, dates and positions read.
+    episodes: tuple[Episode, ...]
+    #: Its campaign's anchor (`campaigns.Campaign.anchor`), which every card has:
+    #: a campaign with no fill of its own has no event either.
+    anchor: str
+    #: Oldest first, so the first opened it.
+    events: tuple[Event, ...]
+    is_decided: bool
+    #: When its first kept episode opened, None when that was before the archive
+    #: began, as the episode's own is (`history.Episode.opened_at`).
+    opened_at: str | None
+    #: When the last kept episode closed; None while undecided.
+    closed_at: str | None
+    #: See `_unrealized`. None on a decided card.
+    unrealized: Money | None
+
+    @property
+    def opening(self) -> Event:
+        """The event it opened with, or for a position opened before the archive
+        began, its first on record. Its shape names the position; later events
+        (closes, rolls) are its history, not its identity."""
+        return self.events[0]
+
+    @property
+    def legs(self) -> list[OrderLeg]:
+        return [leg for event in self.events for leg in event.legs]
+
+    @property
+    def money(self) -> FillMoney:
+        """Charged from the same leaf rows again, through every event's orders."""
+        return fill_money(self.legs)
+
+    @property
+    def realized_pnl(self) -> Money | None:
+        """What IBKR booked on its fills, or None while no leg has closed anything."""
+        if not any(ibkr.closes(leg.open_close) for leg in self.legs):
+            return None
+        return self.money.realized_pnl
+
+    @property
+    def fill_ids(self) -> set[str]:
+        """The trade ids of the fills its legs are made of: those its kept episodes
+        took, every one of which its events draw (`position_groups`)."""
+        return {part.trade_id for episode in self.episodes
+                for part in episode.fill_parts.values()}
+
+
+def _share(order: Order, took: Mapping[str | None, Sequence[Fill]]) -> Order:
+    """`order` as one position took it: the legs it took fills of, each as those
+    fills make it (`stored.OrderLeg.over`), so its count, its first fill and its
+    figures are its own. The whole order where only one position took it."""
+    legs = tuple(leg.over(took[leg.conid]) for leg in order.legs if leg.conid in took)
+    times = [leg.first_fill_at for leg in legs if leg.first_fill_at]
+    ends = [leg.last_fill_at for leg in legs if leg.last_fill_at]
+    return replace(order, legs=legs, fills=sum(leg.fills for leg in legs),
+                   first_fill_at=min(times, default=order.first_fill_at),
+                   last_fill_at=max(ends, default=order.last_fill_at))
+
+
+def _by_day(order: Order, of_leg: Mapping[tuple[OrderId, str | None], Sequence[Fill]]) -> Order:
+    """`order`, each leg a row per trade date: the fills of it in `of_leg` booked
+    on that day (`fills.booked_on`), as the day's cell books their money."""
+    legs: list[OrderLeg] = []
+    for leg in order.legs:
+        days: dict[str | None, list[Fill]] = {}
+        for fill in of_leg.get((order.key, leg.conid), ()):
+            days.setdefault(booked_on(fill.trade_date, fill.date_time), []).append(fill)
+        legs.extend(leg.over(days[day]) for day in sorted(days, key=str))
+    return replace(order, legs=tuple(legs))
+
+
+def _listed(order: Order, of_leg: Mapping[tuple[OrderId, str | None], Sequence[Fill]]) -> Order:
+    """`order` with the legs it holds fills of in `of_leg`, each over those fills."""
+    return replace(order, legs=tuple(leg.over(of_leg[order.key, leg.conid])
+                                     for leg in order.legs if (order.key, leg.conid) in of_leg))
+
+
+def calendar_events(
+    campaign_list: Sequence[campaigns.Campaign],
+    orders: Sequence[Order],
+    fills: Sequence[Fill],
+) -> list[Event]:
+    """The events the Calendar's day detail lists, newest first.
+
+    The Trades cards' events, with two differences, both because the day detail
+    lists the day's executions. An order two positions divided is listed once
+    and whole, in the card that took its first execution, since a reversal is
+    one execution; it is taken by both, so the tie goes to the position it
+    closed. And each leg is listed as a row per trade date (`_by_day`), from
+    `fills`, the ones the view keeps as it keeps them (`scope.Scope.read`), so a day
+    lists the fills its cell counts: an order holding none is not listed. Each
+    event is named from the legs it lists, as a card's is from those it draws, so
+    under a trade type the leg a roll kept is named for what it did.
     """
-    # Clustered under the order id with the broker after it, so two brokers'
-    # order 5000 are two orders and ties still break on the id.
-    by_key = {"\x1f".join(_order_key(o)[::-1]): o for o in orders}
-    out = [
-        _event([by_key[key] for key in keys])
-        for keys in campaigns.cluster_orders(
-            (key, o.get("first_fill_at"), _underlying(o)) for key, o in by_key.items()
-        )
-    ]
-    out.sort(key=lambda g: g["first_fill_at"], reverse=True)
-    return out
-
-
-def _event(members: list[Row]) -> Row:
-    """One strategy event: the orders placed together, named and totalled."""
-    legs = [leg for o in members for leg in o.get("legs", ())]
-    return {
-        "underlying": _underlying(members[0]) or members[0].get("underlyings"),
-        "label": classify(legs),
-        "order_ids": [str(o.get("ib_order_id")) for o in members],
-        "first_fill_at": min(str(o.get("first_fill_at") or "") for o in members),
-        "fills": sum(o.get("fills") or 0 for o in members),
-        # Aggregated from `legs` -- the leaf fill rows already in hand --
-        # rather than by summing the orders' own figures. The base is the
-        # same either way, but the gate must be asked against the union of
-        # THESE legs' currencies: a group whose legs span currencies has no
-        # exact figure, and re-gating an already-gated order total cannot
-        # tell a withheld native from an absent one.
-        **{f: Money.from_rows(legs, f).payload() for f in FILL_MONEY_FIELDS},
-        # Whether `realized_pnl` holds a close the journal priced from the fills,
-        # which the next statement replaces with IBKR's.
-        "pnl_estimated": any(leg.get("pnl_estimated") for leg in legs),
-        "orders": members,
-    }
-
-
-def _order_key(order: Row) -> tuple[str, str]:
-    """An order's identity: `(broker, order id)`, since an order id is the
-    issuing broker's own and two brokers can both number one 5000."""
-    return str(order.get("broker") or ""), str(order.get("ib_order_id"))
-
-
-def _campaign_of_order(
-    campaign_list: list[campaigns.Campaign],
-) -> dict[tuple[str, str], list[int]]:
-    """Which campaigns each order filled, so an event is placed by its own orders.
-
-    The campaign carries them because the leg views aggregate per contract and so
-    carry no fill id for an event to join on.
-
-    A LIST, because one order can fill two campaigns: its fills can end one
-    position and begin the next, a fill through zero (IBKR's `C;O`) most plainly,
-    so its order belongs to the decision it ended and the one it began. Keeping a
-    single index let the last campaign win, and the order was then drawn in one
-    card only, and the other read its opening date and its proceeds from whatever
-    event was left to it.
-    """
-    out: dict[tuple[str, str], list[int]] = {}
+    by_id = {order.key: order for order in orders}
+    of_leg: dict[tuple[OrderId, str | None], list[Fill]] = {}
+    for fill in fills:
+        of_leg.setdefault((order_of(fill.account_id, fill.ib_order_id, fill.trade_id),
+                           fill.conid), []).append(fill)
+    kept = {order for order, _ in of_leg}
+    first: dict[OrderId, tuple[tuple[Any, ...], int]] = {}
     for index, camp in enumerate(campaign_list):
-        for key in camp.orders:
-            out.setdefault(key, []).append(index)
+        for order, by_contract in campaigns.took(camp.episodes).items():
+            when = (min((*taken_first(part.date_time, part.trade_id),
+                         not ibkr.closes(part.open_close))
+                        for parts in by_contract.values() for part in parts), index)
+            if order not in first or when < first[order]:
+                first[order] = when
+    out = [replace(_event([_listed(order, of_leg) for order in listed]),
+                   orders=tuple(_by_day(order, of_leg) for order in listed))
+           for index, camp in enumerate(campaign_list) for group in camp.events
+           if (listed := [by_id[order] for order in group
+                          if first[order][1] == index and order in kept])]
+    out.sort(key=lambda event: event.first_fill_at, reverse=True)
     return out
-
-
-def _leg_part(leg: Row, part: Mapping[str, Any] | None) -> Row:
-    """One campaign's share of a leg two campaigns divided, or the leg itself.
-
-    `part` is `campaigns.Campaign.leg_parts`: the leg's own summed columns as this
-    campaign took them, so it overlays the leg and the rest (the contract, the
-    side, the currency) stays. Its marker is what makes a closing share read STC
-    and an opening one STO.
-    """
-    if part is None:
-        return leg
-    out = {**leg, **part}
-    out["money"] = {f: Money.from_rows([out], f).payload()
-                    for f in FILL_MONEY_FIELDS}
-    return out
-
-
-def _order_part(order: Row, camp: campaigns.Campaign) -> Row:
-    """The order as one campaign filled it, when another filled the rest.
-
-    Its own totals are re-read from the legs it now carries, so the part's fill
-    count and first fill are its own and not the whole order's.
-    """
-    oid = str(order.get("ib_order_id"))
-    legs = [_leg_part(leg, camp.leg_parts.get((oid, str(leg.get("conid")))))
-            for leg in order.get("legs", ())]
-    times = [str(leg["first_fill_at"]) for leg in legs if leg.get("first_fill_at")]
-    ends = [str(leg["last_fill_at"]) for leg in legs if leg.get("last_fill_at")]
-    return {
-        **order,
-        "legs": legs,
-        "fills": sum(leg.get("fills") or 0 for leg in legs),
-        "first_fill_at": min(times, default=order.get("first_fill_at")),
-        "last_fill_at": max(ends, default=order.get("last_fill_at")),
-        **{f: Money.from_rows(legs, f).payload() for f in FILL_MONEY_FIELDS},
-    }
-
-
-def _first_taker(
-    order: Row, indices: list[int], campaign_list: list[campaigns.Campaign],
-) -> int:
-    """Of the campaigns dividing an order, the one that took its first execution.
-
-    A reversal's one execution is taken by both, so the tie goes to the position
-    it closed (`campaigns.first_taken`).
-    """
-    oid = str(order.get("ib_order_id"))
-
-    def first(index: int) -> tuple[str, bool]:
-        return min(
-            (campaigns.first_taken(part)
-             for (order_id, _conid), part in campaign_list[index].leg_parts.items()
-             if order_id == oid),
-            default=("\uffff", True),
-        )
-
-    return min(indices, key=lambda index: (first(index), index))
-
-
-def _campaign_events(
-    orders: list[Row], campaign_list: list[campaigns.Campaign], *, divide: bool,
-) -> list[tuple[int | None, Row]]:
-    """Every strategy event with the campaign that filled it, newest first.
-
-    The event grouping reads orders, which carry no note codes, so it puts two
-    positions' expirations in one event (IBKR stamps both 16:20:00) after the
-    campaigns have kept the positions apart. Split along campaign lines, each
-    position keeps its own expiry, while a spread's legs expiring together (one
-    campaign) stay one event.
-
-    An order two campaigns filled joins both when `divide`, each part carrying
-    its own share of the leg (`_order_part`), which is how the cards draw it. The
-    Calendar lists a day's executions instead, so there the order stays whole, in
-    the campaign that took its first execution (`_first_taker`). `None` for an
-    event no campaign claims.
-    """
-    campaigns_of_order = _campaign_of_order(campaign_list)
-    out: list[tuple[int | None, Row]] = []
-    for event in strategy_groups(orders):
-        parts: dict[int | None, list[Row]] = {}
-        for order in event["orders"]:
-            found = campaigns_of_order.get(_order_key(order), [])
-            if len(found) > 1 and not divide:
-                found = [_first_taker(order, found, campaign_list)]
-            if len(found) <= 1:
-                # An order drawn in one place is drawn whole.
-                parts.setdefault(found[0] if found else None, []).append(order)
-            else:
-                for index in found:
-                    parts.setdefault(index, []).append(
-                        _order_part(order, campaign_list[index]))
-        if len(parts) == 1:
-            out.append((next(iter(parts)), event))
-        else:
-            out.extend((index, _event(members))
-                       for index, members in parts.items())
-    return out
-
-
-def campaign_events(
-    orders: list[Row], campaign_list: list[campaigns.Campaign],
-) -> list[Row]:
-    """`strategy_groups`, with no event straddling two campaigns, newest first.
-
-    What the Calendar's day detail reads. Its events are the Trades cards' events,
-    with one difference: an order two positions divided is listed once and whole,
-    because the day detail lists the day's executions, and a reversal is one. See
-    `_campaign_events`.
-    """
-    return [event for _index, event in
-            _campaign_events(orders, campaign_list, divide=False)]
 
 
 def position_groups(
-    orders: list[Row],
+    campaign_list: Sequence[campaigns.Campaign],
+    orders: Sequence[Order],
     *,
-    episodes: list[Any],
-    campaign_list: list[campaigns.Campaign],
-    marks: Mapping[tuple[str, str, str], Row | None] | None = None,
-) -> list[Row]:
-    """Strategy events linked into position lifecycles, newest first.
+    marks: Mapping[Position, Snapshot],
+    in_scope: Callable[[Episode], bool] | None = None,
+) -> list[Card]:
+    """Each campaign's card, newest first.
 
-    An opened-then-closed single leg is one position, not two trades -- and
-    the accounting layer already knows it: `history.py` FIFO-matches fills
-    into per-conid episodes, so the open and the close share an episode.
+    An opened-then-closed single leg is one position, not two trades:
+    `history.py` walks each position from flat to flat, so the open and the
+    close share an episode.
 
     The union itself is `campaigns.link`'s, handed in rather than recomputed, so
     this card and the open-position count read the same positions.
 
-    Two deliberate consequences, both `campaigns.py`'s:
-
-    * A re-opened contract later is a NEW episode, so it starts a new
-      lifecycle rather than reviving the old card.
-    * A roll shares an episode with the old lifecycle AND opens a new one --
-      the union links the whole chain into one campaign card. That is the
-      intended reading of a roll: one continuing decision, with each fill's
-      P&L still landing on its own trade date underneath.
-
-    Events whose orders map to no episode (nothing but snapshots, or an
-    unmatched category) stay as singleton lifecycles.
-
-    An order whose fills ended one position and began the next is drawn in both
-    cards, each with its own share (`_campaign_events`), so every fill's
-    quantity and money is drawn once across the cards. A card's `fills` counts
-    every execution it draws, so a split `C;O` one counts in both of its cards:
-    no total adds cards' fills up, and the ones that count executions across
-    cards (the Dashboard's, the Calendar's) count each once.
+    Each event is the card's own orders in one of the window's groups, each as
+    its position took it (`_share`): an order whose fills ended one position and
+    began the next is drawn in both cards, each with its own share, so every
+    fill's quantity and money is drawn once across the cards. Each order's
+    `fills` counts every execution its card draws, so a split `C;O` one counts in
+    both of its cards: no total adds cards' fills up, and the ones that count
+    executions across cards (the Dashboard's, the Calendar's) count each once.
 
     Realised P&L is what IBKR booked on the card's fills, the money rule in
     `stats.py`, so a partial close or a roll's closed leg shows on the open card
     the day the Calendar books it, and on the event that holds the fill (each
-    event's own `realized_pnl`). None while no leg has closed anything. On a
-    decided card it equals `Campaign.realized`: the same fills, summed per
-    contract.
+    event's own `realized_pnl`).
 
-    Unrealised P&L is the newest statement's mark on each contract still held:
-    `marks` maps a position, `(broker, account_id, conid)`, to that row's
-    `unrealized`, or to None where the row carried no figure. See `_unrealized`
-    for why it is all or nothing.
+    Unrealised P&L is the newest statement's on each position still held: `marks`
+    maps a `Position` to its row there. See `_unrealized` for why it is all or
+    nothing.
+
+    `in_scope` is what a trade type keeps of each episode (`scope.Scope`): a
+    card's status, positions and unrealised read only the episodes it keeps, as
+    the open count does, its events only their fills, so an order whose legs the
+    type keeps one of is drawn with that leg alone, and a card keeping none is
+    not drawn.
     """
-    # Keyed by campaign index, or by the event's own position when no campaign
-    # claims it -- a unique key, so an unlinked event stays a card of its own
-    # rather than pooling every orphan into one. The index comes from the split
-    # itself: a reversal order's two parts differ only in which campaign claimed
-    # them, so reading it back off the event's order ids could not tell them
-    # apart.
-    grouped: dict[tuple[bool, int], list[Row]] = {}
-    for position, (index, event) in enumerate(
-        _campaign_events(orders, campaign_list, divide=True)
-    ):
-        key = (True, index) if index is not None else (False, position)
-        grouped.setdefault(key, []).append(event)
-
-    out: list[Row] = []
-    for (linked, index), members in grouped.items():
-        members.sort(key=lambda e: str(e.get("first_fill_at") or ""))
-        opening = members[0]
-        camp = campaign_list[index] if linked else None
-        eps = [episodes[i] for i in camp.episode_indices] if camp else []
-        # Down to the same leaf rows again, through every event's orders.
-        legs = [lg for ev in members for o in ev.get("orders", ())
-                for lg in o.get("legs", ())]
-        out.append({
-            "underlying": opening.get("underlying"),
-            # The shape it was OPENED as names the position; later events
-            # (closes, rolls) are its history, not its identity.
-            "label": opening.get("label"),
-            "status": "closed" if camp and camp.is_decided else "open",
-            "opened_at": opening.get("first_fill_at"),
-            "closed_at": camp.closed_at if camp else None,
-            "conids": list(camp.conids) if camp else [],
-            # The handle anything keyed on this DECISION uses -- today the
-            # journal entry. `campaigns.Campaign.anchor`: the lowest order id the
-            # decision filled under, which survives the rebuild this whole
-            # structure goes through on every ingest. None for a card no campaign
-            # claims (snapshots only), and the page renders that as a decision it
-            # cannot yet attach writing to rather than hiding the button.
-            "anchor": camp.anchor if camp else None,
-            # Hand-made links that built this card, so the page can offer to
-            # undo exactly those and nothing the window decided.
-            "links": [list(pair) for pair in camp.links] if camp else [],
-            "episodes": len(eps),
-            "fills": sum(e.get("fills") or 0 for e in members),
-            "proceeds": Money.from_rows(legs, "proceeds").payload(),
-            "realized_pnl": (
-                Money.from_rows(legs, "realized_pnl").payload()
-                if any("C" in str(lg.get("open_close") or "").upper() for lg in legs)
-                else None
-            ),
-            "pnl_estimated": any(ev["pnl_estimated"] for ev in members),
-            "unrealized": (
-                _unrealized([(str(e.broker), str(e.account_id), str(e.conid))
-                             for e in eps if not e.is_closed], marks or {})
-                if camp and not camp.is_decided else None
-            ),
-            "events": members,
-        })
-    out.sort(key=lambda p: str(p["opened_at"] or ""), reverse=True)
-    return out
-
-
-def fill_shapes(
-    cards: list[Row], campaign_list: list[campaigns.Campaign], episodes: list[Any],
-) -> dict[tuple[str, str], str]:
-    """The shape each closing fill's card was opened as, by `(broker, trade id)`.
-
-    What `stats.strategy_ranking` ranks under. `cards` are `position_groups`'
-    over the same campaigns. A fill through zero (`C;O`) is in two cards, and
-    its P&L is the closing half's, so it takes the shape of the card it closed.
-    """
-    label_of = {card["anchor"]: card["label"] for card in cards
-                if card.get("anchor") and card.get("label")}
-    out: dict[tuple[str, str], str] = {}
+    by_id = {order.key: order for order in orders}
+    out: list[Card] = []
     for camp in campaign_list:
-        label = label_of.get(camp.anchor)
-        if label is None:
+        eps = tuple(e for e in camp.episodes if in_scope is None or in_scope(e))
+        took = campaigns.took(eps)
+        events = sorted(
+            (_event([_share(by_id[order], took[order]) for order in shown])
+             for group in camp.events if (shown := [order for order in group if order in took])),
+            key=lambda event: event.first_fill_at)
+        if not events or camp.anchor is None:
             continue
-        for i in camp.episode_indices:
-            episode = episodes[i]
-            for trade_id, part in episode.fill_parts.items():
-                if "C" in part.open_close.upper():
-                    out[(str(episode.broker), str(trade_id))] = label
+        decided = all(e.is_closed for e in eps)
+        held = tuple(e.position for e in eps if not e.is_closed)
+        out.append(Card(
+            campaign=camp,
+            episodes=eps,
+            anchor=camp.anchor,
+            events=tuple(events),
+            is_decided=decided,
+            opened_at=None if (first := campaigns.first_opened(eps)) is None
+            else first.opened_at,
+            closed_at=max((str(e.closed_at) for e in eps if e.closed_at),
+                          default=None) if decided else None,
+            unrealized=None if decided else _unrealized(held, marks),
+        ))
+    out.sort(key=lambda card: card.opening.first_fill_at, reverse=True)
     return out
 
 
-def _unrealized(
-    held: list[tuple[str, str, str]], marks: Mapping[tuple[str, str, str], Row | None]
-) -> Row | None:
+def fill_shapes(cards: Sequence[Card]) -> dict[str, str]:
+    """The shape each closing fill's card was opened as, by trade id.
+
+    What `stats.strategy_ranking` ranks under. A fill through zero (`C;O`) is in
+    two cards, and its P&L is the closing half's, so it takes the shape of the
+    card it closed.
+    """
+    return {str(trade_id): card.opening.shape for card in cards
+            for episode in card.campaign.episodes
+            for trade_id, part in episode.fill_parts.items() if ibkr.closes(part.open_close)}
+
+
+def _unrealized(held: Sequence[Position], marks: Mapping[Position, Snapshot]) -> Money | None:
     """The summed mark on the contracts still held, or None unless each has one.
 
     All or nothing because a position opened since the newest statement has no
@@ -448,8 +390,337 @@ def _unrealized(
     the position's, and a position with no row at all would read as flat, €0.00,
     when the journal simply has no price for it yet.
     """
-    known = [mark for mark in map(marks.get, held) if mark is not None]
+    known = [row.unrealized for row in map(marks.get, held)
+             if row is not None and row.unrealized is not None]
     if not held or len(known) < len(held):
         return None
-    return Money.charged(
-        (mark["base"], mark["native"], mark["ccy"]) for mark in known).payload()
+    return Money.charged(known)
+
+
+class EventData(TypedDict):
+    """One event of a card, or of the Calendar's list (`event_data`)."""
+
+    label: str
+    kind: Kind
+    shape: str
+    order_ids: list[str]
+    first_fill_at: str
+    realized_pnl: MoneyData | None
+    pnl_estimated: bool
+    orders: list[OrderData]
+
+
+class LifecycleData(TypedDict):
+    """One Trades card (`lifecycle_data`)."""
+
+    underlying: str | None
+    label: str
+    status: LifecycleStatus
+    opened_at: str | None
+    closed_at: str | None
+    holding_days: int | None
+    anchor: str
+    filed: str | None
+    links: list[list[str]]
+    link_candidates: list[str]
+    realized_pnl: MoneyData | None
+    pnl_estimated: bool
+    unrealized: MoneyData | None
+    events: list[EventData]
+
+
+def event_data(event: Event) -> EventData:
+    """One event of a card, or of the Calendar's list (`strategies.Event`)."""
+    money = event.money
+    return {
+        "label": event.label,
+        # What it did, decided once, so no reader parses it out of the label.
+        "kind": event.kind,
+        "shape": event.shape,
+        "order_ids": [order.ib_order_id for order in event.orders
+                      if order.ib_order_id is not None],
+        "first_fill_at": event.first_fill_at,
+        "realized_pnl": payload_of(event.realized_pnl),
+        # Whether `realized_pnl` holds a close the journal priced from the fills,
+        # which the next statement replaces with IBKR's.
+        "pnl_estimated": money.realized_pnl.estimated,
+        "orders": [order_data(order) for order in event.orders],
+    }
+
+
+def _status(card: Card) -> LifecycleStatus:
+    return "closed" if card.is_decided else "open"
+
+
+def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
+                   today: date) -> LifecycleData:
+    """One Trades card (`strategies.Card`), with the cards it may be linked with
+    (`cards.link_candidates`), and the days it was held, to `today` while open."""
+    camp, opening = card.campaign, card.opening
+    return {
+        "underlying": opening.underlying,
+        "label": opening.shape,
+        "status": _status(card),
+        "opened_at": card.opened_at,
+        "closed_at": card.closed_at,
+        "holding_days": days_held(card.opened_at,
+                                  card.closed_at if card.is_decided else today.isoformat()),
+        # The handle the journal entry, the replay and the Trades row find this
+        # card by (`campaigns.Campaign.anchor`).
+        "anchor": card.anchor,
+        # What a hand link names this card by, its key's fill: a link is
+        # stored as its two cards' pair, and named by it to undo it as well.
+        "filed": camp.key.filed if camp.key else None,
+        # Hand-made links that built this card, so the page can offer to undo
+        # exactly those and nothing the window decided.
+        "links": [list(pair) for pair in camp.links],
+        # The anchors of the cards a link from this one would be accepted with.
+        "link_candidates": candidates.get(card.anchor, []),
+        "realized_pnl": payload_of(card.realized_pnl),
+        "pnl_estimated": card.money.realized_pnl.estimated,
+        "unrealized": payload_of(card.unrealized),
+        "events": [event_data(event) for event in card.events],
+    }
+
+
+class Tally(TypedDict):
+    """A count of closed cards and what they booked (`journal_review`)."""
+
+    count: int
+    win_rate: float | None
+    pnl: float
+
+
+class TriggerTally(Tally):
+    label: str
+
+
+class PlanTallies(TypedDict):
+    held: Tally
+    broken: Tally
+    unreviewed: Tally
+
+
+class JournalReview(TypedDict):
+    """What the write-ups say, counted (`journal_review`)."""
+
+    closed: int
+    written: int
+    planned: int
+    reviewed: int
+    adherence: dict[str, dict[str, int]]
+    plan: PlanTallies
+    breaks: str
+    holds: str
+    triggers: list[TriggerTally]
+    untriggered: Tally
+    #: Over the closed cards' fills.
+    same_session: ProvisionalSays | None
+
+
+def journal_review(conn: sqlite3.Connection, cards: Sequence[Card],
+                   entries: Mapping[str, EntryData], *, today: date) -> JournalReview:
+    """What the write-ups say, counted: the reason the journal exists.
+
+    `journal.TRIGGERS` is a fixed list so "how often do I close on a time stop"
+    can be answered, and `followed_*` has three answers so the adherence count
+    is honest. This is the count. Over CLOSED cards only, because a review is
+    written at the close and an open position has no outcome to set a plan
+    against.
+
+    A plan HELD when neither half was answered `no` and at least one was
+    answered `yes`; BROKEN when either was `no`. Everything else is unreviewed,
+    which is not the same as held: counting silence as discipline is the error
+    the three-valued answer was built to avoid.
+
+    Read from the cards the Trades tab draws rather than the database, so the
+    review is the same reading of the same cards, trade-type scope included. The
+    provisional sentence is `stored.provisional` over the closed cards' fills.
+    """
+    closed = [card for card in cards if card.is_decided]
+
+    def pnl(card: Card) -> float:
+        return card.realized_pnl.base if card.realized_pnl else 0.0
+
+    def tally(group: list[Card]) -> Tally:
+        values = [pnl(card) for card in group]
+        wins, losses = sum(v > 0 for v in values), sum(v < 0 for v in values)
+        return {"count": len(group), "win_rate": win_rate(wins, losses), "pnl": sum(values)}
+
+    written, planned, reviewed = [], [], []
+    held, broken, unreviewed = [], [], []
+    by_trigger: dict[str, list[Card]] = {}
+    answers: dict[str, Counter[str]] = {"target": Counter(), "invalidation": Counter()}
+    # Each row is read once: `entries` holds the one row each card shows, and
+    # a card's anchor is unique (`cards.journal_shown`).
+    for lc in closed:
+        je = entries.get(lc.anchor)
+        target = invalid = trigger = None
+        if je is not None:
+            if je["written"]:
+                written.append(lc)
+            if je["plan_target"] or je["plan_invalidation"]:
+                planned.append(lc)
+            target, invalid = je["followed_target"], je["followed_invalidation"]
+            trigger = je["exit_trigger"]
+        for half, answer in (("target", target), ("invalidation", invalid)):
+            if answer:
+                answers[half][answer] += 1
+        if target or invalid or trigger:
+            reviewed.append(lc)
+        if journal.BREAKS in (target, invalid):
+            broken.append(lc)
+        elif journal.HOLDS in (target, invalid):
+            held.append(lc)
+        else:
+            unreviewed.append(lc)
+        by_trigger.setdefault(trigger or "", []).append(lc)
+    return {
+        "closed": len(closed),
+        "written": len(written),
+        "planned": len(planned),
+        "reviewed": len(reviewed),
+        "adherence": {half: {a: answers[half][a] for a in journal.ADHERENCE}
+                      for half in answers},
+        "plan": {"held": tally(held), "broken": tally(broken),
+                 "unreviewed": tally(unreviewed)},
+        # The answers the rule above reads, by their labels, for the sentence that
+        # states it.
+        "breaks": journal.ADHERENCE[journal.BREAKS],
+        "holds": journal.ADHERENCE[journal.HOLDS],
+        # In `TRIGGERS` order, and only the ones used: an empty row per unused
+        # trigger is a table of zeroes that hides the two that matter.
+        "triggers": [
+            {"label": trigger.label, **tally(by_trigger[key])}
+            for key, trigger in journal.TRIGGERS.items() if key in by_trigger
+        ],
+        # The rest, so the trigger rows and this one add up to `closed`.
+        "untriggered": tally(by_trigger.get("", [])),
+        "same_session": provisional(conn, today=today,
+                                    ids={i for card in closed for i in card.fill_ids})["says"],
+    }
+
+
+class OrphanLink(TypedDict):
+    """A hand link no card holds, with the fills its ends name."""
+
+    pair: list[str]
+    fills: list[str | None]
+
+
+class FieldData(TypedDict):
+    """One field of the write-up form (`journal.Field`)."""
+
+    name: str
+    at: Literal["entry", "close"]
+    label: str
+    kind: Literal["text", "choice", "trigger"]
+    hint: str
+
+
+class TriggerData(TypedDict):
+    key: str
+    label: str
+    tap: str
+
+
+class AnswerData(TypedDict):
+    key: str
+    label: str
+
+
+class JournalData(TypedDict):
+    """What the reader wrote and the vocabulary the form writes it in
+    (`journal_data`)."""
+
+    entries: dict[str, EntryData]
+    orphans: list[EntryData]
+    orphan_links: list[OrphanLink]
+    fields: list[FieldData]
+    triggers: list[TriggerData]
+    adherence: list[AnswerData]
+    review: JournalReview
+
+
+class HoldingCard(TypedDict):
+    """The card a Holdings row names, and its subtotal (`holdings_data`)."""
+
+    anchor: str
+    underlying: str | None
+    label: str
+    opened_at: str | None
+    #: Whether it still holds a position, or the fills have closed since the
+    #: snapshot every one its rows are.
+    held: bool
+    value: MoneyData
+
+
+def journal_data(conn: sqlite3.Connection, shown: Shown, *, cards: Sequence[Card],
+                 today: date) -> JournalData:
+    """What the reader wrote, the vocabulary the form must write it in, and what
+    the write-ups say about `cards`, the ones the Trades tab draws
+    (`journal_review`).
+
+    The form's field table and its two ENUMERATIONS travel with the entries
+    rather than being re-typed in the page. The form renders `fields`, and
+    `triggers` and `adherence` as their options, so a label spelled twice is a
+    label that will disagree, and a VALUE spelled twice is a button whose write
+    the server refuses -- with the reader's text in it. Lists, not mappings,
+    because the render order is part of the answer: the triggers read from "went
+    to plan" to "taken out of my hands", and a reader scanning them should meet
+    them in that order.
+
+    Entries are keyed by the anchor of the card that shows them. A card's anchor
+    is unique among the current cards, in every account
+    (`campaigns.Campaign.anchor`), so the page can look an entry up from a
+    lifecycle card, and post a write from it, without carrying an account it
+    would only be able to get wrong.
+
+    The whole map in one payload, rather than a lookup per card. The Trades tab
+    asks "has this decision been written up" for every card it draws, and a
+    request each would put a network round trip inside a render loop.
+
+    Each row shows on the one card its key names (`campaigns.named`): the card
+    holding the fill a `t:` key names. A card shows one row, `orphans` are the
+    rows no card shows and `orphan_links` the hand links no card holds, each
+    with the fills it names (`fills.fill_of`), all as `cards.shown` decided over
+    every card the Trades tab can draw, options and equities.
+    """
+    entries = {anchor: entry.payload() for anchor, entry in shown.entries.items()}
+    return {
+        "entries": entries,
+        "orphans": [entry.payload() for entry in shown.orphans],
+        "orphan_links": [{"pair": list(pair), "fills": [fill_of(end) for end in pair]}
+                         for pair in shown.orphan_links],
+        "fields": [{"name": f.name, "at": f.at, "label": f.label, "kind": f.kind,
+                    "hint": f.hint} for f in journal.FORM],
+        "triggers": [{"key": key, "label": trigger.label, "tap": trigger.tap}
+                     for key, trigger in journal.TRIGGERS.items()],
+        "adherence": [{"key": key, "label": label} for key, label in journal.ADHERENCE.items()],
+        "review": journal_review(conn, cards, entries, today=today),
+    }
+
+
+def book_cards(cards: Sequence[Card], newest: Mapping[Position, Episode]) -> dict[Position, Card]:
+    """The card each position's newest episode is on (`history.HistoryReport.newest`),
+    of the positions `newest` names: the card a Holdings row of it is grouped under
+    and opens, whether it still holds the position or fills have closed it since
+    the snapshot. A position no card holds, a contract with no fill on record, is
+    in none. Matched by `history.Episode.key`, so `newest` may come from another
+    walk of the journal than `cards`."""
+    on = {episode.key: card for card in cards for episode in card.episodes}
+    return {position: on[e.key] for position, e in newest.items() if e.key in on}
+
+
+def holdings_data(held: Sequence[Card], claims: Mapping[Position, Card],
+                  book: Sequence[Snapshot]) -> list[HoldingCard]:
+    """The card each Holdings row's key names, and its subtotal: of each of the
+    home category's cards Holdings names, the open ones and those `claims` groups
+    a row of `book` under (`book_cards`), the `lifecycle_data` keys a Holdings
+    group reads, and what the newest statement valued the rows it groups at."""
+    return [{"anchor": card.anchor, "underlying": card.opening.underlying,
+             "label": card.opening.shape, "opened_at": card.opened_at,
+             "held": not card.is_decided,
+             "value": Money.charged(row.value for row in book if (
+                 on := claims.get(position_of(row))) is not None and on.anchor == card.anchor
+             ).payload()} for card in held]

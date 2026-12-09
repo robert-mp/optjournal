@@ -2,9 +2,10 @@
 
 A new row is filed under `t:` and its card's first fill, a key no other card
 can hold and that stays with the fill whatever the cards do (`campaigns`, "What
-a write-up is filed under"); rows the released code wrote under an order id are
-read by account and by the day they record. Each case here is one a review
-found a write-up on the wrong card in, or two cards sharing one. Driven through
+a write-up is filed under"). Rows the pre-v0.3.0 code wrote under an order id
+are filed under the fill it named, by account and by the day it records, when
+the journal is opened (`db._rekey_released`). Each case here is a way a write-up
+lands on the wrong card, or two cards share one. Driven through
 `serve_ephemeral`, so the page's posts meet the handlers that file them.
 """
 
@@ -12,15 +13,17 @@ from __future__ import annotations
 
 import json
 import random
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import pytest
-from conftest import add_statement, connect_migrated
+from conftest import ROOT, add_statement, as_released, connect_migrated, node
 
 from optjournal import journal, web
 from optjournal.db import connect
+from optjournal.fills import JournalKey, fill_of
 from optjournal.journal import FIELDS
 
 
@@ -66,15 +69,21 @@ def _post(base: str, path: str, body: dict) -> tuple[int, dict]:
         f"{base}{path}", data=json.dumps(body).encode(), method="POST",
         headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:  # noqa: S310
+        with urllib.request.urlopen(request, timeout=60) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read())
 
 
 def _state(base: str) -> dict:
-    with urllib.request.urlopen(f"{base}/api/state", timeout=120) as response:  # noqa: S310
+    with urllib.request.urlopen(f"{base}/api/state", timeout=120) as response:
         return json.loads(response.read())
+
+
+def _pair(state: dict, *anchors: str) -> list[str]:
+    """What the page names a link between the cards `anchors` by: their keys."""
+    filed = {lc["anchor"]: lc["filed"] for lc in state["lifecycles"]}
+    return [filed[anchor] for anchor in anchors]
 
 
 def _cards(state: dict) -> list[dict]:
@@ -90,8 +99,8 @@ def _cards(state: dict) -> list[dict]:
 def _full_rows(db: Path) -> dict[tuple, tuple]:
     """Every stored row, key to everything written in it."""
     conn = connect(db)
-    rows = {tuple(r)[:3]: tuple(r)[3:] for r in conn.execute(
-        "SELECT broker, account_id, anchor_order_id, * FROM journal_entries")}
+    rows = {tuple(r)[:2]: tuple(r)[2:] for r in conn.execute(
+        "SELECT account_id, anchor_order_id, * FROM journal_entries")}
     conn.close()
     return rows
 
@@ -110,18 +119,19 @@ def _form(state: dict, anchor: str, **changes) -> dict:
     entry the card shows, and which row that is."""
     je = state["journal"]["entries"].get(anchor)
     body = {"anchor": anchor, **{f: (je or {}).get(f) or "" for f in FIELDS},
-            "shows": [je["broker"], je["account_id"], je["anchor"]] if je else None}
+            "shows": je["key"] if je else None}
     body.update(changes)
     return body
 
 
 def _released(db: Path, anchor: str, account: str, opened_on: str, note: str) -> None:
     """A row as the released version filed it: under the card's lowest order id,
-    with the order's first fill date on record when it was written."""
+    with the order's first fill date on record when it was written. The next
+    request opens the journal, which files it under the fill that id named."""
     conn = connect(db)
-    journal.save(conn, anchor, account_id=account, opened_on=opened_on,
+    journal.save(conn, JournalKey(account, anchor), opened_on=opened_on,
                  underlying_symbol="QQQ", values={"entry_note": note})
-    conn.close()
+    as_released(conn).close()
 
 
 #: GTC order 5040 opens A, which expires; the same order fills again a week
@@ -132,8 +142,8 @@ _REFILL = [("t3", "U1", "5040", "2026-09-08 09:50:02", 1, "O", None, "21")]
 
 
 def test_a_gtc_order_that_fills_again_files_the_new_card_under_its_own_fill(tmp_path):
-    """Both cards answered to 5040, so B showed A's write-up, and writing B's
-    plan posted 5040 and overwrote A's row in the database."""
+    """If both cards answer to 5040, B shows A's write-up, and writing B's plan
+    posts 5040 and overwrites A's row in the database."""
     db = _journal(tmp_path, _GTC)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         (a,) = _cards(_state(base))
@@ -152,10 +162,10 @@ def test_a_gtc_order_that_fills_again_files_the_new_card_under_its_own_fill(tmp_
 
 def test_a_history_import_of_an_orders_first_fill_moves_no_write_up(tmp_path):
     """The archive holds only GTC 5040's refill (B), and the reader writes B up.
-    A history import brings 5040's first fill (A): A answered to 5040 and showed
-    B's text, its editor came prefilled with it, and typing A's note overwrote
-    B's sentence; a page loaded before the import, saving from B, edited the row
-    now drawn on A."""
+    A history import brings 5040's first fill (A). Answering to 5040, A would
+    show B's text, its editor would come prefilled with it, and typing A's note
+    would overwrite B's sentence. A page loaded before the import, saving from B,
+    would edit the row now drawn on A, so it is refused."""
     db = _journal(tmp_path, _REFILL)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         (b,) = _cards(_state(base))
@@ -173,53 +183,12 @@ def test_a_history_import_of_an_orders_first_fill_moves_no_write_up(tmp_path):
     assert _rows(db) == [("ibkr", "U1", "t:t1", "A note"), ("ibkr", "U1", "t:t3", "B note")]
 
 
-def test_a_row_the_released_version_filed_finds_the_card_by_the_day_it_records(tmp_path):
-    """The released version filed B's write-up under 5040, with B's day, before
-    the history import brought A, 5040's first fill. It stays on B."""
-    db = _journal(tmp_path, _REFILL)
-    _released(db, "5040", "U1", "2026-09-08", "B, by the released version")
-    _insert(db, _GTC)
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        assert [c["note"] for c in _cards(_state(base))] == [
-            None, "B, by the released version"]
-
-
-def test_a_released_row_finds_the_card_in_its_own_account(tmp_path):
-    """Order 100 sold one put in each of two accounts; the released version drew
-    one card and filed its row under U2, the account the earliest fill it read
-    was in. U2's card shows it, and U1's, the order's first fill, does not."""
-    db = _journal(tmp_path, [
-        ("t1", "U1", "100", "2026-09-01 10:00:00", -1, "O", None, "21"),
-        ("t2", "U2", "100", "2026-09-01 10:00:00", -1, "O", None, "21")])
-    _released(db, "100", "U2", "2026-09-01", "written on main")
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        notes = {c["anchor"]: c["note"] for c in _cards(_state(base))}
-    assert notes == {"100": None, "t:t2": "written on main"}
-
-
-def test_a_released_row_on_an_evening_fill_finds_its_card_by_trade_date(tmp_path):
-    """IBKR dates a fill after its evening cutoff to the next trade date, which
-    is what the released version recorded: B's refill filled at 20:03 on Sep 8,
-    trade date Sep 9. Matched by the fill's clock day, the row fell through to
-    A, the order's first fill, once the history import brought it."""
-    db = _journal(tmp_path, [("t3", "U1", "5040", "2026-09-08 20:03:00", 1, "O", None, "21")])
-    conn = connect(db)
-    conn.execute("UPDATE trades SET trade_date = '2026-09-09' WHERE trade_id = 't3'")
-    conn.commit()
-    conn.close()
-    _released(db, "5040", "U1", "2026-09-09", "B, by the released version")
-    _insert(db, _GTC)
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        assert [c["note"] for c in _cards(_state(base))] == [
-            None, "B, by the released version"]
-
-
 def test_an_earlier_fill_joining_a_card_does_not_change_the_write_up_it_shows(tmp_path):
     """B is written up, then A. A roll joins the two cards, which shows A, filed
-    under the earlier fill, and lists B; the reader revises A on the joined card.
-    A history import then brings an older fill of A's contract: the card's first
-    fill moved, neither row was its own any more, and the older row, B's stale
-    one, took the card while the revised A was listed as unclaimed."""
+    under the earlier fill, and lists B. The reader revises A on the joined card.
+    A history import then brings an older fill of A's contract, so the card's
+    first fill moves and neither row is its own any more. The revised A keeps the
+    card, and the older row, B's stale one, is the one listed as unclaimed."""
     db = _journal(tmp_path, [("a1", "U1", "200", "2026-09-10 10:00:00", 1, "O", None, "21"),
                              ("b1", "U1", "300", "2026-09-12 10:00:00", 1, "O", None, "22")])
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
@@ -244,12 +213,12 @@ def test_an_earlier_fill_joining_a_card_does_not_change_the_write_up_it_shows(tm
 
 @pytest.mark.parametrize("then", ["link", "import"])
 def test_a_released_write_up_keeps_its_card_when_the_cards_anchor_moves(tmp_path, then):
-    """A carries a row the released version filed under 200; B is written up
-    now. A roll joins them, the card shows A's row and the reader revises it.
-    Then the card's anchor moves: a link to an older unwritten card (order
-    100), or a history import of 200's first fill into a card of its own.
-    Picked by the card's anchor, the card switched to B's row and listed the
-    revised A as unclaimed."""
+    """A carries a row the released version filed under 200, now under its fill,
+    and B is written up now. A roll joins them, the card shows B's row, under the
+    earlier fill, and the reader revises it. Then the card's anchor moves, by a
+    link to an older unwritten card (order 100) or by a history import of 200's
+    first fill into a card of its own. Picked by the card's anchor, the card
+    would switch rows and list the revised one as unclaimed."""
     db = _journal(tmp_path, [
         ("c1", "U1", "100", "2026-09-01 10:00:00", 1, "O", None, "23"),
         ("c2", "U1", "110", "2026-09-03 10:00:00", -1, "C", 5.0, "23"),
@@ -264,36 +233,40 @@ def test_a_released_write_up_keeps_its_card_when_the_cards_anchor_moves(tmp_path
         assert _post(base, "/api/journal", _form(_state(base), "200",
                                                  entry_note="A, revised"))[0] == 200
         if then == "link":
-            assert _post(base, "/api/links", {"anchor": "200", "joins": "100"})[0] == 200
+            assert _post(base, "/api/links",
+                         {"pair": _pair(_state(base), "200", "100")})[0] == 200
         else:
             _insert(db, [("h1", "U1", "200", "2026-08-20 10:00:00", 1, "O", None, "21"),
                          ("h2", "U1", "150", "2026-08-22 10:00:00", -1, "C", 3.0, "21")])
         state = _state(base)
     assert "A, revised" in [c["note"] for c in _cards(state)]
-    assert [o["entry_note"] for o in state["journal"]["orphans"]] == ["B"]
+    assert [o["entry_note"] for o in state["journal"]["orphans"]] == [
+        "A, by the released version"]
 
 
 def test_a_link_from_the_second_card_of_an_order_joins_that_card(tmp_path):
-    """B (the GTC order's second fill, closed by 5090) linked to C (5100) from
-    B's card posted 5040, which landed on A. Stored under the two cards' first
-    fills, it joins B and C."""
+    """A link from B (the GTC order's second fill, closed by 5090) to C (5100)
+    is stored under the two cards' first fills, so it joins B and C. Posted as
+    5040, the order id, it would land on A."""
     db = _journal(tmp_path, [
         *_GTC[:1], ("t2", "U1", "5082", "2026-09-04 16:20:00", -1, "C", -100.0, "21", "Ep"),
         *_REFILL, ("t4", "U1", "5090", "2026-09-09 10:00:00", -1, "C", 40.0, "21"),
         ("t5", "U1", "5100", "2026-09-10 10:00:00", 1, "O", None, "22")])
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        b = next(c for c in _cards(_state(base)) if c["opened"] == "2026-09-08")
-        status, wrote = _post(base, "/api/links", {"anchor": b["anchor"], "joins": "5100"})
-        assert (status, wrote["pair"]) == (200, ["t:t3", "t:t5"])
+        state = _state(base)
+        b = next(c for c in _cards(state) if c["opened"] == "2026-09-08")
+        status, wrote = _post(base, "/api/links", {"pair": _pair(state, b["anchor"], "5100")})
+        assert status == 200, wrote
         state = _state(base)
     joined = [lc for lc in state["lifecycles"] if lc["links"]]
-    assert [lc["opened_at"][:10] for lc in joined] == ["2026-09-08"]
+    assert [(lc["opened_at"][:10], lc["links"]) for lc in joined] == [
+        ("2026-09-08", [["t:t3", "t:t5"]])]
     assert len(state["lifecycles"]) == 2
 
 
 def test_one_order_allocated_to_two_accounts_is_two_rows(tmp_path):
-    """Order 100 sold one put in each of two accounts. The two cards answered to
-    100 together, so they shared one row and one editor."""
+    """Order 100 sold one put in each of two accounts. Two cards answering to 100
+    together would share one row and one editor."""
     db = _journal(tmp_path, [
         ("t1", "U1", "100", "2026-09-01 10:00:00", -1, "O", None, "21"),
         ("t2", "U2", "100", "2026-09-01 10:00:00", -1, "O", None, "21")])
@@ -308,7 +281,7 @@ def test_one_order_allocated_to_two_accounts_is_two_rows(tmp_path):
 
 
 def test_a_reversal_by_an_older_order_keeps_both_rows_through_a_history_import(tmp_path):
-    """Long one from order 200; then GTC order 100, placed earlier, sells three
+    """Long one from order 200, then GTC order 100, placed earlier, sells three
     through zero: one card for the long it closed and one for the short it
     opened, both answering to 100. Then a history import brings an older fill of
     the long (order 40), and each card keeps its own write-up."""
@@ -330,7 +303,7 @@ def test_a_reversal_by_an_older_order_keeps_both_rows_through_a_history_import(t
 
 
 def test_the_review_reads_each_write_up_once(tmp_path):
-    """A and B, both closed, answered to 5040, so the review counted A's one
+    """If A and B, both closed, answer to 5040, the review counts A's one
     write-up as two written cards."""
     db = _journal(tmp_path, [*_GTC, *_REFILL,
                              ("t4", "U1", "5090", "2026-09-09 10:00:00", -1, "C", 40.0, "21")])
@@ -349,11 +322,60 @@ def test_a_new_write_up_is_dated_by_its_cards_first_fill(tmp_path):
     assert (wrote["entry"]["opened_on"], wrote["entry"]["underlying"]) == ("2026-09-01", "QQQ")
 
 
+def test_a_write_up_on_a_card_from_before_the_archive_records_no_open_date(tmp_path):
+    """A card whose first fill on record closes what the archive never saw opened
+    reads as opened pre-archive, so its write-up records no open date either,
+    rather than the day of that close, which a row no card shows would print as
+    the day the decision opened."""
+    db = _journal(tmp_path, [("t1", "U1", "100", "2026-09-05 10:00:00", 1, "C", -50.0, "21")])
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        state = _state(base)
+        assert [lc["opened_at"] for lc in state["lifecycles"]] == [None], (
+            "premise: the card is dated pre-archive")
+        _, wrote = _post(base, "/api/journal", _form(state, "100", entry_note="A"))
+    assert (wrote["entry"]["opened_on"], wrote["entry"]["underlying"]) == (None, "QQQ")
+
+
+def test_an_edit_records_where_and_when_the_card_says_the_decision_opened(tmp_path):
+    """A row keeps the underlying and open date it was first saved with only until
+    its next save, which records the card's again: a row a release dated by the
+    close of a card opened before the archive, or one whose fill now names another
+    underlying, reads as the card does once it is edited."""
+    db = _journal(tmp_path, [("t1", "U1", "100", "2026-09-05 10:00:00", 1, "C", -50.0, "21")])
+    conn = connect(db)
+    conn.execute("INSERT INTO journal_entries (broker, account_id, anchor_order_id,"
+                 " underlying_symbol, opened_on, entry_note, created_at, updated_at)"
+                 " VALUES ('ibkr', 'U1', 't:t1', 'QQQ', '2026-09-05', 'old', 'x', 'x')")
+    conn.execute("UPDATE trades SET underlying_symbol = 'SPY' WHERE trade_id = 't1'")
+    conn.commit()
+    conn.close()
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        status, wrote = _post(base, "/api/journal", _form(_state(base), "100",
+                                                          entry_note="edited"))
+    assert status == 200
+    assert (wrote["entry"]["opened_on"], wrote["entry"]["underlying"]) == (None, "SPY")
+
+
+def test_a_write_up_records_the_underlying_of_the_first_fill_stored_on_its_first_day(tmp_path):
+    """Of the fills booked on a card's first day, the first stored names the
+    underlying its write-up records: here one order on QQQ and on SPY, stored in
+    that order and against the order of their trade ids."""
+    db = _journal(tmp_path, [("y1", "U1", "100", "2026-09-02 10:00:00", 1, "O", None, "21"),
+                             ("x1", "U1", "100", "2026-09-02 10:00:00", 1, "O", None, "25")])
+    conn = connect(db)
+    conn.execute("UPDATE trades SET underlying_symbol = 'SPY' WHERE trade_id = 'x1'")
+    conn.commit()
+    conn.close()
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        _, wrote = _post(base, "/api/journal", _form(_state(base), "100", entry_note="A"))
+    assert (wrote["entry"]["opened_on"], wrote["entry"]["underlying"]) == ("2026-09-02", "QQQ")
+
+
 def test_a_write_naming_no_current_card_is_refused_and_keeps_the_text(tmp_path):
     """A page loaded before a statement regrouped its card posts an anchor no
-    card answers to now: refused with 409 and nothing written. The reply asks the
-    reader to copy their text before reloading, since reloading closes the
-    editor; it told them to reload and save again, which lost it."""
+    card answers to now. It is refused with 409 and nothing is written. The reply
+    asks the reader to copy their text before reloading, since reloading closes
+    the editor, and does not tell them to save again."""
     db = _journal(tmp_path, _GTC)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         state = _state(base)
@@ -363,18 +385,76 @@ def test_a_write_naming_no_current_card_is_refused_and_keeps_the_text(tmp_path):
             assert "Copy what you typed" in reply["message"]
             assert "Nothing was saved" in reply["message"]
             assert "save again" not in reply["message"]
-        assert _post(base, "/api/journal", dict(_form(state, "5040"), account="U2"))[0] == 409
-        assert _post(base, "/api/journal", {"anchor": "t:nope", "lessons": "x"})[0] == 404
-        status, reply = _post(base, "/api/links", {"anchor": "t:t2", "joins": "5040"})
+        status, reply = _post(base, "/api/links", {"pair": ["t:t2", "t:t1"]})
         assert (status, reply["kind"]) == (409, "stale")
+        written = _post(base, "/api/journal", _form(state, "t:t2", entry_note="x"))[1]
+    regrouped = ("no current position is filed under t:t2: a statement since this page "
+                 "loaded has regrouped it. ")
+    assert reply["message"] == f"{regrouped}Reload the page and link again. Nothing was linked."
+    assert written["message"].startswith(regrouped), written
     assert _rows(db) == []
 
 
-@pytest.mark.parametrize("shows", [5, True, "ibkr", {"a": 1}, ["ibkr", "U1"],
-                                   ["ibkr", "U1", "5040", "x"], [["ibkr"], "U1", "5040"]],
-                         ids=["int", "true", "text", "object", "two", "four", "nested"])
+def test_a_key_no_fill_is_is_refused_alike_by_a_write_up_and_a_link(tmp_path):
+    """Whether a key names anything is the cards' to decide, once, so a write-up
+    and a link sent a key no fill in this journal is, from a page left open over
+    a rebuilt journal or a request made by hand, are refused alike: as stale, in
+    one sentence, each with its route's remedy, and nothing is written."""
+    db = _journal(tmp_path, _GTC)
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        wrote = _post(base, "/api/journal", {"anchor": "t:nope", "lessons": "x"})
+        linked = _post(base, "/api/links", {"pair": ["t:nope", "t:t1"]})
+    said = "no fill in this journal is t:nope, so no position is filed under it."
+    assert wrote == (409, {"ok": False, "kind": "stale", "message": (
+        f"{said} Copy what you typed before you reload the page, since reloading closes"
+        " this editor. Nothing was saved.")})
+    assert linked == (409, {"ok": False, "kind": "stale", "message": (
+        f"{said} Reload the page and link again. Nothing was linked.")})
+    assert _rows(db) == []
+
+
+def _orphan_lines(journal_block: dict) -> list[str]:
+    """What the Trades tab prints under each unclaimed note, drawn by the page's own
+    module from the journal block the server sent."""
+    static, frontend = ROOT / "src" / "optjournal" / "static", ROOT / "tests" / "frontend"
+    script = f"""
+import {{render}} from {json.dumps((frontend / "dom.mjs").as_uri())};
+import {{setClock}} from {json.dumps((static / "format.js").as_uri())};
+import {{S}} from {json.dumps((static / "state.js").as_uri())};
+import {{trades}} from {json.dumps((static / "trades-view.js").as_uri())};
+setClock({{now: 1790000000, today: "2026-09-21", zone: "America/New_York"}});
+Object.assign(S, {{type: null, tshow: "all", tsearch: "", topen: new Set()}});
+S.state = {{lifecycles: [], replays: {{}}, fx: {{base: "EUR", quotes: []}},
+            journal: {json.dumps(journal_block)}}};
+console.log(JSON.stringify(render(trades()).querySelectorAll(".note .mono")
+  .map((el) => el.textContent.replace(/\\s+/g, " ").trim())));
+"""
+    run = subprocess.run([node(), "--input-type=module", "-e", script],
+                         capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert run.returncode == 0, run.stderr
+    return json.loads(run.stdout)
+
+
+def test_an_unclaimed_note_on_a_closing_half_is_listed_by_its_fill(tmp_path):
+    """A row filed under the closing half of a fill through zero (`t:t2~C`) that no
+    card holds any more is listed by the fill it names, as `fills.fill_of` reads
+    the key. A page reading the key itself prints "fill t2~C"."""
+    db = _journal(tmp_path, _GTC)
+    conn = connect(db)
+    journal.save(conn, JournalKey("U1", "t:t2~C"), opened_on="2026-09-01",
+                 values={"lessons": "kept"}, underlying_symbol=None)
+    conn.commit()
+    conn.close()
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        state = _state(base)
+    assert _orphan_lines(state["journal"]) == ["opened 1 Sep · fill t2"]
+
+
+@pytest.mark.parametrize("shows", [5, True, "U1", {"a": 1}, ["U1"],
+                                   ["ibkr", "U1", "5040"], [["U1"], "5040"]],
+                         ids=["int", "true", "text", "object", "one", "three", "nested"])
 def test_a_shows_that_is_not_a_row_key_is_refused_with_400(tmp_path, shows):
-    """`shows: 5` raised a TypeError, a 500."""
+    """Read unchecked, `shows: 5` raises a TypeError, a 500."""
     db = _journal(tmp_path, _GTC)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         status, reply = _post(base, "/api/journal", _form(_state(base), "5040",
@@ -385,7 +465,7 @@ def test_a_shows_that_is_not_a_row_key_is_refused_with_400(tmp_path, shows):
 
 def test_one_order_in_two_categories_files_neither(tmp_path):
     """IBKR does not give one order id to an option and a stock, but if it did,
-    both cards would answer to it: neither shows a row filed under it, which is
+    both cards would answer to it. Neither shows a row filed under it, which is
     listed as unclaimed, and a write naming it is refused rather than filed on
     whichever came first."""
     db = _journal(tmp_path, [("t1", "U1", "700", "2026-09-01 10:00:00", 1, "O", None, "21")])
@@ -400,54 +480,6 @@ def test_one_order_in_two_categories_files_neither(tmp_path):
     assert status == 409 and "names 2 current positions" in reply["message"]
 
 
-def test_one_click_opens_one_editor(tmp_path):
-    """The two GTC cards shared an anchor, so opening one card's editor opened
-    both, with two `#j-entry_note` boxes, and Save read the first card's."""
-    from test_web import _node_run, _page_const, _page_fns, _page_stmt, _static
-
-    db = _journal(tmp_path, [*_GTC, *_REFILL])
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        state = _state(base)
-    second = next(lc for lc in state["lifecycles"] if lc["status"] == "open")
-    drawn = _node_run([
-        f"import {{esc}} from '{_static('format.js')}';",
-        f"const S={{state:{json.dumps(state)},jrnl:{json.dumps(second['anchor'])},lnk:null,",
-        "  jdraft:{}};",
-        "const infoTip=()=>'';",
-        _page_const("JENTRY"), _page_const("JTRIGGERS"), _page_const("JADHERE"),
-        _page_const("JFIELDS"), _page_stmt("JTAP"),
-        *_page_fns("jcount", "journalRow", "triggerTaps", "rollCandidates", "linkForm",
-                   "jvalue", "jfield", "journalForm"),
-        "console.log(JSON.stringify(S.state.lifecycles.map(lc=>",
-        "  (journalRow(lc).match(/id=\"j-entry_note\"/g)||[]).length)));",
-    ])
-    assert sorted(drawn) == [0, 1]
-
-
-def test_the_page_says_which_row_the_card_shows_when_it_saves():
-    """Save posts the card's anchor and `shows`, the key of the entry drawn on
-    the card, which the server needs to edit that row rather than add one."""
-    from test_web import _node_run, _page_const, _page_fns, _static
-
-    entry = {"broker": "ibkr", "account_id": "U1", "anchor": "100", "lessons": "x"}
-    posted = _node_run([
-        f"import {{esc}} from '{_static('format.js')}';",
-        "function note(){} async function load(){}",
-        "const b={dataset:{jsave:'50'},disabled:false,classList:{add(){},remove(){}}};",
-        "const document={querySelectorAll:sel=>sel==='[data-jsave]'?[b]:[]};",
-        "const $=()=>({value:''});",
-        f"const S={{jdraft:{{}},state:{{journal:{{entries:{{'50':{json.dumps(entry)}}}}}}}}};",
-        "let body=null;",
-        "const fetch=async(_url,init)=>{body=JSON.parse(init.body);",
-        "  return {json:async()=>({ok:true,entry:null})};};",
-        _page_const("JFIELDS"), _page_const("JENTRY"),
-        *_page_fns("bindJournal", "postJournal"),
-        "bindJournal(); await b.onclick();",
-        "console.log(JSON.stringify([body.anchor, body.shows]));",
-    ])
-    assert posted == ["50", ["ibkr", "U1", "100"]]
-
-
 #: A holding from before the archive, closed by order 100; a history import
 #: later brings its opening fill, order 50, so the card answers to 50.
 _CLOSED = [("t1", "U1", "100", "2026-09-02 10:00:00", -1, "C", 50.0, "21")]
@@ -456,33 +488,33 @@ _OPENED = [("h1", "U1", "50", "2026-08-01 10:00:00", 1, "O", None, "21")]
 
 @pytest.mark.parametrize("released", [False, True], ids=["filed under t:", "released"])
 def test_a_write_edits_the_row_its_card_shows_in_place(tmp_path, released):
-    """Clearing a sentence on a card whose anchor moved wrote a second row and
-    left the first, with the sentence, in the unclaimed notes; then it re-keyed
-    the row, which moved it to whichever card the new key named. It edits the
-    row under its own key, and its recorded open date stays."""
+    """A write on a card whose anchor moved edits the row under its own key, and
+    records the day the card now says it opened, its opening fill's. A second row
+    would leave the first, with its sentence, in the unclaimed notes, and
+    re-keying the row would move it to whichever card the new key names."""
     db = _journal(tmp_path, _CLOSED)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         if released:
             _released(db, "100", "U1", "2026-09-02", "took profits")
+            _state(base)
         else:
             _post(base, "/api/journal", _form(_state(base), "100", entry_note="took profits"))
-        key = ("ibkr", "U1", "100" if released else "t:t1")
-        dated = _full_rows(db)[key]
+        key = ("U1", "t:t1")
         _insert(db, _OPENED)
         state = _state(base)
-        assert state["journal"]["entries"]["50"]["anchor"] == key[2]
+        assert state["journal"]["entries"]["50"]["key"] == list(key)
         status, reply = _post(base, "/api/journal", _form(state, "50", lessons="later"))
         assert status == 200, reply
         state = _state(base)
     assert state["journal"]["orphans"] == []
     assert state["journal"]["entries"]["50"]["lessons"] == "later"
     assert list(_full_rows(db)) == [key]
-    assert _full_rows(db)[key][4] == dated[4], "the open date it records was rewritten"
+    assert _full_rows(db)[key][4] == "2026-08-01", "the open date it records is not the card's"
 
 
 def test_emptying_a_write_up_deletes_the_row_its_card_shows(tmp_path):
-    """Emptying every field answered "Entry deleted" and left the row under 100,
-    which came back on the next load."""
+    """Emptying every field deletes the row the card shows, filed under 100 by
+    the released version, so it does not come back on the next load."""
     db = _journal(tmp_path, _CLOSED)
     _released(db, "100", "U1", "2026-09-02", "took profits")
     _insert(db, _OPENED)
@@ -504,11 +536,11 @@ def test_a_write_that_names_another_row_than_the_card_shows_is_refused(tmp_path)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         state = _state(base)
         for body in (_form(state, "50", shows=None),
-                     _form(state, "50", shows=["ibkr", "U1", "999"]),
+                     _form(state, "50", shows=["U1", "999"]),
                      {"anchor": "50", "lessons": "x"}):
             status, reply = _post(base, "/api/journal", body)
             assert (status, reply["kind"]) == (409, "stale"), body
-    assert _rows(db) == [("ibkr", "U1", "100", "took profits")]
+    assert _rows(db) == [("ibkr", "U1", "t:t1", "took profits")]
 
 
 #: Z, an older position on another contract (30, closed by 35), and Y, opened
@@ -520,22 +552,23 @@ _Y = [("y1", "U1", "100", "2026-09-02 10:00:00", 1, "O", None, "21"),
 
 
 def test_link_edit_unlink_leaves_each_write_up_on_its_own_card(tmp_path):
-    """Z, with no write-up, linked to Y, with one; the joined card's write-up is
-    edited; the link is undone. The edit re-keyed Y's row to the joined card's
-    anchor, 30, so the undo left Y's text on Z and Y not written up."""
+    """Z, with no write-up, is linked to Y, with one. The joined card's write-up
+    is edited, which records the day the joined card opened, Z's, and the link is
+    undone. An edit that re-keyed Y's row to the joined card's anchor, 30, would
+    leave Y's text on Z and Y not written up."""
     db = _journal(tmp_path, _Z + _Y)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         _post(base, "/api/journal", _form(_state(base), "100", entry_note="Y note",
                                           lessons="Y lesson"))
-        status, wrote = _post(base, "/api/links", {"anchor": "30", "joins": "100"})
+        status, wrote = _post(base, "/api/links", {"pair": _pair(_state(base), "30", "100")})
         assert status == 200, wrote
         (joined,) = _cards(_state(base))
         assert (joined["anchor"], joined["note"]) == ("30", "Y note")
         assert _post(base, "/api/journal", _form(_state(base), "30",
                                                  lessons="rewritten on the joined card"))[0] == 200
+        assert _full_rows(db)[("U1", "t:y1")][4] == "2026-07-01"
         pair = _cards(_state(base))[0]["links"][0]
-        assert _post(base, "/api/links", {"anchor": pair[0], "joins": pair[1],
-                                          "unlink": True})[0] == 200
+        assert _post(base, "/api/links", {"pair": pair, "unlink": True})[0] == 200
         z, y = _cards(_state(base))
     assert (z["anchor"], z["note"]) == ("30", None)
     assert (y["anchor"], y["note"], y["lessons"]) == ("100", "Y note",
@@ -544,31 +577,82 @@ def test_link_edit_unlink_leaves_each_write_up_on_its_own_card(tmp_path):
 
 def test_a_link_between_two_written_cards_is_refused_whatever_ids_they_show(tmp_path):
     """Y shows the write-up the released version filed under 100, since its
-    anchor moved to 50, and Z has its own. The guard only looked for a row under
-    the later anchor, 50, found none, and linked them, and Y's write-up stopped
-    showing anywhere."""
+    anchor moved to 50, and Z has its own. A guard looking only for a row under
+    the later anchor, 50, finds none and links them, and Y's write-up then shows
+    nowhere."""
     db = _journal(tmp_path, [*_Z, *_CLOSED])
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         _post(base, "/api/journal", _form(_state(base), "30", entry_note="Z: earnings play"))
         _released(db, "100", "U1", "2026-09-02", "Y: took profits")
         _insert(db, _OPENED)
-        status, reply = _post(base, "/api/links", {"anchor": "50", "joins": "30"})
+        status, reply = _post(base, "/api/links", {"pair": _pair(_state(base), "50", "30")})
         state = _state(base)
     assert (status, reply["ok"]) == (409, False)
     assert sorted(c["note"] for c in _cards(state)) == ["Y: took profits", "Z: earnings play"]
     assert state["journal"]["orphans"] == []
 
 
-def test_a_link_where_one_card_has_a_write_up_keeps_it_showing(tmp_path):
-    """The joined card shows the one write-up, whichever card it was on."""
-    db = _journal(tmp_path, [*_Z, *_CLOSED])
+def test_the_body_that_links_two_cards_unlinks_them(tmp_path):
+    """A link is named by the pair it is stored as, to make it and to undo it,
+    so the body that linked Z and Y, sent again with `unlink`, removes it."""
+    db = _journal(tmp_path, _Z + _Y)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
-        _post(base, "/api/journal", _form(_state(base), "100", entry_note="Y: took profits"))
-        status, _reply = _post(base, "/api/links", {"anchor": "100", "joins": "30"})
+        body = {"pair": _pair(_state(base), "30", "100")}
+        assert _post(base, "/api/links", body) == (200, {"ok": True})
+        assert [c["links"] for c in _cards(_state(base))] == [[["t:y1", "t:z1"]]]
+        assert _post(base, "/api/links", {**body, "unlink": True}) == (
+            200, {"ok": True, "removed": True})
+        assert [c["anchor"] for c in _cards(_state(base))] == ["30", "100"]
+
+
+def test_each_card_offers_exactly_the_links_the_server_accepts(tmp_path):
+    """Z and Y are written up, V is not, and W is on SPY. Each card offers the
+    cards the server would join it to: V to Z and to Y, but not Z and Y to each
+    other, since one write-up would then show on no card, and nothing to W."""
+    db = _journal(tmp_path, [*_Z, *_Y,
+                             ("v1", "U1", "200", "2026-10-01 10:00:00", 1, "O", None, "23"),
+                             ("w1", "U1", "300", "2026-10-02 10:00:00", 1, "O", None, "24")])
+    conn = connect(db)
+    conn.execute("UPDATE trades SET underlying_symbol = 'SPY' WHERE trade_id = 'w1'")
+    conn.commit()
+    conn.close()
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        for anchor in ("30", "100"):
+            _post(base, "/api/journal", _form(_state(base), anchor, entry_note="written"))
         state = _state(base)
-    assert status == 200
-    assert [c["note"] for c in _cards(state)] == ["Y: took profits"]
-    assert state["journal"]["orphans"] == []
+        offered = {lc["anchor"]: sorted(lc["link_candidates"]) for lc in state["lifecycles"]}
+        accepted: dict[str, list[str]] = {anchor: [] for anchor in offered}
+        for a in offered:
+            for b in offered:
+                if a == b:
+                    continue
+                pair = _pair(state, a, b)
+                if _post(base, "/api/links", {"pair": pair})[0] == 200:
+                    accepted[a].append(b)
+                    _post(base, "/api/links", {"pair": pair, "unlink": True})
+    assert offered == accepted == {"30": ["200"], "100": ["200"], "200": ["100", "30"],
+                                   "300": []}
+
+
+def test_a_link_no_card_holds_is_listed_and_can_be_undone(tmp_path):
+    """A stored link between a QQQ option card and a QQQ stock card: each
+    category's cards hold one end only, so the link joins nothing. Like a write-up
+    no card shows, it is listed, and it can be undone from there."""
+    db = _journal(tmp_path, _Y)
+    _insert(db, [("s1", "U1", "900", "2026-09-05 10:00:00", 100, "O", None, "S1")],
+            category="STK")
+    conn = connect(db)
+    journal.link(conn, "t:y1", "t:s1")
+    conn.commit()
+    conn.close()
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        state = _state(base)
+        assert [lc["links"] for lc in state["lifecycles"]] == [[]]
+        assert state["journal"]["orphan_links"] == [
+            {"pair": ["t:s1", "t:y1"], "fills": ["s1", "y1"]}]
+        assert _post(base, "/api/links", {"pair": ["t:s1", "t:y1"], "unlink": True}) == (
+            200, {"ok": True, "removed": True})
+        assert _state(base)["journal"]["orphan_links"] == []
 
 
 # ------------------------------------------------------------------- fuzz
@@ -623,21 +707,20 @@ def _at(seconds: int) -> str:
 def _check(db: Path, state: dict) -> None:
     """Anchors and keys unique; each row on one card at most, and a `t:` row on
     the card holding its fill."""
-    from optjournal.serialize import journal_cards
+    from optjournal.cards import Books, journal_cards
 
     conn = connect(db)
-    cards = {c.anchor: c for c in journal_cards(conn)}
+    cards = {c.anchor: c for c in journal_cards(Books(conn))}
     conn.close()
     anchors = [lc["anchor"] for lc in state["lifecycles"] if lc["anchor"]]
     assert len(anchors) == len(set(anchors)), anchors
     keys = [c.key for c in cards.values() if c.key]
     assert len(keys) == len(set(keys)), keys
-    shown = {anchor: (e["broker"], e["account_id"], e["anchor"])
-             for anchor, e in state["journal"]["entries"].items()}
+    shown = {anchor: tuple(e["key"]) for anchor, e in state["journal"]["entries"].items()}
     assert len(shown) == len(set(shown.values()))
-    for anchor, (broker, _account, filed) in shown.items():
-        if filed.startswith("t:"):
-            assert (broker, filed[2:]) in cards[anchor].parts, (anchor, filed)
+    for anchor, (_account, filed) in shown.items():
+        if fill_of(filed) is not None:
+            assert filed in cards[anchor].parts, (anchor, filed)
 
 
 @pytest.mark.parametrize("seed", range(12))
@@ -656,8 +739,7 @@ def test_no_write_through_the_handlers_touches_a_row_another_card_shows(tmp_path
             state = _state(base)
             _check(db, state)
             for anchor in [lc["anchor"] for lc in state["lifecycles"] if lc["anchor"]]:
-                before = {a: (e["broker"], e["account_id"], e["anchor"])
-                          for a, e in state["journal"]["entries"].items()}
+                before = {a: tuple(e["key"]) for a, e in state["journal"]["entries"].items()}
                 rows = _full_rows(db)
                 status, reply = _post(base, "/api/journal", _form(
                     state, anchor, lessons=f"{step} {anchor}"))

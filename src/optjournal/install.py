@@ -1,8 +1,8 @@
 """Moving a journal into its home, and finding one a previous download left.
 
-WHY THIS EXISTS: a journal used to live beside the code, so every download
-unzipped into a new folder started empty. `config.data_home()` now puts it in
-the per-user application folder, and this module gets existing journals there.
+WHY THIS EXISTS: a journal beside the code leaves every download unzipped into
+a new folder empty, so `config.data_home()` puts it in the per-user application
+folder, and this module gets existing journals there.
 
 Two ways a journal arrives, and they are treated differently on purpose:
 
@@ -20,14 +20,14 @@ NEVER OVERWRITES A JOURNAL WITH DATA. A home that already has statements is left
 alone and the move is refused. A home with an empty journal (what the server
 creates on its first start) is set aside, not deleted.
 
-Stdlib, `config` and `locks` only: `optjournal prepare` runs before the server,
-and the fewer imports it needs the fewer ways a broken update can stop it.
+Stdlib, `clock`, `config`, `db`, `envelope`, `ibkr` and `locks` only: `optjournal prepare`
+runs before the server, and the fewer imports it needs the fewer ways a broken update
+can stop it.
 """
 
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import os
@@ -35,77 +35,40 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-import tomllib
-from datetime import UTC, datetime
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
-from optjournal import config, locks
-from optjournal.config import DATA_NAMES, holds_journal
-
-__all__ = [
-    "PENDING_IMPORT",
-    "PREPARE_LOCK",
-    "RelocateRefused",
-    "choose_import",
-    "prepare",
-    "previous_journals",
-    "relocate",
-]
+from optjournal import clock, config, ibkr, locks
+from optjournal.config import (
+    DATA_NAMES,
+    JOURNAL_FILES,
+    Home,
+    Refused,
+    Swap,
+    holds_journal,
+    swap_state,
+)
+from optjournal.db import probe_accounts
+from optjournal.envelope import UPDATE_FAILED_ENV
 
 log = logging.getLogger(__name__)
 
-#: The reader's confirmed choice of a previous journal, written by the page and
-#: carried out by the next `prepare()`, when the server is no longer running.
-PENDING_IMPORT = ".pending-import.json"
-#: Held by `prepare()` for the whole of its run, and left in the home.
-PREPARE_LOCK = ".prepare.lock"
-
 #: Where a previous download is looked for, and how deep. Two levels covers
-#: `Downloads/optjournal-main` and `Downloads/old/optjournal-main`; deeper walks
-#: of a Documents folder cost seconds on a page load for a case nobody has.
+#: `Downloads/optjournal-main` and `Downloads/old/optjournal-main`; a deeper walk
+#: of a Documents folder would slow a page load for a case nobody has.
 SEARCH_DIRS = ("Downloads", "Desktop", "Documents")
 SEARCH_DEPTH = 2
 #: The home folder is searched one level only: `~/optjournal` is where a clone
 #: typed into a new terminal lands, and walking deeper would reach `~/Library`.
 HOME_DEPTH = 1
 
-#: One database, in the files SQLite keeps it in. Moved, or set aside, together.
-DB_FILES = ("journal.db", "journal.db-wal", "journal.db-shm")
 #: The folder in the home a move copies into before anything is renamed.
 STAGING_PREFIX = ".incoming-"
 
 
-class RelocateRefused(RuntimeError):
-    """A move would have overwritten a journal, or its source is in use."""
-
-
-class _Unreadable(RelocateRefused):
-    """A `journal.db` SQLite cannot read at all."""
-
-
-def _statement_count(db: Path, *, foreign: bool = False) -> int:
-    """How many statements `db` holds. Zero for no journal, or an unreadable one.
-
-    `foreign` for a journal in ANOTHER folder: read as immutable, because a
-    read-only open of a WAL database still creates its `-wal` and `-shm` files,
-    and a scan must leave someone else's folder exactly as it found it. Not for
-    this install's own journal, whose newest rows may still sit in its WAL.
-
-    The URI comes from `as_uri()`, which escapes the path: interpolated as text,
-    a `#` or `?` in a folder name cut the path short and dropped `mode=ro`, so
-    SQLite opened, and created, some other file.
-    """
-    if not db.exists():
-        return 0
-    try:
-        mode = "ro&immutable=1" if foreign else "ro"
-        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode={mode}", uri=True)
-        try:
-            return int(conn.execute("SELECT COUNT(*) FROM statements").fetchone()[0])
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return 0          # no statements table: a journal that never synced
+class _Unreadable(Refused):
+    """A `journal.db` SQLite cannot read at all, which `relocate` sets aside in
+    the home and refuses to move from the source."""
 
 
 def _release(directory: Path) -> None:
@@ -120,7 +83,7 @@ def _release(directory: Path) -> None:
     A file SQLite cannot read at all is refused too, and left where it is: it
     may still be someone's only copy of something worth recovering.
     """
-    db = directory / "journal.db"
+    db = Home.at(directory).journal
     if not db.exists():
         return
     try:
@@ -130,10 +93,11 @@ def _release(directory: Path) -> None:
         finally:
             conn.close()
     except sqlite3.OperationalError as exc:
-        raise RelocateRefused(
-            f"{directory} is in use: close optjournal and try again ({exc})") from exc
+        raise Refused(
+            "relocate", f"{directory} is in use: close optjournal and try again ({exc})"
+        ) from exc
     except sqlite3.DatabaseError as exc:
-        raise _Unreadable(f"{db} is not a readable journal ({exc})") from exc
+        raise _Unreadable("relocate", f"{db} is not a readable journal ({exc})") from exc
 
 
 def _copy(src: Path, dst: Path) -> None:
@@ -161,10 +125,18 @@ def _remove(folder: Path) -> None:
         shutil.rmtree(folder, onexc=writable)
 
 
+def _holds_statements(home: Home) -> bool:
+    """Whether `home` holds the reader's statements: its journal names an account,
+    or its archive holds a file named as an Activity Statement. By the name, read
+    or not: a file that does not read may still be the reader's only copy."""
+    return bool(probe_accounts(home.journal)) or any(
+        home.archive.glob(f"{ibkr.ACTIVITY.prefix}*.xml"))
+
+
 def relocate(source: Path, home: Path) -> list[str]:
     """Move a journal's data from `source` into `home`. Returns what moved.
 
-    Raises `RelocateRefused` when `home` already holds statements, when either
+    Refuses (`Refused`) when `home` already holds statements, when either
     journal is in use or unreadable, or when the move fails partway. An empty
     journal in `home` is moved aside to `home/replaced-<stamp>/`, with its
     `-wal` and `-shm`: left beside the new database, SQLite would apply that
@@ -178,16 +150,16 @@ def relocate(source: Path, home: Path) -> list[str]:
     undone if any of them fails (a file held by an antivirus scan, a full disk),
     leaving both folders as they were.
     """
-    if _statement_count(home / "journal.db"):
-        raise RelocateRefused(f"{home} already holds a journal with statements")
+    if _holds_statements(Home.at(home)):
+        raise Refused("relocate", f"{home} already holds a journal with statements")
     # A move whose own undo also failed can leave an ORIGINAL in `.moved-*`.
     # Moving what is still beside the code would then finish a split journal,
     # with the real `journal.db` (or `raw/`) hidden where nothing reads it.
     for hidden in sorted(source.glob(".moved-*")):
         if any((hidden / name).exists() for name in DATA_NAMES):
-            raise RelocateRefused(
-                f"an earlier move left part of the journal in {hidden}: move what "
-                f"it holds back into {source}, then start again")
+            raise Refused(
+                "relocate", f"an earlier move left part of the journal in {hidden}: move "
+                            f"what it holds back into {source}, then start again")
     _release(source)
     # An unreadable journal in the home has no statements to protect, and is set
     # aside as it is, with its `-wal` and `-shm`. One in use is refused.
@@ -200,9 +172,9 @@ def relocate(source: Path, home: Path) -> list[str]:
         _remove(leftover)
 
     present = [name for name in DATA_NAMES if (source / name).exists()]
-    replaced = {*present, *(DB_FILES if "journal.db" in present else ())}
+    replaced = {*present, *(JOURNAL_FILES if JOURNAL_FILES[0] in present else ())}
     clashes = [name for name in DATA_NAMES if name in replaced and (home / name).exists()]
-    stamp = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    stamp = clock.file_stamp()
     aside, moved_away = home / f"replaced-{stamp}", source / f".moved-{stamp}"
     staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=home))
     undo: list[tuple[Path, Path]] = []      # renames done, as (from, to)
@@ -236,9 +208,9 @@ def relocate(source: Path, home: Path) -> list[str]:
         if not stuck:
             _remove(staging)
         detail = f"; could not put back {', '.join(stuck)}" if stuck else ""
-        raise RelocateRefused(
-            f"could not move the journal from {source} to {home}, so it was "
-            f"left in {source} ({exc}){detail}") from exc
+        raise Refused(
+            "relocate", f"could not move the journal from {source} to {home}, so it was "
+                        f"left in {source} ({exc}){detail}") from exc
     _remove(staging)
     _remove(moved_away)
     if clashes:
@@ -249,35 +221,25 @@ def relocate(source: Path, home: Path) -> list[str]:
 
 def _is_optjournal(directory: Path) -> bool:
     try:
-        meta = tomllib.loads((directory / "pyproject.toml").read_text())
-    except (OSError, tomllib.TOMLDecodeError):
+        meta = config.project((directory / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return False
-    return meta.get("project", {}).get("name") == "optjournal"
+    return meta.get("name") == "optjournal"
 
 
-def previous_journals(
-    home: Path | None = None, *, search_root: Path | None = None,
-) -> list[Path]:
+def previous_journals(home: Home, *, search_root: Path | None = None) -> list[Path]:
     """Other optjournal downloads holding a journal with statements, newest first.
 
-    Empty unless this journal is empty: a reader with data of their own is not
-    offered someone else's. Never lists this install's own folder, which
-    `prepare()` handles, or `home` itself.
+    Empty unless `home` holds no statements (`_holds_statements`): a reader with
+    data of their own is not offered someone else's. Never lists this install's own folder, which
+    `prepare()` handles, or `home` itself. Walked when asked, which the page does
+    once per load rather than on the payload it polls: on macOS Downloads, Desktop
+    and Documents are privacy-protected, and each walk of them can ask the reader
+    for access.
     """
-    home = home or config.home()
-    if _statement_count(home / "journal.db"):
+    if _holds_statements(home):
         return []
-    return list(_other_downloads(home, search_root or Path.home()))
-
-
-@functools.cache
-def _other_downloads(home: Path, base: Path) -> tuple[Path, ...]:
-    """The walk behind `previous_journals`, once per process for each home.
-
-    The page asks on every state load, every 5 s during a first collection, and
-    on macOS Downloads, Desktop and Documents are privacy-protected: each walk
-    of them can ask the reader for access.
-    """
+    base = search_root or Path.home()
     found: list[Path] = []
     frontier = [(base / name, SEARCH_DEPTH) for name in SEARCH_DIRS]
     frontier.append((base, HOME_DEPTH))
@@ -288,65 +250,146 @@ def _other_downloads(home: Path, base: Path) -> tuple[Path, ...]:
         except OSError:
             continue
         for child in children:
-            if child.resolve() in (config.ROOT.resolve(), home.resolve()):
+            if child.resolve() in (config.ROOT.resolve(), home.root.resolve()):
                 continue
+            # Immutable: a read-only open of a WAL journal still creates its
+            # `-wal` and `-shm`, and a scan leaves someone else's folder as it was.
             if (_is_optjournal(child)
-                    and _statement_count(child / "journal.db", foreign=True)):
+                    and probe_accounts(Home.at(child).journal, immutable=True)):
                 found.append(child)
             elif depth > 1:
                 frontier.append((child, depth - 1))
-    return tuple(sorted(found, key=lambda p: (p / "journal.db").stat().st_mtime, reverse=True))
+    return sorted(found, key=lambda p: Home.at(p).journal.stat().st_mtime, reverse=True)
 
 
-def choose_import(source: Path, home: Path | None = None) -> None:
-    """Record the reader's choice; `prepare()` moves it when the server is down.
+class LastStart(TypedDict, total=False):
+    """What the last start could not do (`last_start`)."""
 
-    `source` must be one `previous_journals()` returns. Checked here rather than
-    trusted from the request, so the page cannot be used to move an arbitrary
-    folder into the journal's home.
+    update_failed: str
+    import_failed: str
+
+
+def last_start(home: Home) -> LastStart:
+    """What the last start could not do (`Home.last_start`): {} when it did it all."""
+    try:
+        record = json.loads(home.last_start.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(record, dict):
+        return {}
+    said: LastStart = {}
+    if "update_failed" in record:
+        said["update_failed"] = str(record["update_failed"])
+    if "import_failed" in record:
+        said["import_failed"] = str(record["import_failed"])
+    return said
+
+
+def choose_import(source: Path, home: Home) -> None:
+    """Record the reader's choice in `home`, the journal the page is served from;
+    `prepare()` moves it when the server is down.
+
+    `source` must be one `previous_journals(home)` returns. Checked here rather
+    than trusted from the request, so the page cannot be used to move an
+    arbitrary folder into the journal's home.
     """
-    home = home or config.home()
     if source not in previous_journals(home):
-        raise RelocateRefused(f"{source} is not a journal this install found")
-    home.mkdir(parents=True, exist_ok=True)
-    (home / PENDING_IMPORT).write_text(json.dumps({"source": str(source)}))
+        raise Refused("relocate", f"{source} is not a journal this install found")
+    home.root.mkdir(parents=True, exist_ok=True)
+    home.pending_import.write_text(json.dumps({"source": str(source)}), encoding="utf-8")
 
 
-def prepare(home: Path | None = None, *, code_dir: Path | None = None) -> list[str]:
+def prepare(home: Home, *, code_dir: Path | None = None) -> list[str]:
     """Bring a journal home before the server starts. Returns what happened.
 
-    First a confirmed import from another download, then this install's own
-    journal if it still sits beside the code (a download's, never a clone's).
-    Each failure is reported as one line and left for the reader rather than
-    raised: a journal that could not be moved must still open, from wherever it
-    is. A confirmed import is attempted once, whatever happens, so a journal
-    that cannot be imported cannot stop every later start too.
+    `home` is the journal the server serves (`config.default_home`), where its
+    page recorded the reader's choice. First a confirmed import from another
+    download into it, then this install's own journal if it still sits beside
+    the code (a download's, never a clone's), into `home`, or into the folder a
+    journal belongs in (`config.home`) when `home` is the code's own. Each
+    import or move that fails is reported as one line and left for the reader
+    rather than raised: a journal that could not be moved must still open, from
+    wherever it is. A confirmed import is attempted once, whatever happens, so a
+    journal that cannot be imported cannot stop every later start too.
+
+    What the page asked for and this start could not do, the import and the
+    update the launcher could not swap in, goes in `Home.last_start` of the home
+    the next server serves, for it to say.
     """
-    home = home or config.home()
     code_dir = code_dir or config.ROOT
     # One at a time: two Start files opened at once run two of these, and the
     # one that loses a race to move the same journal undoes its half, taking
     # away the journal the other just put in the home.
-    with locks.locked(home / PREPARE_LOCK):
+    with locks.locked(home.prepare_lock):
         done: list[str] = []
-        pending = home / PENDING_IMPORT
+        failed: dict[str, str] = {}
+        update = os.environ.get(UPDATE_FAILED_ENV, "")
+        if not update and swap_state(code_dir) in (Swap.STAGED, Swap.HALF):
+            # A launcher older than the variable leaves only the release, still
+            # staged, to say its swap did not go in.
+            update = "The last try did not go in, and the next start tries again."
+        if update:
+            failed["update_failed"] = update
+        pending = home.pending_import
         if pending.exists():
             try:
-                source = Path(json.loads(pending.read_text())["source"])
-                moved = relocate(source, home)
+                source = Path(json.loads(pending.read_text(encoding="utf-8"))["source"])
+                moved = relocate(source, home.root)
                 done.append(f"imported {', '.join(moved)} from {source}")
-            except (RelocateRefused, OSError, ValueError, KeyError) as exc:
+            except (Refused, OSError, ValueError, KeyError) as exc:
                 done.append(f"import not done: {exc}")
+                failed["import_failed"] = done[-1]
             finally:
                 pending.unlink(missing_ok=True)
         # A git clone is a developer's checkout, not a download: its journal stays
-        # where they put it, beside the tests that read it and the launchd agent.
-        if (code_dir / ".git").exists():
-            return done
-        if code_dir.resolve() != home.resolve() and holds_journal(code_dir):
+        # where they put it, beside the tests that read it.
+        target = config.home() if code_dir.resolve() == home.root.resolve() else home.root
+        if (not config.is_clone(code_dir) and holds_journal(code_dir)
+                and target.resolve() != code_dir.resolve()):
             try:
-                moved = relocate(code_dir, home)
-                done.append(f"moved {', '.join(moved)} from {code_dir} to {home}")
-            except (RelocateRefused, OSError) as exc:
+                moved = relocate(code_dir, target)
+                done.append(f"moved {', '.join(moved)} from {code_dir} to {target}")
+                home = Home.at(target)
+            except (Refused, OSError) as exc:
                 done.append(f"journal left beside the code: {exc}")
+        if failed:
+            home.last_start.write_text(json.dumps(failed), encoding="utf-8")
+        else:
+            home.last_start.unlink(missing_ok=True)
         return done
+
+
+class InstallData(TypedDict):
+    """What the page knows of the install serving it (`install_data`)."""
+
+    home: str
+    supervised: bool
+    restartable: bool
+    remedy: str
+    update_failed: NotRequired[str]
+    import_failed: NotRequired[str]
+
+
+def remedy() -> str:
+    """How the reader restarts this server, which every sentence that tells them
+    to says: the launcher started it, or `serve` did."""
+    return ("Close its window and open Start optjournal again." if config.supervised()
+            else "Stop optjournal serve and start it again.")
+
+
+def install_data(home: Home) -> InstallData:
+    """What the launcher and the updater need the page to know about the journal
+    served from `home`."""
+    supervised = config.supervised()
+    return {
+        "home": str(home.root),
+        "supervised": supervised,
+        # The same answer under a key only a server with `/api/restart` sends,
+        # so a page in front of an older one shows the restart banner's text
+        # alone.
+        "restartable": supervised,
+        "remedy": remedy(),
+        # What the last start could not do, so the banner that asked for it can
+        # say why the click did not take.
+        **last_start(home),
+    }

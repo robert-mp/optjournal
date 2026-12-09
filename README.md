@@ -4,7 +4,7 @@ An options trading journal backed by IBKR's Flex Web Service. It fetches your
 activity statements, archives them, folds them into SQLite, and serves a local
 dashboard with cost, history, annual and 0DTE views.
 
-The dashboard is branded **Bitácora** — Spanish for a ship's logbook, and for
+The dashboard is branded **Bitácora**, Spanish for a ship's logbook and for
 the binnacle that housed the compass beside it. `optjournal` stays the name of
 the package, the CLI and the database; the page is the only thing the brand
 touches.
@@ -45,10 +45,12 @@ across: click **Use this journal**.
 
 ## Requirements (for the terminal)
 
-- Windows 10/11, macOS or Linux, Python 3.12+
-- [uv](https://docs.astral.sh/uv/)
+- Windows 10 or 11, macOS or Linux
+- [uv](https://docs.astral.sh/uv/), which installs the Python version that
+  `.python-version` names
 - An IBKR account with a **Flex Web Service** token and an **Activity
-  Statement** Flex query (Client Portal → Performance & Reports → Flex Queries)
+  Statement** Flex query. Settings in the page says where in Client Portal to
+  make each.
 
 ### What the Activity Statement query needs
 
@@ -69,8 +71,7 @@ The journal reads six sections of the query. Turn each one on, and tick
 ```bash
 git clone <repo-url> optjournal && cd optjournal
 uv sync
-uv run optjournal setup      # asks for the token and query id, then verifies
-uv run optjournal sync       # fetch + ingest + report what is new
+uv run optjournal setup      # asks for the token and query id, then collects
 uv run optjournal serve      # dashboard on http://127.0.0.1:8765
 ```
 
@@ -81,26 +82,25 @@ the timezone data Python needs for US market hours.
 
 `setup` asks for two things: the Flex token, which it writes to the OS keyring
 without echoing it, and the Flex Query ID, which it stores in
-`.optjournal.json` beside the database. It then spends one request confirming
-both work against IBKR — a plausible-looking token and a plausible-looking id
-still fail together, and finding that out later from a scheduled sync is worse.
-`--no-verify` skips that check; `--query-id` and `--token-stdin` make it
-scriptable.
+`.optjournal.json` beside the database. It then runs the journal's first
+collection, as saving a token in the page does: the statement sync, which spends
+one request and so confirms both work against IBKR, then the prices and the
+calendar. `--no-verify` skips
+it; `--query-id` and `--token-stdin` make it scriptable.
 
 A token expires, and replacing it does not need a terminal: Settings in the page
 takes a new one and writes it to the same keyring entry. The page can replace the
-token but never read it back, so it reports presence and never a value — and
-since only a real fetch can tell whether IBKR still accepts what it was given,
-saving one starts a fetch by itself.
+token but never read it back, so it reports presence and never a value. Saving
+one starts a fetch by itself.
 
 On macOS the keychain may ask whether optjournal (it can appear as Python) may
 read the token. Choose **Always Allow**. **Allow** grants a single read, and
-optjournal asks the keychain afresh for every read rather than reuse an answer
-given before the read began, which is what keeps a token replaced elsewhere from
-being read stale. With **Allow**, every Check and every scheduled sync asks again.
+optjournal asks the keychain afresh for every read, so with **Allow** every Check
+and every scheduled sync asks again.
 
-No IBKR account handy? `uv run optjournal demo` writes synthetic data to
-`demo/`, and `uv run optjournal serve --demo` browses it.
+No IBKR account handy? `uv run optjournal demo` writes synthetic data to a
+`demo` folder in the journal's home, and `uv run optjournal serve --demo` browses
+it.
 
 ## Updating
 
@@ -110,18 +110,12 @@ uv run optjournal update --check    # report what is new, change nothing
 ```
 
 It refuses rather than merges: fast-forward only, and uncommitted changes to
-tracked files stop it before it touches the network. Untracked files (such as the
-`.DS_Store` Finder leaves) do not, since git itself refuses a pull that would
-overwrite one. It never runs `git stash`. It installs exactly the `uv.lock` it
-pulled (`uv sync --locked`, which also refuses a lock that does not match its
-`pyproject.toml`), then migrates the journal with the new code, so a migration
-that fails is reported by `update` rather than later by `serve`. While
-optjournal is running it leaves the migration to the restart it asks for,
-because the running copy is still the old code.
+tracked files stop it before it touches the network (untracked files, such as the
+`.DS_Store` Finder leaves, do not). It installs exactly the `uv.lock` it pulled,
+then migrates the journal with the new code, or, while optjournal is running,
+leaves the migration to the restart it asks for.
 
-It does not restart a running `serve`. The server re-reads the page on every
-request but loads its Python once at startup, so a code update needs a restart,
-which the command tells you about.
+Restart a running `serve` afterwards; the command says so.
 
 ## Commands
 
@@ -129,7 +123,7 @@ which the command tells you about.
 
 | command | what it does |
 |---|---|
-| `setup` | store the Flex token and query id, then verify them |
+| `setup` | store the Flex token and query id, then run the first collection with them |
 | `sync` | fetch the newest statement, ingest it, report what is new |
 | `confirms` | fetch today's fills from a Trade Confirmation query (same session, not next-day) |
 | `serve` | the dashboard, plus the in-process scheduler |
@@ -158,19 +152,20 @@ optjournal friction --month 2026-08       one month (or a year: 2026)
 |---|---|---|
 | Flex token | OS keyring | `optjournal setup`, or Settings in the page |
 | Flex Query ID | `.optjournal.json` | `optjournal setup`, or Settings in the page |
-| Confirms Query ID | `.optjournal.json` | Settings in the page, or `$OPTJOURNAL_CONFIRM_QUERY_ID`. Optional |
+| Confirms Query ID | `.optjournal.json` | Settings in the page, or `$OPTJOURNAL_CONFIRM_QUERY_ID`, which outranks it. Optional |
 | Database, archive, settings | the journal's home (below) | `--db` / `--archive`, `$OPTJOURNAL_HOME` |
 
-The query id also reads from `--query-id` and `$OPTJOURNAL_QUERY_ID`, in that
-order of precedence, so an existing install or a cron keeps working unchanged.
-A running `serve` reads the saved id per request and per job run, so a new one
-saved in Settings is used by the next sync without a restart (unless a flag or
-the variable outranks it, which Settings then says).
+The query id can also come from `--query-id` or `$OPTJOURNAL_QUERY_ID`. The
+flag outranks the variable, and both outrank the saved id. A running `serve`
+reads the saved ids per request and per job run, so a new one saved in Settings
+is used by the next sync without a restart (unless a flag or a variable
+outranks it, which Settings then says).
 
 The journal's home is `$OPTJOURNAL_HOME` if set. Otherwise it is the code folder
-IF that already holds a journal, which is every git clone set up before homes
-existed, so a developer's checkout and its launchd agent keep working untouched.
-Otherwise it is the per-user folder, which is where a download's journal lives.
+if that already holds a journal, so a git clone that keeps its journal beside the
+code works untouched. Otherwise it is the per-user folder, which is where a
+download's journal lives (`$XDG_DATA_HOME/optjournal`, else
+`~/.local/share/optjournal`, on Linux).
 
 ## Publishing an update
 
@@ -183,14 +178,12 @@ for a commit whose CI passed on `main`:
 2. Run `scripts/release VERSION NOTES [BRANCH]`, for example
    `scripts/release 0.4.5 ~/notes.md feat/x`. Log `gh` in first (`gh auth login`).
 
-It always works in the main checkout, even when you run it from a worktree. It
-refuses, changing nothing, unless that checkout is on `main` with no changes to
-tracked files. VERSION must be untagged, and newer than the version on `main`
-unless you are resuming as below. BRANCH must fast-forward `main`. Then it
-fast-forwards `main` to `origin/main` and to BRANCH. It sets the version in
-`pyproject.toml`, runs `uv lock`, commits both as `chore(release): VERSION` and
-pushes `main`. It waits for that commit's `quality` run on Ubuntu and Windows.
-Only if the run passes does it publish `vVERSION`, at that same commit.
+It works in the main checkout, even when you run it from a worktree, and refuses,
+changing nothing, unless that checkout is a clean `main`, VERSION is untagged and
+newer than `main`'s (unless you are resuming as below), and BRANCH fast-forwards
+`main`. It then bumps the version, commits it as `chore(release): VERSION`, pushes
+`main` and waits for that commit's `quality` run on Ubuntu and Windows. Only if
+the run passes does it publish `vVERSION`, at that same commit.
 
 Your own copy runs from this checkout, so it gets the merged code before CI
 finishes, and keeps it if CI fails.
@@ -202,64 +195,47 @@ pushed, so it goes straight to waiting for CI. For a real failure, commit the fi
 to `main`, or to a branch on top of it that you pass as BRANCH, and run the
 command again.
 
-Their page offers it on its next start (it checks at most every six hours). A
-release whose code is not the version its tag names is refused, and so is one
-that would contain any journal file.
+Their page offers it the next time it loads, and their server asks GitHub at
+most once per `updates.CHECK_EVERY_S`. A release whose code is not the version
+its tag names is refused, and so is one that would contain any journal file.
 
 ## Wins and losses
 
 Net P&L and commission are what IBKR booked on each fill, on the fill's trade
 date, so every month reconciles with the statement and a partial close counts
-the day it fills. The scoreboard counts closes. Each time you close all or part
-of a contract counts once, as a win or a loss on that day, and a close made of
-several fills of one order is one close. So buying back 2 of 4 puts is one
-outcome while the other 2 stay open, and a month's closes add up to its Net
-P&L. Each leg of a strangle, and each leg of a roll, is its own win or loss,
-which is what a broker trade log shows, so the scoreboard reconciles against one
-directly.
+the day it fills. A fill from today's Trade Confirmation carries the journal's
+estimate, marked as one, until the next statement books IBKR's own. The
+scoreboard counts closes. Each time you close all or part of a contract counts
+once, as a win or a loss on that day, and the fills of one order on one day are
+one close. So buying back 2 of 4 puts is one outcome while the other 2 stay
+open, and a month's closes add up to its Net P&L. Each leg of a strangle, and
+each leg of a roll, is its own win or loss, which is what a broker trade log
+shows, so the scoreboard reconciles against one directly.
 
 The Trades tab groups those contracts into positions, so a roll or a multi-leg
 structure is one card there.
 
 ## Your data
 
-Nothing is uploaded and the server binds loopback only. What lives on disk:
+Nothing is uploaded. What lives on disk:
 
-- `raw/` — your archived statements. They contain your account number, legal
-  name and every fill, so they are **deliberately not version controlled**, and
-  `.gitignore` carries two spellings of the rule plus a note explaining why.
-- `journal.db` — derived from `raw/`, rebuildable with `optjournal ingest`,
-  also not version controlled.
-- The Flex token — OS keyring only, never a file in this tree, never printed.
-
-See [docs/contributing.md](docs/contributing.md#data-safety) for the full rules,
-including what a broad `git add -A` has swept in before.
-
-## Documentation
-
-The design rationale lives in `docs/`, out of this file on purpose: a README
-should get you running, not explain every decision.
-
-| document | what is in it |
-|---|---|
-| [docs/architecture.md](docs/architecture.md) | data flow, the module table, layering rules |
-| [docs/design-notes.md](docs/design-notes.md) | clocks, modelled numbers, why the sync reply is not a dataclass |
-| [docs/money.md](docs/money.md) | the `Money` model: base vs as-charged, and when the native figure is withheld |
-| [docs/testing.md](docs/testing.md) | what the suite measures, and mutation testing |
-| [docs/theming.md](docs/theming.md) | the theme registry and the contrast rules |
-| [docs/trade-confirmations.md](docs/trade-confirmations.md) | same-session fills: the confirm query's real attribute names, the FX estimate they force, and how the two queries are ranked |
-| [docs/contributing.md](docs/contributing.md) | adding functionality, data safety, local development |
-| `PLAN.md` | the two tasks that wait for a second broker (the vocabulary rename and computed P&L), with the measured scope for each step |
+- `raw/` holds your archived statements. They contain your account number,
+  legal name and every fill, so they are **deliberately not version
+  controlled**, and `.gitignore` carries two spellings of the rule plus a note
+  explaining why.
+- `journal.db` holds what the statements say and what you added. `optjournal
+  ingest` rebuilds the first from `raw/`. It cannot rebuild your write-ups, the
+  cards you linked by hand, your watchlist, or the calendar's past weeks (the
+  feed serves only the current one), and it does not re-read the day's Trade
+  Confirmations. So back up `journal.db` as well as `raw/`. The journal keeps
+  copies of itself in `snapshots/`, taken before a migration and after a sync
+  that brought new fills or cash rows.
+- The Flex token lives in the OS keyring only. It is never a file in this tree
+  and never printed.
 
 ## Development
 
-```bash
-uv run pytest -q                      # deterministic suite
-uv run ruff check src tests launcher  # lint
-uv run mypy                           # static types
-uv run optjournal mutate              # mutation testing: see docs/testing.md
-```
-
-Normal tests use the redacted statements in `tests/fixtures/statements/`.
-Private statements in `raw/` are optional acceptance data and never determine
-whether a fresh checkout or CI is green.
+The quality gate is the Lint, Type check and Test steps of
+`.github/workflows/quality.yml`: `uv run ruff check`, `uv run mypy` and
+`uv run pytest`. The page checks need node and the test Chromium, which CI
+installs first; locally they skip without them.

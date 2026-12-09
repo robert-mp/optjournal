@@ -1,0 +1,131 @@
+{
+ "kinds": [
+  "open",
+  "close",
+  "roll"
+ ],
+ "tones": [
+  "ok",
+  "warn",
+  "bad"
+ ],
+ "run_tones": {
+  "running": null,
+  "ok": "ok",
+  "nothing": "ok",
+  "failed": "bad",
+  "interrupted": "bad"
+ },
+ "collection": {
+  "demo": {
+   "state": "demo",
+   "message": "The demo journal never reaches IBKR.",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": null,
+   "busy": false,
+   "sync_held": "The demo journal never reaches IBKR.",
+   "requested": false
+  },
+  "setup": {
+   "state": "setup",
+   "message": "Add your IBKR Flex token and query id in <b>Settings</b>.",
+   "fix": "settings",
+   "through": null,
+   "banner": true,
+   "tone": "need",
+   "busy": false,
+   "sync_held": "Add your IBKR Flex token and query id in <b>Settings</b>.",
+   "requested": false
+  },
+  "running": {
+   "state": "running",
+   "message": "Fetching from IBKR…",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": null,
+   "busy": true,
+   "sync_held": "Wait for the run in progress to finish.",
+   "requested": false
+  },
+  "attention": {
+   "state": "attention",
+   "message": "IBKR refused the token.",
+   "fix": "settings",
+   "through": null,
+   "banner": true,
+   "tone": "need",
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "stalled": {
+   "state": "stalled",
+   "message": "No statement has come in for three syncs.",
+   "fix": null,
+   "through": null,
+   "banner": true,
+   "tone": "need",
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "off": {
+   "state": "off",
+   "message": "This server runs no scheduler.",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": null,
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "starting": {
+   "state": "starting",
+   "message": "The scheduler is starting.",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": null,
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "waiting": {
+   "state": "waiting",
+   "message": "Waiting for the first statement from IBKR.",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": null,
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "behind": {
+   "state": "behind",
+   "message": "Statements end 2026-09-25.",
+   "fix": null,
+   "through": null,
+   "banner": true,
+   "tone": "behind",
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  },
+  "ok": {
+   "state": "ok",
+   "message": "Up to date: statements through 2026-10-02.",
+   "fix": null,
+   "through": null,
+   "banner": false,
+   "tone": "ok",
+   "busy": false,
+   "sync_held": null,
+   "requested": false
+  }
+ }
+}

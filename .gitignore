@@ -14,12 +14,8 @@ __pycache__/
 # permanently: adding the directory later is one command, removing it from
 # history is not, and history rewriting is off the table.
 #
-# The tradeoff is real and worth knowing. The test suite uses these as its
-# oracle -- 10 tests are parametrized per archived statement and several more
-# skip without them -- so a fresh clone has a weaker suite until `optjournal
-# fetch` repopulates this directory. Statements also cost requests against
-# IBKR's lockout budget, so treat raw/ as data to back up, not to regenerate
-# casually.
+# Statements cost requests against IBKR's lockout budget, so treat raw/ as data
+# to back up, not to regenerate casually.
 #
 # To version them anyway:  git add -f raw/
 #
@@ -35,18 +31,20 @@ raw
 # Fetch-state sidecar: local request-budget bookkeeping, not shared state.
 .fetch-state.json
 
-# Stored preferences: one person's Flex query id and scoreboard unit. A clone is
-# someone else's journal, and `optjournal setup` writes this in seconds -- see
-# settings.py. The `.tmp` siblings are the atomic-write staging files, which only
-# exist mid-write but would be committable if a write were interrupted, and the
-# `.lock` is the empty sidecar a save locks (see locks.py).
+# Stored preferences: one person's Flex query ids, dashboard tiles, dev mode
+# switch and when their Flex token was stored. A clone is someone else's journal,
+# and `optjournal setup` writes this in seconds -- see settings.py. The `.tmp`
+# siblings are the atomic-write staging files, which only exist mid-write but
+# would be committable if a write were interrupted, and the `.lock` is the empty
+# sidecar a save locks (see locks.py).
 .optjournal.json
 .optjournal*.tmp
 .optjournal.lock
 
-# Derived database. Rebuildable at any time with `optjournal ingest`, and a
-# WAL-mode SQLite file is a poor fit for git regardless -- binary, no useful
-# diff, and two volatile sidecars.
+# The journal: what the statements say, which `optjournal ingest` rebuilds from
+# raw/, and what its reader wrote, which nothing rebuilds (README, "Your data").
+# One person's either way, and a WAL-mode SQLite file is a poor fit for git
+# regardless -- binary, no useful diff, and two volatile sidecars.
 journal.db
 journal.db-shm
 journal.db-wal
@@ -65,9 +63,8 @@ journal-*.db-wal
 # Cross-process lock files. Empty, per-database, and recreated on demand --
 # see locks.py. Committing one would be committing a runtime artifact.
 *.migrate.lock
-# The fetch lock is the same kind of thing, and it lands in whichever directory
-# is serving as an archive -- including tests/fixtures/statements/, which IS
-# tracked, so a test run would otherwise leave a file to commit.
+# The fetch lock is the same kind of thing, in whichever folder serves as an
+# archive.
 .fetch.lock
 
 # Synthetic data from `optjournal demo`. Regenerated deterministically, and
@@ -115,7 +112,10 @@ IAG_REFERENCE.md
 *.gif
 *.webp
 
-# The rotating application log and launchd's stdout capture. Runtime artefacts of
-# a supervised `serve`, like journal.db and raw/ -- the plist that points at them
-# IS tracked, under launchd/.
+# The rotating application log. A runtime artefact of `serve`, like journal.db and
+# raw/.
 logs/
+.last-start.json
+.pending-import.json
+.prepare.lock
+.serving.json

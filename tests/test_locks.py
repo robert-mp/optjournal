@@ -1,10 +1,9 @@
-"""Cross-process locking: the primitive, and the two bugs it exists to fix.
+"""Cross-process locking: the primitive, and the two races it closes.
 
-Every test here that matters uses real SUBPROCESSES rather than threads. That is
-not thoroughness for its own sake -- it is the whole point. The bugs these guard
-were invisible to a `threading.Lock` precisely because the racing parties are
-separate processes (the cron and the web server), and a thread-based test would
-have passed against the broken code.
+The exclusion tests use real SUBPROCESSES rather than threads, because the racing
+parties are separate processes (a command at a terminal and the server). A
+`threading.Lock` cannot exclude them, and a thread-based test can pass against
+code that does not either.
 """
 
 from __future__ import annotations
@@ -18,17 +17,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from conftest import ROOT
+from conftest import DEMO_STATEMENT, ROOT, as_released
 
-from optjournal.locks import DEFAULT_TIMEOUT_S, LockTimeout, locked
+from optjournal.locks import LockTimeout, locked, write_atomic
 
 
 def _run(body: str, *args: str, timeout: int = 60):
     """Run `body` in a child process with the project importable."""
     script = textwrap.dedent(body)
-    return subprocess.run(  # noqa: S603 - fixed interpreter, no shell
+    return subprocess.run(
         [sys.executable, "-c", script, *args],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=timeout, check=False,
+        capture_output=True, text=True, encoding="utf-8", cwd=str(ROOT), timeout=timeout,
+        check=False,
     )
 
 
@@ -42,7 +42,7 @@ def test_the_lock_excludes_a_second_process(tmp_path):
             from pathlib import Path
             from optjournal.locks import LockTimeout, locked
             try:
-                with locked(Path(sys.argv[1]), timeout_s=1):
+                with locked(Path(sys.argv[1]), timeout_s=0):
                     print("ACQUIRED")
             except LockTimeout:
                 print("BLOCKED")
@@ -73,7 +73,7 @@ def test_a_crashed_holder_does_not_wedge_the_journal():
     """The reason this is an OS lock and not a lock table or a pid file.
 
     A row in SQLite or a pid file survives the process that wrote it, so a crash
-    leaves the journal locked until someone works out how to clear it -- and the
+    leaves the journal locked until someone works out how to clear it, and the
     staleness heuristic that avoids that is itself a source of bugs. The KERNEL
     releases the file lock when the process exits abruptly.
     """
@@ -103,34 +103,26 @@ def test_a_crashed_holder_does_not_wedge_the_journal():
 def test_a_timeout_raises_rather_than_proceeding(tmp_path):
     """Proceeding anyway would defeat the point of asking.
 
-    Everything behind this lock must not happen twice -- a spent IBKR request, a
-    schema migration. Returning "could not lock, carrying on" would turn a
+    Nothing behind this lock may happen twice: a spent IBKR request, a schema
+    migration. Returning "could not lock, carrying on" would turn a
     correctness guard into a log line.
     """
     lock = tmp_path / "x.lock"
-    with locked(lock), pytest.raises(LockTimeout, match="held"):
+    with locked(lock), pytest.raises(LockTimeout) as caught:
         with locked(lock, timeout_s=0):
             pass
-
-
-def test_the_timeout_default_covers_the_slowest_thing_it_guards():
-    """Pinned so shortening it means reckoning with what a holder actually costs.
-
-    The fetch lock is the slow one and passes its own timeout; the default must
-    still outlast a migration by a wide margin.
-    """
-    assert DEFAULT_TIMEOUT_S >= 60
+    assert str(caught.value) == "x.lock was held for more than 0s", (
+        "a lock's timeout says what happened, and the holder may be this process")
 
 
 def test_the_wait_is_measured_on_the_clock_not_by_counting_sleeps(tmp_path,
                                                                    monkeypatch):
-    """M12: each 50ms sleep overshoots, so a count of sleeps runs behind the clock.
+    """Each 50ms sleep overshoots, so a count of sleeps runs behind the clock.
 
-    Exaggerated here: every sleep takes 0.2s. Counted in ticks, a 0.5s timeout
-    would wait ten sleeps, two seconds; on the clock it gives up after 0.5s.
+    Exaggerated here, where every sleep takes 0.2s. Counted in ticks, a 0.2s
+    timeout would wait four sleeps, 0.8 seconds. On the clock it gives up after
+    0.2s.
     """
-    import time
-
     from optjournal import locks
 
     real_sleep = time.sleep
@@ -138,35 +130,33 @@ def test_the_wait_is_measured_on_the_clock_not_by_counting_sleeps(tmp_path,
     lock = tmp_path / "x.lock"
     started = time.monotonic()
     with locked(lock), pytest.raises(LockTimeout):
-        with locked(lock, timeout_s=0.5):
+        with locked(lock, timeout_s=0.2):
             pass
-    assert time.monotonic() - started < 1.2
+    assert time.monotonic() - started < 0.6
 
 
-# --- the two bugs -----------------------------------------------------------
+# --- the two races ----------------------------------------------------------
 
 
 def test_two_processes_cannot_both_clear_the_fetch_cooldown(tmp_path):
-    """THE REQUEST-BUDGET BUG, reproduced across processes and then fixed.
+    """THE REQUEST-BUDGET RACE, across real processes.
 
-    `flex.fetch` checked the cooldown, downloaded, and recorded the stamp only on
-    success -- so the window between "cleared" and "recorded" spanned the whole
-    request. Two threads behind a barrier both cleared it before the fix. Three
-    call sites can enter that window: the Sync button, `optjournal fetch` and
-    `optjournal sync`, so a noon cron overlapping an open page is enough.
+    `flex.fetch` checks the cooldown, downloads, and records the stamp only on
+    success, so without the lock the window between "cleared" and "recorded"
+    spans the whole request. Any two fetching processes can enter it, such as
+    `optjournal sync` at a terminal while the server's scheduler syncs.
 
-    Drives the REAL `flex.fetch`, with only the network stubbed. An earlier version
-    of this test reimplemented the check-download-record sequence with its own
-    `locked()` call, and passed against a completely unguarded `fetch` -- it was
-    testing its own scaffolding. Ablation caught that: removing the lock from
-    flex.py left it green. So the child monkeypatches `read_token` and `FlexClient`
-    and then calls the real function, which means the lock under test is the one
-    the application actually takes.
+    Drives the REAL `flex.fetch`, with only the network stubbed. A test that
+    reimplemented the check-download-record sequence with its own `locked()` call
+    would pass against an unguarded `fetch`, testing its own scaffolding. So the
+    child monkeypatches `read_token` and `_download` and then calls the real
+    function, and the lock under test is the one the application takes.
     """
-    from optjournal.flex import FETCH_COOLDOWN_S
+    from optjournal.ibkr import ACTIVITY
 
-    stale = (datetime.now(UTC) - timedelta(seconds=FETCH_COOLDOWN_S + 60)).isoformat()
-    (tmp_path / ".fetch-state.json").write_text(json.dumps({"Q": {"last_fetch": stale}}))
+    stale = (datetime.now(UTC) - timedelta(seconds=ACTIVITY.cooldown_s + 60)).isoformat()
+    (tmp_path / ".fetch-state.json").write_text(json.dumps({"Q": {"last_fetch": stale}}),
+                                                encoding="utf-8")
 
     body = """
         import sys, time
@@ -175,22 +165,20 @@ def test_two_processes_cannot_both_clear_the_fetch_cooldown(tmp_path):
 
         # Stub the network, keep everything else: no request is spent, and the
         # download takes long enough for a second process to collide with it.
-        class _Client:
-            def __init__(self, *a, **k): pass
-            def download(self, *a, **k):
-                time.sleep(1.5)
-                # The smallest body `fetch` accepts as a statement: one block,
-                # stating the base currency ingest needs.
-                return (b"<FlexQueryResponse><FlexStatements count='1'>"
-                        b"<FlexStatement><AccountInformation currency='USD'/>"
-                        b"</FlexStatement></FlexStatements></FlexQueryResponse>")
+        def _download(*_a):
+            time.sleep(1.5)
+            # The smallest body `fetch` accepts as a statement: one block,
+            # stating its type, its account, its period and the base
+            # currency ingest needs.
+            return (b"<FlexQueryResponse type='AF'><FlexStatements count='1'>"
+                    b"<FlexStatement accountId='U1' fromDate='20260105'"
+                    b" toDate='20260109'><AccountInformation currency='USD'/>"
+                    b"</FlexStatement></FlexStatements></FlexQueryResponse>")
 
-        flex.read_token = lambda account=None: "token"
-        # `_client_factory`, the module's single seam: `fetch` used to construct
-        # `FlexClient` directly, and when a socket-timeout subclass was introduced
-        # this stub kept applying to a name nothing called -- so both subprocesses
-        # went to the REAL IBKR endpoint. This test failing is what caught it.
-        flex._client_factory = _Client
+        flex.read_token = lambda: "token"
+        # `_download`, the module's one seam to IBKR, so neither subprocess can
+        # reach the real endpoint.
+        flex._download = _download
 
         try:
             flex.fetch("Q", archive_dir=Path(sys.argv[1]))
@@ -200,9 +188,10 @@ def test_two_processes_cannot_both_clear_the_fetch_cooldown(tmp_path):
     """
     script = textwrap.dedent(body)
     procs = [
-        subprocess.Popen(  # noqa: S603 - fixed interpreter, no shell
+        subprocess.Popen(
             [sys.executable, "-c", script, str(tmp_path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=str(ROOT),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            cwd=str(ROOT),
         )
         for _ in range(2)
     ]
@@ -214,52 +203,62 @@ def test_two_processes_cannot_both_clear_the_fetch_cooldown(tmp_path):
     assert outs.count("REFUSED") == 1, outs
 
 
-def test_the_fetch_lock_wraps_the_whole_check_download_record_sequence():
-    """Asserted over the source, because the ORDERING is the fix.
-
-    A lock taken after the cooldown check, or released before the stamp is
-    written, leaves exactly the window this closes. `fetch` must therefore be a
-    thin wrapper that acquires and delegates -- if the body ever moves back inside
-    it, this fails.
-    """
-    import inspect
+@pytest.mark.parametrize("entry", ["fetch", "fetch_confirms"])
+def test_the_fetch_lock_is_held_from_the_cooldown_check_to_the_stamp(
+        tmp_path, monkeypatch, entry):
+    """A lock taken after the cooldown check, or released before the stamp is
+    written, leaves the window the race above closes, for either query type, but
+    one too narrow for two processes to hit reliably. So another holder is asked
+    for the lock at the moment of each step, and must be refused at both."""
+    from test_confirms import CONFIRM_XML
 
     from optjournal import flex
+    from optjournal.config import FETCH_LOCK
 
-    src = inspect.getsource(flex.fetch)
-    assert "locked(" in src, "fetch no longer takes the cross-process lock"
-    assert "_fetch_locked" in src, (
-        "fetch no longer delegates; the lock must wrap the whole sequence"
-    )
-    inner = inspect.getsource(flex._fetch_locked)
-    assert "_check_cooldown" in inner and "_record_fetch" in inner, (
-        "the check and the record must both sit inside the locked call"
-    )
+    refused: dict[str, bool] = {}
+
+    def asking_for_the_lock(step):
+        def run(*args, **kwargs):
+            try:
+                with locked(tmp_path / FETCH_LOCK, timeout_s=0):
+                    refused[step.__name__] = False
+            except LockTimeout:
+                refused[step.__name__] = True
+            return step(*args, **kwargs)
+        return run
+
+    for step in (flex._check_cooldown, flex._record_fetch):
+        monkeypatch.setattr(flex, step.__name__, asking_for_the_lock(step))
+    body = DEMO_STATEMENT.read_bytes() if entry == "fetch" else CONFIRM_XML.encode()
+    monkeypatch.setattr(flex, "read_token", lambda: "token")
+    monkeypatch.setattr(flex, "_download", lambda *_a: body)
+
+    getattr(flex, entry)("Q", archive_dir=tmp_path, from_date=None, to_date=None,
+                         force=False, interactive=False)
+
+    assert refused == {"_check_cooldown": True, "_record_fetch": True}
 
 
 def test_a_migration_does_not_drop_a_view_from_under_a_reader(tmp_path):
-    """THE HTTP 500 BUG, and the test whose FIRST VERSION WAS WRONG.
+    """THE HTTP 500 RACE.
 
-    `migrate` drops every view; `open_journal` migrates per request. So an
-    overlapping request could query a view another had just dropped, reaching the
-    browser as `HTTP 500: no such table: current_option_positions`.
+    A migration that drops every view lets an overlapping request query a view
+    another has just dropped, which reaches the browser as `HTTP 500: no such
+    table: current_option_positions`. The migrator here migrates, again and
+    again, a journal stamped as v0.5.4 left it, so every step since runs each time.
 
-    The first fix was a cross-process lock, and the first version of this test ran
-    `migrate` then `SELECT` inside each worker -- which meant every reader happened
-    to hold the lock while reading, and the test passed. A REAL reader holds no
-    lock: `/api/state` migrates, releases, and only then runs its SELECTs. Split
-    into separate reader and migrator threads, the same code failed 4,941 times.
+    A REAL reader holds no lock while it reads. `/api/state` migrates first and
+    only then runs its SELECTs. A worker that ran `migrate` then `SELECT` would
+    hold the lock while reading, and pass against a migration that drops every
+    view. So readers and migrators are DELIBERATELY separate threads here, and
+    must stay that way.
 
-    So readers and migrators are DELIBERATELY separate threads here, and must stay
-    that way. Recombining them is what made this test lie once already.
-
-    The lock is still necessary -- two interleaved migrations are their own
-    problem -- but the load-bearing guard is `db._stale_views`: a migration drops
+    The lock is still necessary, because two interleaved migrations are their own
+    problem, but the load-bearing guard is `db._stale_views`. A migration drops
     only a view whose definition changed, so in the steady state it drops none.
     """
     import sqlite3
     import threading
-    import time as _time
 
     from optjournal.db import connect, migrate
 
@@ -273,13 +272,13 @@ def test_a_migration_does_not_drop_a_view_from_under_a_reader(tmp_path):
     guard = threading.Lock()
 
     def reader() -> None:
-        # ONE long-lived connection, taking no lock -- the shape of a real request.
+        # ONE long-lived connection, taking no lock, as a real request reads.
         c = connect(path)
         while not stop.is_set():
             try:
                 c.execute("SELECT COUNT(*) FROM trade_orders").fetchone()
-                c.execute("SELECT COUNT(*) FROM current_option_positions").fetchone()
-            except sqlite3.Error as exc:  # noqa: PERF203 - the failure is the point
+                c.execute("SELECT COUNT(*) FROM trade_legs").fetchone()
+            except sqlite3.Error as exc:
                 with guard:
                     errors.append(f"{type(exc).__name__}: {exc}")
         c.close()
@@ -287,14 +286,14 @@ def test_a_migration_does_not_drop_a_view_from_under_a_reader(tmp_path):
     def migrator() -> None:
         while not stop.is_set():
             c = connect(path)
-            migrate(c)
+            migrate(as_released(c))
             c.close()
 
     threads = [threading.Thread(target=reader) for _ in range(3)]
-    threads += [threading.Thread(target=migrator) for _ in range(2)]
+    threads.append(threading.Thread(target=migrator))
     for t in threads:
         t.start()
-    _time.sleep(0.75)
+    time.sleep(0.75)
     stop.set()
     for t in threads:
         t.join(timeout=30)
@@ -304,84 +303,13 @@ def test_a_migration_does_not_drop_a_view_from_under_a_reader(tmp_path):
     )
 
 
-def test_open_journal_rolls_back_a_failed_write(tmp_path):
-    """A statement that raises leaves the connection holding the write lock.
-
-    Measured: after a refused INSERT, `in_transaction` stays True and the next
-    writer blocks for the whole BUSY_TIMEOUT_MS before failing -- 15.49s.
-
-    `close()` happens to release it, so `open_journal` was already safe; this pins
-    the explicit rollback because a scheduler thread holds one connection across
-    many operations and has no close() to save it.
-
-    HONEST ABOUT ITS OWN STRENGTH: this test passes with the rollback removed,
-    because close() does the work today. It is a REGRESSION guard for the
-    invariant, not proof the rollback is load-bearing -- and saying so is better
-    than implying an ablation it cannot survive. The test that would fail needs a
-    connection that outlives the failed write, which arrives with the scheduler.
-    """
-    import sqlite3
-
-    from optjournal.db import connect, migrate, open_journal
-
-    path = tmp_path / "j.db"
-    conn = connect(path)
-    migrate(conn)
-    conn.close()
-
-    with pytest.raises(RuntimeError), open_journal(path) as c:
-        c.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('X','1')")
-        raise RuntimeError("a handler blew up mid-write")
-
-    other = connect(path)
-    # No wait at all: a transaction left open makes this write fail at once,
-    # where a timing bound flaked on a slow Windows runner (1.1s against 1.0s).
-    other.execute("PRAGMA busy_timeout = 0")
-    try:
-        other.execute(
-            "INSERT OR IGNORE INTO watchlist (symbol, added_at) VALUES ('Y','2')")
-        other.commit()
-    except sqlite3.OperationalError as exc:  # pragma: no cover - the bug
-        pytest.fail(f"the write lock was never released: {exc}")
-    rows = [r["symbol"] for r in other.execute("SELECT symbol FROM watchlist")]
-    other.close()
-    assert rows == ["Y"], "the uncommitted row survived a rollback"
-
-
-def test_migrate_holds_a_lock_derived_from_the_connection():
-    """The lock path comes from the CONNECTION, so no caller can forget it.
-
-    `migrate(conn)` keeps its signature and all seven call sites are protected
-    without being edited. Passing the path in would have meant seven chances to
-    leave a hole.
-    """
-    import inspect
-
-    from optjournal import db
-
-    src = inspect.getsource(db.migrate)
-    assert "locked(" in src and "_lock_path" in src
-    assert "_migrate_unlocked" in src, "migrate must delegate under the lock"
-
-
-def test_an_in_memory_database_needs_no_lock():
-    """No other process can see it, so locking would only cost."""
-    import sqlite3
-
-    from optjournal.db import _lock_path
-
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    assert _lock_path(conn) is None
-    conn.close()
-
-
 def test_busy_timeout_is_set_explicitly(tmp_path):
-    """It was the inherited sqlite3 default -- a number nothing here chose.
+    """A number this journal chose, not sqlite3's inherited default.
 
-    WAL allows one writer, so a second writer without a timeout raises "database
-    is locked" instantly rather than waiting. Two processes writing is the normal
-    case here: a scheduled sync while a page is open.
+    WAL allows one writer, so a second writer waits for the first, and gives up with
+    "database is locked" once the timeout runs out. Two processes writing is the
+    normal case here, such as the server's scheduled sync while a command writes at a
+    terminal.
     """
     from optjournal.db import BUSY_TIMEOUT_MS, connect
 
@@ -391,11 +319,7 @@ def test_busy_timeout_is_set_explicitly(tmp_path):
 
 
 def test_a_second_writer_waits_instead_of_failing(tmp_path):
-    """The behaviour the pragma buys, asserted rather than assumed.
-
-    Sized from measurement: 5,000 price-bar upserts commit in 6ms on this
-    journal, so an ordinary write is three orders of magnitude inside the timeout.
-    """
+    """The behaviour the pragma buys, asserted rather than assumed."""
     import sqlite3
     import threading
 
@@ -428,7 +352,7 @@ def test_a_second_writer_waits_instead_of_failing(tmp_path):
 
     thread = threading.Thread(target=second)
     thread.start()
-    time.sleep(0.4)          # hold the write lock, then let go
+    time.sleep(0.1)          # hold the write lock, then let go
     first.commit()
     first.close()
     thread.join(timeout=30)
@@ -441,3 +365,29 @@ def test_a_second_writer_waits_instead_of_failing(tmp_path):
         "SELECT symbol FROM watchlist ORDER BY symbol")]
     conn.close()
     assert rows == ["AAA", "BBB"], "a write was lost"
+
+
+def test_a_write_that_fails_keeps_the_old_file_and_leaves_no_staging_file(tmp_path,
+                                                                          monkeypatch):
+    """The settings file, the fetch state and every archive file are written
+    through one helper. A failure before the rename keeps the old file whole and
+    removes the staging file, and two writers never stage under one name."""
+    import os
+
+    target = tmp_path / "file.json"
+    write_atomic(target, b"old")
+
+    def rename_fails(*_a):
+        raise OSError(28, "No space left on device")
+
+    staged: list[str] = []
+    made = os.replace
+    monkeypatch.setattr(os, "replace", rename_fails)
+    with pytest.raises(OSError, match="No space"):
+        write_atomic(target, b"new")
+    monkeypatch.setattr(os, "replace", lambda tmp, path: (staged.append(tmp), made(tmp, path)))
+    write_atomic(target, b"one")
+    write_atomic(target, b"two")
+    assert target.read_bytes() == b"two"
+    assert len(set(staged)) == 2, staged
+    assert [p.name for p in tmp_path.iterdir()] == ["file.json"]

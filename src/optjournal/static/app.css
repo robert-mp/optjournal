@@ -1,71 +1,43 @@
-/* Bitácora's stylesheet. Extracted from page.html's <style> block.
+/* Bitácora's stylesheet. One plain file: no build step, no preprocessor, no
+ * framework. `tests/test_css.py` reads these rules through one parser, which is
+ * why every styling decision lives here and none in a `style="..."` attribute.
  *
- * WHY IT MOVED. Not tidiness: `tests/test_web.py` has a whole section of layout
- * assertions that exist because FOUR real defects lived in CSS and nothing in the
- * suite had ever read it. Those tests reach the rules through one `_css()` helper,
- * and the block they read could not see the 20 `style="..."` attributes scattered
- * through the templates. Moving the rules here is the first half of putting every
- * styling decision somewhere a test can look; converting those attributes to
- * classes is the second.
- *
- * Served from /static/ by web.STATIC_TYPES, same as replay.js and mark.svg. A
- * `<link>` in <head> is render-blocking by spec, so there is no unstyled flash,
- * and the CSP's `default-src 'self'` already permits a same-origin stylesheet.
- * Measured cost of the extra request on loopback: 1.4 ms.
- *
- * That external <link> is also what lets the policy keep STYLE strict. While the
- * rules lived in a <style> block the policy needed `'unsafe-inline'` on
- * `default-src`, which licensed every `style="..."` attribute too; now the
- * exemption is scoped to `script-src` and an injected inline style is refused by
- * the browser. Moving these rules out bought a security property, not just a
- * testable one -- see the CSP note in web.py.
- *
- * Still no build step, no preprocessor, no framework. This is one plain file.
+ * Served from /static/ (its type is in web.STATIC_TYPES). A `<link>` in <head>
+ * is render-blocking by spec, so there is no unstyled flash; the extra request
+ * costs 1.4 ms on loopback, measured. The CSP is `default-src 'self'` with no
+ * inline exemption, so it permits this same-origin file and the browser refuses
+ * an injected inline style (see the CSP note in web.py).
  *
  * THEMES. Every colour on this page is a custom property declared in the blocks
- * below, and NOTHING outside them may hold a colour literal -- that is the whole
- * mechanism, and a test enforces it. It had to be earned: 35 hex literals were
- * scattered through the rules (the logo facets, the edition pill, calendar
- * borders, put/call, the impact dots), so a theme swap left brown chrome sitting
- * on a blue page. Those are now variables, which is why the palette below is
- * long: it is the honest size of this page's colour vocabulary.
+ * below, and a theme is one `html[data-theme="..."]` block overriding those names,
+ * its element name ranking it above `:root`, which carries Leather so a page with
+ * no attribute set is still fully styled. `tests/test_css.py` holds the rules:
+ * every theme declares the same palette, no colour literal lives outside a theme
+ * block, each theme stays visibly distinct from the others, and contrast is
+ * recomputed in every theme.
  *
- * A theme is one `[data-theme="..."]` block overriding those names. `:root`
- * carries Leather so a page with no attribute set is still fully styled -- a
- * theme is a swap, never a patch, and no block may declare only some of the
- * names. Tested: every theme declares the same key set, and every theme's muted
- * text is contrast-checked against every surface it lands on.
- *
- * Names say ROLE, not colour. They were `--leather1/2/fg`, which is why the
- * rename came with the second theme: `--leather1` on a blue-black page is a lie
- * a reader of this file would have to hold in their head.
+ * Names say role, not colour, so a name stays true on every theme's ground.
  */
 :root,[data-theme="leather"]{
   --bg:#0a0806; --bg2:#0f0b08;
   --panel:#16110d; --panel2:#1b1410; --line:#2a1f17; --line2:#3a2b20;
-  /* --dim2 was #6f6055, which measured 3.31:1 on --bg and 3.02:1 on --panel2:
-     a WCAG AA failure at the 12px it is mostly used at (4.5:1 required), and it
-     dressed the footer and every explanatory caption -- the prose a newcomer
-     reads first, set in the least readable colour on the page. #8f7c6d is the
-     first step up this hue that clears 4.5:1 against ALL THREE surfaces it
-     lands on -- 5.02 on --bg, 4.71 on --panel, 4.57 on --panel2 -- and it stays
-     clearly below --dim, so the three-tier hierarchy survives. A test recomputes
-     these rather than pinning the hex, so retuning is free; do not eyeball it.
-     The same test now runs over EVERY theme, so a new palette cannot ship a
-     prettier --dim2 that nobody can read. */
+  /* --dim2 dresses the footer and every explanatory caption, the prose a
+     newcomer reads first. #8f7c6d is the first step up this hue that clears
+     WCAG AA's 4.5:1 against all three surfaces it lands on (5.02 on --bg, 4.71
+     on --panel, 4.57 on --panel2), and it stays below --dim, so the three tiers
+     survive. A test recomputes this for every theme rather than pinning the hex,
+     so retuning is free; do not eyeball it. */
   --fg:#f5ead9; --dim:#9a8878; --dim2:#8f7c6d;
   --kicker:#a98a6f;
   /* The accent: tab selection, focus rings, the replay's expected-move band.
      `--accentfg` is what sits ON --accent, so the pair travels together. */
   --accent:#8a5a3b; --accent2:#5f3d27; --accentfg:#f7e6d2;
-  /* A lit accent, for the one control that must read as switched-on rather than
-     merely selected, and the calendar's selected-day outline.
-     --onaccent is the label ON that gradient, and the binding constraint is the
-     DARKER stop: at #1a1206 it measured 4.31:1 on --accentlit2, an AA failure
-     that predated the themes and was invisible until the palette became
-     measurable. #120d04 clears at 4.51 without lightening the gradient, which
-     is what keeps the control reading as lit. Do not eyeball it -- a test
-     recomputes this for every theme. */
+  /* A lit accent, for a control that must read as switched on rather than merely
+     selected; several role names on `html` below paint with it too.
+     --onaccent is the label on that gradient, and the binding constraint is the
+     darker stop: #120d04 clears 4.51:1 on --accentlit2 without lightening the
+     gradient, which is what keeps the control reading as lit. A test recomputes
+     this for every theme. */
   --accentlit1:#c98a5c; --accentlit2:#a86c42; --onaccent:#120d04;
   --accentedge:#a06840;
   /* The header slab and the mark it seats. Three stops, because the brand plate
@@ -76,7 +48,7 @@
      favicon size a subtle difference is no difference. */
   --markhi:#fdf1e0; --marklo:#43230f;
   --sheen:rgba(255,240,214,.34);
-  /* The edition chip, which now names the active theme. */
+  /* The edition chip, which names the active theme. */
   --edfg:#c9a888; --edbg:#2a1d14; --edline:#3d2a1c;
   --seg1:#2d1f15; --seg2:#241a12;
   --dayhover:#8a6a4e;
@@ -89,8 +61,12 @@
      not --accent: the line should read as the journal's brass whatever the accent
      is doing on tabs, and on Admiralty those are deliberately different hues. */
   --chartline:#e0a877;
+  /* The replay's expected-move edges: a hue no other mark on that chart wears
+     (strike lines, entry and exit rules, the price line), and 3:1 on the ground
+     and the band at the edge's own opacity. Tested for every theme. */
+  --emove:#a9b4f5;
   /* The message banner's third state. `ok` and `bad` reuse the P&L fills; only
-     the warning needed colours of its own. */
+     the warning has colours of its own. */
   --warnfill:#3a3122; --warnfg:#e8cd85; --msgline:rgba(255,255,255,.07);
   /* Buy/sell, and put/call. Deliberately NOT --ok/--bad: green-red means signed
      money everywhere else here, so these are a cooler green and a warmer rose
@@ -98,7 +74,6 @@
   --buy:#8fd6b4; --sell:#f0a9b5;
   --buybg:#16281f; --sellbg:#2a1618;
   --put:#d98f8f; --call:#7fbf9a;
-  --putwash:rgba(217,143,143,.16); --callwash:rgba(127,191,154,.16);
   --rollwash:rgba(191,164,111,.18);
   /* Economic-calendar impact. Read WITH the row's words: hue alone cannot tell
      High from Low to a reader who does not separate these. */
@@ -120,39 +95,33 @@
   --drop:rgba(0,0,0,.5); --dropsoft:rgba(0,0,0,.4);
 }
 
-/* ADMIRALTY -- nautical night. Blue-black ground with brass, which is the theme
-   the mark was always drawing: a bitácora is a binnacle, and a brass compass
-   card on blue-black is what one looks like. The cool ground is also doing
-   legibility work rather than only mood -- --ok and --bad are warm-neutral
-   greens and roses, and on brown they sit close to their surroundings, while on
-   slate they separate hard. */
-[data-theme="admiralty"]{
+/* ADMIRALTY: nautical night. Blue-black ground with brass, which is what the mark
+   draws: a bitácora is a binnacle, and a brass compass card on blue-black is what
+   one looks like. The cool ground also does legibility work rather than only
+   mood: --ok and --bad are warm-neutral greens and roses, and on brown they sit
+   close to their surroundings, while on slate they separate hard. */
+html[data-theme="admiralty"]{
   --bg:#060910; --bg2:#0a0f18;
   --panel:#0e1520; --panel2:#141d2b; --line:#1d2c3d; --line2:#2c405a;
-  /* Same rule as Leather's --dim2, recomputed for this ground: 5.34 on --bg,
-     4.79 on --panel, 4.52 on --panel2. Do not eyeball it; the test recomputes. */
+  /* Same rule as Leather's --dim2, recomputed for this ground by the same test. */
   --fg:#e9eff7; --dim:#8fa3bd; --dim2:#8b9fb8;
   --kicker:#c9a05e;
-  /* --accent was #2f5c86, which SCREENSHOTS caught and the contrast numbers did
-     not: the selected tab separated from an unselected one by only 2.42:1
-     against --panel2, where Leather manages 3.12, so the active tab barely read
-     as active. #2f6ea8 brings it to 3.16 while keeping --accentfg on it at 4.75.
-     Both constraints are real and they pull opposite ways -- a lighter accent
-     shows the selection better and holds its label worse. */
+  /* The selected rail tile is filled with --accent alone, which has to separate
+     from an unselected tile's --panel2 wherever it paints: #2f6ea8 does so at
+     3.16:1 (Leather's accent at 3.12), and --accent2 only at 1.51, so it is no
+     stop of this fill. --accentfg on it holds 4.75. The two constraints pull
+     opposite ways: a lighter accent shows the selection better and holds its
+     label worse. Both are tested in every theme. */
   --accent:#2f6ea8; --accent2:#1d3d5c; --accentfg:#eaf2fb;
-  /* The CURRENCY PILL, and it had to move a long way. At #d9a05b/#b07f3f this
-     was within 22/255 of Leather's brown per channel -- wired to the right
-     variable and still visibly unchanged, which is exactly the complaint that
-     found it. Signal-lamp cyan instead: unmistakably not Leather, and it reads
+  /* The lit control in signal-lamp cyan: unmistakably not Leather, and it reads
      as an instrument lamp rather than a second brass object competing with the
      mark. */
   --accentlit1:#4fc3d9; --accentlit2:#2b93ad; --onaccent:#04161c;
   --accentedge:#3d6e9c;
   --brand1:#16233a; --brand2:#0e1728; --brand3:#0a111d;
-  /* THE MARK. Also barely moved before (20/255) -- the binnacle plate stayed
-     brown, which is the first thing anyone notices. Pushed to real polished
-     brass, much lighter and more saturated, so the compass reads as metal
-     seated in a blue-black housing rather than as leather that changed hue. */
+  /* The mark in polished brass, light and saturated, so the compass reads as
+     metal seated in a blue-black housing rather than as leather that changed
+     hue. */
   --logo1:#f0c46a; --logo2:#c08c33; --logo3:#8a6220;
   --markhi:#fffaf0; --marklo:#241503;
   --sheen:rgba(255,248,230,.42);
@@ -170,11 +139,11 @@
   --buy:#7fe0c0; --sell:#ff9fb0;
   --buybg:#0e2c28; --sellbg:#2c1620;
   --put:#e8949f; --call:#6fcfae;
-  --putwash:rgba(232,148,159,.16); --callwash:rgba(111,207,174,.16);
   --rollwash:rgba(240,196,106,.18);
   /* The chart's rising line: brass, matching the mark rather than the blue
      accent, so the series reads as the journal's own colour on any theme. */
   --chartline:#f0c46a;
+  --emove:#a9b4f5;
   --warnfill:#33301c; --warnfg:#e8cd85; --msgline:rgba(255,255,255,.08);
   --imphi:#e05a3f; --implo:#6f8296;
   --hairline:rgba(255,255,255,.04);
@@ -187,37 +156,30 @@
   --drop:rgba(0,0,0,.55); --dropsoft:rgba(0,0,0,.45);
 }
 
-/* LEDGER -- deep green buckram and aged gilt, the other classic accounts-book
-   binding. This REPLACED an "Oxblood" that was Leather with noise on it:
-   measured, ZERO of its 48 names moved more than 24/255 per channel from
-   Leather's, so it was wired perfectly and looked like nothing had happened.
-   That is the failure mode a variable-parity test cannot see -- a theme can
-   declare every name and still say nothing -- so the distance is now measured
-   too (`test_each_theme_is_visibly_distinct`).
+/* LEDGER: deep green buckram and aged gilt, the other classic accounts-book
+   binding. A theme can declare every name and still look like Leather, which a
+   key-set test cannot see, so each theme's distance from Leather is measured too
+   (`test_each_theme_is_visibly_distinct_from_the_others`).
 
-   Green also earns its place rather than being a third option for its own sake:
-   it is the one hue that leaves the P&L pair alone. --ok is a green, so a green
-   GROUND has to hold a gain that does not merge into it, which is why the fills
-   here are the coolest of the three themes and the gains push toward mint. */
-[data-theme="ledger"]{
+   --ok is a green, so on a green ground a gain can merge into the page. That is
+   why the fills here are the coolest of the three themes and the gains push
+   toward mint. */
+html[data-theme="ledger"]{
   --bg:#050a08; --bg2:#08110d;
   --panel:#0c1813; --panel2:#12211a; --line:#1c3228; --line2:#2b4a3b;
-  /* Recomputed for this ground: 5.29 on --bg, 4.81 on --panel, 4.56 on --panel2. */
+  /* Same rule as Leather's --dim2, recomputed for this ground by the same test. */
   --fg:#eaf2ea; --dim:#93ab9d; --dim2:#8ea698;
   --kicker:#c9a961;
   --accent:#2f7d5c; --accent2:#1b4d38; --accentfg:#eafaf1;
-  /* The pill, in the same verdigris-gold family as the plate. #d9b866 was the
-     first attempt and the distinctness test rejected it for sharing Leather's
-     red-leading cast -- the same reason the plate moved. Green-dominant keeps the
-     lit control unmistakably this theme's, and it differs from Admiralty's cyan
-     as well, so no two themes light that control the same way. */
+  /* The lit control, in the plate's verdigris-gold family. Green-dominant, so it
+     is unmistakably this theme's and differs from Admiralty's cyan as well: no
+     two themes light that control the same way. */
   --accentlit1:#a8e08a; --accentlit2:#74ab55; --onaccent:#0d1408;
   --accentedge:#3f9470;
   --brand1:#123024; --brand2:#0c1f18; --brand3:#081410;
-  /* Verdigris-gold, GREEN-dominant rather than red: at #d9b866 the plate had the
-     same channel ordering as Leather's brown, and the distinctness test was right
-     to reject it -- aged gilt and tan leather are the same hue at different
-     brightnesses, which is exactly the "it still looks leather" complaint. */
+  /* Verdigris-gold, green-dominant rather than red: aged gilt and tan leather are
+     the same hue at different brightnesses, so a red-leading gold reads as
+     Leather. */
   --logo1:#cfe08a; --logo2:#93a852; --logo3:#5f7030;
   --markhi:#fbffe8; --marklo:#1e2410;
   --sheen:rgba(255,250,224,.36);
@@ -235,12 +197,11 @@
   --buy:#8fe6bc; --sell:#f7a8b8;
   --buybg:#0f2c22; --sellbg:#2a1620;
   --put:#e59aa0; --call:#7ed4ac;
-  --putwash:rgba(229,154,160,.16); --callwash:rgba(126,212,172,.16);
   --rollwash:rgba(217,184,102,.18);
-  /* Brighter and greener than the gilt of the mark: at #d9b866 this was 17/255
-     from Leather's brass, so the one line the eye follows across the Performance
-     card looked identical between the two themes. */
+  /* Brighter and greener than the gilt of the mark, so the one line the eye
+     follows across the Performance card is visibly not Leather's brass. */
   --chartline:#8fe0a8;
+  --emove:#a9b4f5;
   --warnfill:#332e1a; --warnfg:#e8cd85; --msgline:rgba(255,255,255,.075);
   --imphi:#d8543c; --implo:#6f8272;
   --hairline:rgba(255,255,255,.038);
@@ -253,133 +214,106 @@
   --drop:rgba(0,0,0,.52); --dropsoft:rgba(0,0,0,.42);
 }
 /* ---------------------------------------------------------------- measurement
-   THE SAME MECHANISM THE COLOURS ALREADY HAVE, applied to size and space.
+   Size and space as named tokens, the mechanism the colours have: a test forbids
+   a literal type size, space, radius, weight or tracking outside this block
+   (`test_no_measurement_literal_lives_outside_the_token_block`). One vocabulary,
+   because a reader perceives rhythm from repetition: a new element wanting 17px
+   has to answer which existing role it is.
 
-   Every colour on this page is a named token and a test forbids a literal
-   outside the theme blocks. Measurement had none of that, and the audit is why
-   this block exists: 17 font sizes, 12 radii, 20 padding values, 15 margins and
-   15 gaps -- 64 distinct literals for a page with maybe a dozen kinds of thing
-   on it. Nine of the type sizes were within half a pixel of another (9.5, 10.5,
-   11.5, 12.5), which is the signature of tuning each element alone rather than
-   choosing a scale: the values did not disagree about anything, they had simply
-   never been asked to agree.
-
-   That is what "unpolished" was. A reader perceives rhythm from REPETITION, and
-   a page where no two elements share a measurement has none to perceive -- each
-   box is individually defensible and the set reads as assembled.
-
-   Two things the scale caught that no amount of looking had:
-     - `.big` is the dashboard's headline net P&L and its comment claimed it was
-       "larger than every other number on the page". It was 22px, against 25px
-       for an ordinary `.stat .v` and 34px for `.hero .fig`. Third largest.
-     - Six sizes (19/22/25/26/30/34) were doing the work of two roles: a panel
-       title and a figure.
-
-   ON `html` RATHER THAN `:root`. Not style: tests/test_web.py's `_themes()`
-   matches `^:root...{...}` and reads every block it finds as a palette, so a
-   second `:root` block here would be parsed as a theme that declares none of
-   the colour names and fail the parity check. `html` IS the root element, so
-   the cascade is identical and the colour tests stay about colour.
-
-   These are NOT themed. A palette swap changes what the page is made of; it
+   These are not themed. A palette swap changes what the page is made of; it
    does not change how big a caption is. */
 html{
-  /* Type. Eight steps, and the half-pixels are gone -- there is no reading
-     distance at which 11px and 11.5px are two different decisions. Roles, not
-     sizes, because that is what stops a ninth step being added: if a new
-     element wants 17px, the question is which of these it IS. */
-  --t0:10px;   /* micro caps: table headings, axis labels, the ladder's keys */
-  --t1:11px;   /* caption, status word, tooltip body */
-  --t2:12px;   /* small label: a card's key, a provenance note */
-  --t3:13px;   /* control text and secondary body: tabs, inputs, captions */
+  /* Type, named by role rather than size. No half pixels: there is no reading
+     distance at which 11px and 11.5px are two different decisions. */
+  --t0:10px;   /* micro: the kicker, a rail label, a caption, the Watchlist's column heads */
+  --t1:11px;   /* caption, table heading, status word, tooltip body */
+  --t2:12px;   /* small label: a field's label, a pill, a note */
+  --t3:13px;   /* control and table text: a segment, an input, a cell */
   --t4:14px;   /* body, inherited from <body> */
   --t5:16px;   /* section heading inside a card */
   --t6:19px;   /* panel title */
-  /* 26 and 33, not 25 and 32, and the extra pixel is compensation rather than
-     taste. These two steps are almost entirely figures, and figures moved off the
-     monospace face (see --fig): SF Mono sets a digit 2.77% taller than SF Pro at
-     the same px -- measured on the running page, cap height 18.55 against 17.94 at
-     25px -- so a same-px swap makes every number on the page read slightly
-     smaller. 25 x 1.034 = 25.85 and 32 x 1.0268 = 32.86, hence 26 and 33.
-     (An earlier estimate of "about 8%" was eyeballed and wrong by a factor of
-     three. It was worth measuring: at 8% these would have been 27 and 35.)
-     REMEASURED FOR GEIST, which replaced SF Pro in `--fig`: its cap height is
-     18.15 at 25px, 1.2% above SF Pro, so against the 18.55 SF Mono reference 26px
-     lands +1.7% and 25px -2.2%, and 33px lands +0.9% against 32px's -2.2%. The
-     same two steps are still the nearest, so the face changed and they did not. */
-  --t7:26px;   /* a figure */
+  /* 26 and 33, not 25 and 32. These two steps are almost all figures, set in
+     `--fig`, and a proportional face draws a digit shorter than a monospace one
+     at the same px: measured on the running page at 25px, Geist's cap height is
+     18.15 against SF Mono's 18.55. One pixel more puts both steps just above
+     the monospace digit (26px by 1.7%, 33px by 0.9%), where 25 and 32 fall 2.2%
+     under it. */
+  --t7:26px;   /* a figure, and the Watchlist's title */
   --t8:33px;   /* display: the wordmark, and the one headline figure */
-  /* Space. A 2px base, even throughout. Nine steps sounds like a lot until you
-     remember it replaced 50 literals across padding, margin and gap -- and a
-     dense table page genuinely wants both 8 and 10, which a strict 4-based
-     scale cannot spell. */
+  /* Chart text, in each chart's viewBox units rather than on screen: the chart
+     scales to its card and its text with it, so these are not the screen steps
+     above, and retuning a body step leaves the charts alone. */
+  --chart-text:13px;   /* the performance and Portfolio axes, on a 1400-unit box */
+  --replay-text:11px;  /* the replay's axis figures, on a 920-unit box */
+  --replay-label:10px; /* the replay's strike and entry/exit labels */
+  --meter-text:10px;   /* the Watchlist meter's scale ends */
+  /* Space. A 2px base, even throughout: a dense table page wants both 8 and 10,
+     which a strict 4-based scale cannot spell. */
   --s0:2px; --s1:4px; --s2:6px; --s3:8px; --s4:10px;
   --s5:12px; --s6:16px; --s7:20px; --s8:24px;
-  /* Radius. Three sizes and a pill, keyed to what the box IS rather than how
-     big it is: a chip, a control, a panel. Twelve values became four, and the
-     ones that went were the pairs no eye separates -- 8 from 9, 11 from 12. */
+  /* The hairline a border is drawn at, which a box whose border is its edge gives
+     back from its padding. */
+  --hair:1px;
+  /* The space after a glyph that qualifies a figure, in the figure's own em. */
+  --s-glyph:.15em;
+  /* Widths measured against what they hold, each named for it: when the content
+     changes, measure it again. */
+  --w-period:8em;     /* the period label, "May 2025" to "All time" */
+  --w-readout:30em;   /* the replay readout: the widest bar on the real journal reads
+                         25.1em, which leaves room for a four-digit price */
+  --w-job:96px; --w-jobstat:74px;       /* the jobs strip's name and status words */
+  --w-job-sm:88px; --w-jobstat-sm:70px; /* the same, on a phone */
+  /* Radius. Three sizes and a pill, keyed to what the box is rather than how
+     big it is: a chip, a control, a panel. */
   --r1:6px;    /* chip, tag, inline badge */
   --r2:10px;   /* control: button, input, select, nested box */
   --r3:14px;   /* panel: a card, the header slab, the filter bar */
   --rpill:999px;
-  /* Weight. Three. 500 was used three times and is indistinguishable from 400
-     at 14px in this family; 800 twice, and at 32px 700 is already emphatic. */
   --w-body:400; --w-label:600; --w-fig:700;
   /* Tracking. Only uppercase text is tracked, which is the one place it earns
-     its keep. The ten values between .02em and .13em were noise: at 11px,
-     .02em is 0.22px, a measurement no reader recovers. */
+     its keep: at 11px, .02em is 0.22px, a measurement no reader recovers. */
   --tr-tight:-.01em;  /* display sizes, where default tracking gaps */
   --tr-caps:.08em;    /* an uppercase label */
   --tr-wide:.16em;    /* the kicker and the ladder's dividers */
   /* ---- the two faces ----
-     TWO, because one was doing three unrelated jobs. `--mono` dressed the
-     quantities, the machine identifiers AND a couple of decorative glyphs, and
-     the quantities are the one group it is actively wrong for.
-
-     THE MEASUREMENT. In a monospace font every glyph occupies one cell -- that is
-     what monospace means -- so the comma and the full stop are each as wide as a
-     digit. Measured in SF Mono at 25px: `0` 15.05px, `,` 15.05px, `.` 15.05px. So
-     `+€3,279.87` renders with two full digit-width holes punched into it at
-     exactly the two places a reader groups the number, and the thousands
-     separator stops separating anything. The figure reads as a row of loose
-     characters instead of a quantity. That is what "the font for the numbers is
-     not right" was, and it is arithmetic, not taste.
-
-     WHY A DIFFERENT MONO CANNOT FIX IT. Padding punctuation to a full cell is the
-     definition of the genre, so every true monospace has this defect -- confirmed
-     again on Geist Mono, whose comma and stop measure 15.00px against a 15.00px
-     digit, which is why the reference app's money reads loose even though its type
-     is otherwise fine. The fix has
-     to be a PROPORTIONAL face with tabular figures, which is what `--fig` is: the
-     same UI sans the labels already use, with `font-variant-numeric:tabular-nums`.
-     Digits then come out all one width (16.401px at 25px in SF Pro, 15.906px in
-     Geist, so columns still align -- verified on Positions, every numeric column
-     has exactly one right edge) while the comma and stop stay narrow, at 6.525px
-     and 5.914px. At weight 700 the whole of `+€3,279.87` is 140.59px in Geist
-     against 150.52px in SF Mono.
-
-     THE FACES ARE GEIST AND GEIST MONO, self-hosted under static/fonts/ with their
-     license, and that reverses a stated constraint on purpose. This comment used to
-     say the faces cost nothing to ship: no webfont, no binary asset. The two
-     variable files are 140KB together, same-origin (so `default-src 'self'` needs
-     no exemption), and one file per family covers every weight used here. What
-     they buy is the same letterforms on every machine: the system stack rendered
-     SF on a Mac and Segoe on Windows, so a screenshot from one did not describe
-     the other. The system stacks stay as fallbacks, and `font-display:fallback`
-     gives the files 100ms before the page draws in them -- a local file on a
-     loopback server arrives well inside that, and a missing one costs a tenth of
-     a second of blank text rather than a late reflow of every figure.
-
-     WHAT KEEPS `--mono`. Anything that is a literal rather than a measurement: a
-     ticker, an order id, a currency code, an ISO timestamp, a job name, the
-     database path, the version string, the BTO/STO/STC/BTC badges. On those the
-     code face is doing real work -- it says "this is a string the machine gave
-     us, character for character" -- and a fixed cell is a feature, because it is
-     how `1100002192` stays scannable against `1100001918`. Two faces, one
-     distinction: `--fig` measures, `--mono` quotes. */
+     `--fig` measures and `--mono` quotes: the UI sans with tabular figures for
+     every quantity, whose digits share one width while the comma and stop stay
+     narrow, and Geist Mono for anything that is a literal string the machine gave
+     us (a ticker, an order id, a currency code, a timestamp, a job name, the
+     BTO/STO/STC/BTC badges). A monospace cannot carry a figure, because its comma
+     and stop are each a digit wide and open holes where a reader groups the
+     number. The faces are self-hosted because the system stack is a different font
+     on every machine, so a measurement on one says nothing about another. The system
+     stacks stay as fallbacks, and `font-display:fallback` gives the files 100ms
+     before the page draws in one: a local file on a loopback server arrives well
+     inside that. */
   --mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
-  --fig:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --fig:var(--ui);
+  /* The UI face, written once: the body, the tooltip and `--fig` all read it. */
+  --ui:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  /* The fill of every selected control, list row and the 0DTE ladder's market
+     row. Declared here on `html`, which is where `data-theme` sits, so its two
+     stops resolve to the theme's own. */
+  --sel:linear-gradient(160deg,var(--seg1),var(--seg2));
+  /* The put and call grounds: each right's own hue, faint, so retuning a hue
+     retunes its wash. Declared here for the reason `--sel` is. */
+  --putwash:color-mix(in srgb,var(--put) 16%,transparent);
+  --callwash:color-mix(in srgb,var(--call) 16%,transparent);
+  /* What each colour paints, where a palette name serves more than one thing: the
+     role reads the theme's colour, and a theme that wants one role apart declares
+     it in its own block. */
+  --mark:var(--kicker); --label:var(--kicker);
+  --actfg:var(--kicker); --actbg:var(--seg2);
+  --focusedge:var(--accentlit1); --picked:var(--accentlit1); --impmd:var(--accentlit1);
+  --sectionkick:var(--accentlit1); --alertset:var(--accentlit1); --link:var(--accentlit1);
+  --emoveband:var(--accent2); --roll:var(--accent); --held:var(--accent);
 }
+/* A browser without `color-mix()` (Safari before 16.2, Firefox before 113) draws
+   each theme's washes from these, which a test holds equal to the mix above. */
+@supports not (color:color-mix(in srgb,red,red)){
+  :root,[data-theme="leather"]{--putwash:rgba(217,143,143,.16);--callwash:rgba(127,191,154,.16)}
+  html[data-theme="admiralty"]{--putwash:rgba(232,148,159,.16);--callwash:rgba(111,207,174,.16)}
+  html[data-theme="ledger"]{--putwash:rgba(229,154,160,.16);--callwash:rgba(126,212,172,.16)}}
 /* The two faces' files. Variable builds, so `font-weight` is a RANGE: one file
    answers 400, 600 and 700 rather than three files each answering one. */
 @font-face{font-family:"Geist";src:url(/static/fonts/Geist-Variable.woff2) format("woff2");
@@ -387,30 +321,28 @@ html{
 @font-face{font-family:"Geist Mono";src:url(/static/fonts/GeistMono-Variable.woff2) format("woff2");
   font-weight:100 900;font-style:normal;font-display:fallback}
 *{box-sizing:border-box}
-/* `color-scheme:dark` is not decoration and was MISSING, which is a gap no
-   variable could close: the parts of a native control the OS draws -- an open
-   <select>'s option list, the scrollbars, a date picker -- take their colours
-   from this declaration and from nothing in this file. Without it the month
-   dropdown could open a LIGHT popup list over a black page, and the only fix is
-   the keyword. Declared on both, because the scrollbar follows the root while
-   the controls follow their own subtree.
-   All three themes are dark, so this is unconditional today; a light theme would
-   move it into the theme blocks as `--scheme` and read it here. */
+/* `color-scheme:dark` is where the parts of a native control the OS draws (an
+   open <select>'s option list, the scrollbars, a date picker) take their colours
+   from; no variable in this file reaches them. Without it a <select> can open a
+   light list over a dark page. Declared on both, because the scrollbar follows
+   the root while a control follows its own subtree. All three themes are dark,
+   so it is unconditional. */
 html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
-  font:14px/1.5 "Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
+  font:var(--t4)/1.5 var(--ui)}
 
-/* ONE focus ring for every control, because there was none: `.tab` and `.icobtn`
-   both computed `outline-style:none`, so tabbing through the page left no way to
-   tell where you were, and <select> still wore Chrome's default blue -- the only
-   off-palette colour on the page. Declared once here rather than per control so
-   a button added later is reachable by default instead of by remembering.
+/* One focus ring for every control, in the theme's accent rather than the
+   browser's default blue. Declared once here rather than per control, so a
+   control added later is reachable by default instead of by remembering.
 
    `:focus-visible`, not `:focus`: the browser then shows the ring for keyboard
    navigation and withholds it on mouse clicks, which is what stops a visible
-   ring from reading as a stuck selection. --leather1 matches `.tipped:focus`,
-   the one control that already had a ring. */
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px;
-  border-radius:var(--r1)}
+   ring from reading as a stuck selection. Nothing else draws, removes or borrows
+   the outline (`test_keyboard_focus_is_one_ring_nothing_hides_or_borrows`): a
+   selection is drawn some other way. */
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/* The ring's corner for a control with no radius of its own: two element names
+   and no class rank it above `select`'s radius and below any control's. */
+html body :where(:focus-visible){border-radius:var(--r1)}
 /* Inside the ring rather than outside it: these two sit flush against a panel
    edge, where a 2px offset ring is clipped. */
 .tab:focus-visible,.icobtn:focus-visible{outline-offset:-2px}
@@ -421,81 +353,72 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
    `tabular-nums` on both, because an order id wants its digits in a column just
    as much as a price does. */
 .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
-.fig{font-family:var(--fig);font-variant-numeric:tabular-nums}
+.fig,td.n,th.n{font-family:var(--fig);font-variant-numeric:tabular-nums}
+/* The capitals label, tracked: a column heading, a key, an event's kind. */
+.caps,th{text-transform:uppercase;letter-spacing:var(--tr-caps)}
 .dim{color:var(--dim)} .dim2{color:var(--dim2)}
-/* Sign is carried by a GLYPH as well as a hue, because hue alone does not
-   survive red-green colour blindness: measured, --ok against --bad separates by
-   ΔE 2.4 under deuteranopia, so a gain and a cost rendered in the two of them
-   are the same colour to ~8% of men. Confirmed by simulating it over this page,
-   where "Net P&L 1,451.99" and "Commissions 9.72" came out identical.
-
-   `.signed` is what `cls()` adds, and it is deliberately NOT every .pos/.neg:
-   the Commissions and Losing Trades cards are tinted --bad while holding a
-   POSITIVE number, where the red means "this is a cost" rather than "this is
-   below zero". Prefixing those with a minus would state something false, so
-   the glyph follows the arithmetic and the tint keeps carrying the emphasis.
-   `money()` already renders its own minus, hence `.pos.signed` only. */
+/* The hue only. A figure's sign is text, both of them, written by format.js's
+   signed formatters, because hue alone does not survive red-green colour
+   blindness: measured, --ok against --bad separates by ΔE 2.4 under
+   deuteranopia. And not every .pos/.neg is a sign: the Commissions and Losing
+   Closes tiles are tinted --bad while holding a POSITIVE number, where the red
+   means "this is a cost". */
 .pos{color:var(--ok)} .neg{color:var(--bad)}
-/* A caption that has to admit an estimate. Foreground only -- it sits INSIDE a
+/* A caption that has to admit an estimate. Foreground only: it sits inside a
    `.sub` line rather than owning a row, so a filled pill would pull the eye away
-   from the figure it is qualifying. `--warnfg` is the token every warning surface
-   already uses, so this inherits each theme's contrast check for free. */
+   from the figure it is qualifying. `--warnfg` is the ink every warning surface
+   uses, so it reads as one of them. */
 .warn2{color:var(--warnfg)}
 /* The "≈" before a same-session figure the journal estimated: the banner's colour,
    so the mark and the caption that explains it read as one thing. */
-.approx{color:var(--warnfg);cursor:help;margin-right:.15em}
-.pos.signed::before{content:"+"}
-/* `width:100%` is load-bearing now that this is a grid item. `margin:0 auto` in the
-   inline axis OVERRIDES a grid item's default stretch -- auto margins absorb the
-   free space and the box falls back to fit-content -- so the column measured 1477px
-   while the content sat at 930px, centred, with a 278px gutter either side of it.
-   Measured in a browser at a 1600px viewport, not reasoned about. Stating the width
-   makes `max-width` the thing that caps it and the auto margins the thing that
-   centres what is left over, which is what they were always meant to do here. */
+.approx{color:var(--warnfg);cursor:help;margin-right:var(--s-glyph)}
+/* The micro caption: the provenance line under a figure or a field, a form's hint,
+   a replay card's time and facts. Quieter and smaller than a note. */
+.cap{font-size:var(--t0);color:var(--dim2);line-height:1.45}
+/* A text field on a card's ground: the Watchlist's search and drawer fields and a
+   write-up's fields. Its width is its container's call. */
+.field{font:inherit;font-size:var(--t2);padding:var(--s3) var(--s4);border-radius:var(--r2);
+  color:var(--fg);background:var(--panel2);border:1px solid var(--line2)}
+.field::placeholder{color:var(--dim2)}
+/* `width:100%` because this is a grid item: `margin:0 auto` in the inline axis
+   overrides a grid item's default stretch (auto margins absorb the free space and
+   the box falls back to fit-content). With the width stated, `max-width` caps it
+   and the auto margins centre what is left over. */
 .wrap{width:100%;max-width:1480px;margin:0 auto;padding:var(--s8)}
 
 /* ---- the shell ----
-   Two columns: the rail, then everything else. The rail is OUTSIDE `.wrap`, and
-   that is the whole reason this wrapper exists rather than the rail being a third
-   grid area inside the header. `.wrap`'s 1480px cap is a page-wide measurement --
-   every table on every tab is laid out against it, and the Trades and Costs tables
-   are already the ones that overflow first at the narrow end. A rail nested inside
-   would have taken its width out of that 1480 and made the worst case worse, on
-   every tab, to fix the navigation on none of them.
-
-   `auto 1fr` so the rail is as wide as its widest label and the content takes the
-   rest; `.wrap` keeps `margin:0 auto`, so the content column still centres in what
-   is left and is never narrower than it was. */
+   Two columns: the rail, then everything else. The rail is outside `.wrap` so its
+   width does not come out of `.wrap`'s 1480px cap, which every table on every tab
+   is laid out against. The rail's track is as wide as the rail and the content
+   takes the rest; `.wrap` keeps `margin:0 auto`, so the content column centres in
+   what is left. */
 /* `minmax(0,1fr)`, not `1fr`: a bare `1fr` has an `auto` minimum, so the widest
-   table's min-content widened the whole content column past a narrow viewport
-   -- every card on those tabs then overflowed with it, and a tooltip pinned
-   inside its card overflowed by exactly as much. Measured at 390px. */
-.shell{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start}
+   table's min-content would widen the whole content column past a narrow
+   viewport, and every card on that tab and every tooltip pinned inside one with
+   it. */
+.shell{display:grid;grid-template-columns:auto minmax(0,1fr)}
 
 /* ---- the rail ----
    Sticky rather than fixed, which is the CSS-only way to keep it in view: `fixed`
    takes it out of flow and the shell's first track then collapses, so the content
    slides underneath it and every tab needs a left padding that agrees with a width
-   declared somewhere else. The shell's `align-items:start` is what gives `sticky`
-   somewhere to travel -- under the grid's default `stretch` the rail would already
-   be as tall as its area and have no slack to move within.
+   declared somewhere else.
 
-   No scroll of its own. Seven items plus the header's height fit any viewport this
-   page supports, and a nav that scrolls independently of the page is a second
-   scrollbar to discover. */
+   No scroll of its own, which holds while the window is tall enough for every
+   entry in `RAIL` (app.js): a nav that scrolls independently of the page is a
+   second scrollbar to discover. */
 /* A narrow column with a hairline edge, as the reference app draws it: the icon
-   sits in its own bordered tile and the label hangs beneath it, small. Measured
-   against IAG 2.0.16 side by side, the first version was twice its width, with
-   the whole button as the tile and 24px of padding on its left. Viewport-tall so
-   the edge runs the full height; sticky still has the page to travel along. */
+   sits in its own bordered tile and the label hangs beneath it, small.
+   Viewport-tall so the edge runs the full height; sticky still has the page to
+   travel along. */
 .rail{display:flex;flex-direction:column;gap:var(--s5);
-  position:sticky;top:0;height:100vh;box-sizing:border-box;
+  position:sticky;top:0;height:100vh;
   padding:var(--s7) var(--s3);border-right:1px solid var(--line)}
-/* Icon ABOVE label, centred, which is what makes a 7-item column read as a set of
-   destinations rather than a list of links. The glyph carries no information the
-   label does not -- it is there so the shape of the rail is memorable, and that is
-   why the label stays: an icon-only rail would need a tooltip to be usable and a
-   title attribute to be announced, which is two mechanisms to replace one word. */
+/* Icon above label, centred, which is what makes the column read as a set of
+   destinations rather than a list of links. The glyph carries nothing the label
+   does not; it makes the rail's shape memorable. The label stays because an
+   icon-only rail would need a tooltip to be usable and a title attribute to be
+   announced, which is two mechanisms to replace one word. */
 .tab{font:inherit;font-weight:var(--w-label);font-size:var(--t0);cursor:pointer;
   display:flex;flex-direction:column;align-items:center;gap:var(--s2);
   width:60px;padding:0;background:transparent;border:0;color:var(--dim)}
@@ -504,7 +427,7 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
 .tab:hover:not(:disabled){color:var(--fg)}
 .tab:hover:not(:disabled) .railtile{border-color:var(--dim2)}
 .tab.on{color:var(--fg)}
-.tab.on .railtile{background:linear-gradient(160deg,var(--accent),var(--accent2));
+.tab.on .railtile{background:var(--accent);
   border-color:var(--accentedge);color:var(--accentfg);
   box-shadow:0 1px 0 var(--bevelon) inset,0 2px 10px var(--dropsoft)}
 /* `stroke:currentColor` so one declaration tracks the button's three states, and
@@ -514,30 +437,32 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
    drift apart from each other. */
 .railico{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;
   stroke-linecap:round;stroke-linejoin:round}
-/* The sub-view switcher sits between the header and the card it switches. A TOP
+/* Below 760px the rail becomes a strip across the top: as a column it would take
+   a fifth of a 390px phone's width. Sticky, with the page's ground behind it so
+   rows scrolling under it do not show through, and it scrolls sideways itself
+   when its entries outrun the width. Tables and tooltips at this width are
+   answered in the 1180px block at the end of this file. */
+@media(max-width:760px){
+  .shell{grid-template-columns:minmax(0,1fr)}
+  .rail{flex-direction:row;overflow-x:auto;z-index:30;background:var(--bg);
+    height:auto;padding:var(--s3) var(--s5);border-right:0;
+    border-bottom:1px solid var(--line)}
+  .rail .tab{flex:0 0 auto}
+  .wrap{padding:var(--s5)}}
+/* The sub-view switcher sits between the header and the card it switches. A top
    margin, the same one `.card` carries, because on this page every block spaces
-   itself from the block above -- the first version put a bottom margin here
-   instead and sat flush against the header (the card's gap below it collapsed
-   into that margin, so nothing looked wrong there). `width:max-content` because
-   `.seg` is a flex row that would
-   otherwise stretch to the body's full width, putting two buttons at 700px each. */
+   itself from the block above. `width:max-content` because `.seg` is a flex row
+   that would otherwise stretch to the full width. */
 .subnav{width:max-content;margin-top:var(--s6)}
 
 /* ---- branded header ----
-   A GRID of four columns and ONE row now: the mark, the dateline and title, the
+   A grid of four columns and one row: the mark, the dateline and title, the
    period, then the actions. The title is `auto` and the period takes the free
    `1fr` track, so the stepper centres in the space the title leaves rather than
-   in the whole slab -- centred on the slab, a long kicker would run into it.
+   in the whole slab, where a long kicker would run into it.
 
-   It used to carry a second row for the tab strip, and that row was the fix for a
-   real defect: as a flex row nested in the title's column the strip inherited that
-   column's width, stopped at the ninth tab and left ~500px of empty slab beside it
-   under a right-hand stack that was itself mostly air. Giving the strip a full row
-   of its own solved it. What replaced both is the rail: navigation off the header
-   entirely, which is the version of that fix that does not cost a header row.
-
-   `align-items:start` so a short actions column does not stretch. The areas stay
-   named rather than numbered -- a reader should not have to count tracks. */
+   `align-items:start` so a short actions column does not stretch. The areas are
+   named rather than numbered, so a reader does not have to count tracks. */
 .brand{display:grid;grid-template-columns:auto auto 1fr auto;
   grid-template-areas:"mark head period actions";
   align-items:start;
@@ -545,11 +470,10 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
   padding:var(--s6) var(--s8);border-radius:var(--r3);
   background:linear-gradient(150deg,var(--brand1) 0%,var(--brand2) 55%,var(--brand3) 100%);
   border:1px solid var(--line2);box-shadow:0 1px 0 var(--bevelfaint) inset}
-/* The mark is a compass rose seated in a binnacle ring -- a bitácora is the
+/* The mark is a compass rose seated in a binnacle ring: a bitácora is the
    housing that held a ship's compass and its log. Inline SVG rather than an
-   <img>: it inherits the palette below through currentColor and the CSS
-   custom properties, so the logo cannot drift out of tune with the theme the
-   way a flat exported asset would. */
+   <img>: the rules below colour its parts from the theme's names, so the logo
+   cannot drift out of tune with the theme the way a flat exported asset would. */
 .logo{grid-area:mark;width:58px;height:58px;border-radius:var(--r3);
   background:linear-gradient(150deg,var(--logo1),var(--logo2) 60%,var(--logo3));
   border:1px solid var(--accentedge);display:grid;place-items:center;
@@ -568,61 +492,48 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
 .logo .star .fd{fill:var(--marklo);opacity:.92}
 .logo .pivot{fill:var(--markhi);opacity:.75}
 /* A brass sheen crosses the mark once on load, and again on hover. Purely
-   decorative, so it is removed outright for anyone who asked for less
-   motion rather than merely being slowed down. */
+   decorative, so reduced motion (at the end of this file) removes it outright
+   rather than merely slowing it down. */
 .logo::after{content:"";position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(75deg,transparent 30%,var(--sheen) 48%,transparent 62%);
   transform:translateX(-130%);animation:sheen 1100ms ease-out 220ms 1}
 .logo:hover::after{animation:sheen 900ms ease-out 1}
 @keyframes sheen{to{transform:translateX(130%)}}
-@media (prefers-reduced-motion:reduce){
-  .logo::after{display:none}
-}
 .kicker{font-size:var(--t0);letter-spacing:var(--tr-wide);text-transform:uppercase;
   color:var(--kicker);font-weight:var(--w-label);margin-bottom:var(--s0)}
 /* `flex-wrap` because on a phone the row cannot hold both: at 320px the column is
-   168px and the wordmark takes 134 of it, so the chip squeezed onto two lines and
-   still ran past the header, 4px past the window on Admiralty, whose longest word
-   is the widest. Wrapped, it sits on its own line under the wordmark. */
+   168px and the wordmark takes 134 of it. Wrapped, the chip sits on its own line
+   under the wordmark. */
 .title{font-size:var(--t8);font-weight:var(--w-fig);letter-spacing:var(--tr-tight);line-height:1.1;
   display:flex;flex-wrap:wrap;align-items:center;gap:var(--s4)}
-/* `font:inherit` and the cursor are what a <button> needs that the old <span>
-   did not: a button does not inherit the page's family or size, so without it
-   the chip rendered in the browser's default UI font beside a 30px title. */
+/* `font:inherit` because a <button> does not inherit the page's family or size:
+   without it the chip renders in the browser's default UI font beside the `--t8`
+   title. */
 .edition{font:inherit;font-size:var(--t0);font-weight:var(--w-label);line-height:1.5;
   color:var(--edfg);background:var(--edbg);cursor:pointer;
   border:1px solid var(--edline);border-radius:var(--rpill);padding:var(--s1) var(--s3)}
 /* Hover states the chip is a control. The border is what moves, not the fill:
-   at 10.5px a background change reads as the label having been selected. */
+   at `--t0` a background change reads as the label having been selected. */
 .edition:hover{border-color:var(--accentedge);color:var(--fg)}
 .brandhead{grid-area:head;min-width:0}
-/* A ROW, not a column: the view-options button and the two icon buttons are one
-   bar of controls. Stacked, they made a pile against the right edge that set the
-   header's height on its own and read as unrelated things.
-
-   `align-items:flex-start` is load-bearing, not neutral. The actions share a row
-   with the period, whose height is set by a 26px figure; under `stretch` the icon
-   buttons would grow to it, and under `center` they would drift off the title's
-   baseline whenever the period is absent. Start pins them where they have always
-   been. */
+/* A row, not a column: the view-options button and the two icon buttons are one
+   bar of controls. */
 .hdr-actions{grid-area:actions;display:flex;gap:var(--s6);
   align-items:flex-start}
-/* Inside the view-options panel now, left-aligned like every other label and
-   control there. `align-items` is still load-bearing: `.ccytog` has no width, so
-   under the default `stretch` it inflated to the column's width -- measured once
-   as a rounded border running well past $USD with dead space inside it. Any
-   explicit alignment makes the toggle shrink-wrap its own buttons, which is the
-   only width that means anything; `flex-start` is the one that lines it up with
-   the Trade type control above it. */
-#ccywrap{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s2)}
+/* Inside the view-options panel, left-aligned like every other label and control
+   there. `.ccytog` has no width, so under the default `stretch` it would widen to
+   the column. Any explicit alignment makes the toggle shrink-wrap its own buttons;
+   `flex-start` is the one that lines it up with the Trade type control above it. */
+.ccywrap{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s2)}
 /* The two icons are one control group, so they share a row rather than
    stacking -- stacked, they read as two unrelated affordances. */
 .hdr-icons{display:flex;gap:var(--s3)}
 .ccytog{display:flex;gap:0;border:1px solid var(--line);border-radius:var(--r2);overflow:hidden}
 .ccytog button{background:transparent;border:0;color:var(--dim);font:inherit;
   font-size:var(--t2);font-weight:var(--w-label);padding:var(--s2) var(--s4);cursor:pointer}
-.ccytog button.on{background:linear-gradient(180deg,var(--accentlit1),var(--accentlit2));color:var(--onaccent)}
-.ccytog button:disabled{opacity:.4;cursor:not-allowed}
+/* Switched on rather than selected, so lit, as the palette's `--accentlit1` says. */
+.ccytog>[aria-pressed="true"]{background:linear-gradient(180deg,var(--accentlit1),var(--accentlit2));
+  color:var(--onaccent)}
 /* A restated (non-base) total is not IBKR's own figure, so the toggle says so
    rather than letting the number pass as authoritative. */
 .ccynote{font-size:var(--t1);color:var(--dim2);max-width:210px;line-height:1.35}
@@ -634,59 +545,62 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
    either, so it reads as the page's subject and not as one more button. */
 .period{grid-area:period;justify-self:center;align-self:center;
   display:flex;align-items:center;gap:var(--s7)}
-/* BELOW 1320px THE PERIOD TAKES ITS OWN ROW, under the title and clear of the
-   actions. One row needs the four columns' natural widths side by side --
-   measured at 1227px of viewport with the demo journal's kicker -- and short of
-   that the grid squeezed the TITLE, whose `auto` track gave way to its narrowest
-   word: at 900px the kicker stood one word per line and the header was 256px
-   tall. On its own row the period stops competing, and the title gets the `1fr`
-   it had before the period existed. 1320 rather than 1227 because a real kicker
-   grows with every ticker the book carries; the demo's is a short one.
-   `:has()`, because on the six tabs the period does not drive it is empty, and
-   an empty second row still costs its `row-gap` -- a strip of dead slab under
-   every header that has nothing to put there. The row is the plain rule and
-   `:has()` only takes it AWAY: written the other way round, a browser without
-   `:has()` (Firefox before 121) kept the one-row header on the tabs that have a
-   period and ran 51px past the window at 765px. There it now costs the dead
-   strip on the other six tabs instead, which is the cheaper failure. */
+/* Below 1320px the period takes its own row, under the title and clear of the
+   actions. One row needs the four columns' natural widths side by side (measured
+   at 1227px of viewport with the demo journal's kicker), and short of that the
+   grid squeezes the title, whose `auto` track gives way to its narrowest word.
+   On its own row the period stops competing and the title gets the `1fr`. 1320
+   rather than 1227 because a real kicker grows with every ticker the book
+   carries; the demo's is a short one.
+   `:has()`, because on the tabs the month does not drive the period is empty, and
+   an empty second row still costs its `row-gap`, a strip of dead slab under the
+   header. The row is the plain rule and `:has()` only takes it away, so a browser
+   without `:has()` (Firefox before 121) gets the dead strip on those tabs rather
+   than a one-row header too wide for the window on the others. */
 @media(max-width:1320px){
   .brand{grid-template-columns:auto 1fr auto;
     grid-template-areas:"mark head actions" ". period period";row-gap:var(--s5)}
   .brand:has(.period:empty){grid-template-columns:auto auto 1fr auto;
     grid-template-areas:"mark head period actions";row-gap:normal}
   .period{justify-self:start}}
+/* Below 760px THE HEADER stacks: mark and title, then the period, then the
+   actions -- and with no period, just title then actions, so the tabs without one
+   grow no empty row. As at 1320px the period row is the plain rule and `:has()`
+   removes it, so a browser without `:has()` still stacks the period. The `:has()`
+   form restates the columns and the gap because the 1320px one is specificity
+   (0,3,0) and would win them here, source order or not. */
+@media(max-width:760px){
+  .brand{grid-template-columns:auto 1fr;
+    grid-template-areas:"mark head" "period period" "actions actions"}
+  .brand:has(.period:empty){grid-template-columns:auto 1fr;
+    grid-template-areas:"mark head" "actions actions";row-gap:var(--s5)}
+  .period{flex-wrap:wrap;row-gap:var(--s3)}
+  .hdr-actions{justify-self:start}}
 .pstep{display:flex;align-items:center;gap:var(--s2)}
-/* The chevrons the calendar used to carry in its title, moved here with their
-   look intact -- same box, same dimmed rest state -- because they are the same
-   control and a reader who knew one should recognise the other. */
 .pstep button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);
   border-radius:var(--r2);font:inherit;font-size:var(--t5);line-height:1;
-  padding:var(--s2) var(--s4);cursor:pointer}
+  padding:var(--s2) var(--s4);cursor:pointer;--off:.35}
 .pstep button:hover:not(:disabled){color:var(--fg);border-color:var(--line2)}
-.pstep button:disabled{opacity:.35;cursor:not-allowed}
 /* A minimum width so the buttons do not move under the pointer as the label
    changes between "May 2025" and "All time". `em`, not px, so it scales with the
    label's own size rather than with a guess about it. */
-.plabel{min-width:8em;text-align:center;white-space:nowrap;
+.plabel{min-width:var(--w-period);text-align:center;white-space:nowrap;
   font-size:var(--t4);font-weight:var(--w-label);
-  padding:var(--s2) var(--s5);border:1px solid var(--line);border-radius:var(--r2);
-  background:var(--bg2)}
+  padding:var(--s2) var(--s5)}
 .plabel.nofill{color:var(--dim)}
-/* `nowrap` on the figure is not tidiness. The `+` is `.signed::before`, and
-   without it the line broke between the glyph and the number -- a `+` alone on
-   one line above `€3,695.08`, measured at a 1200px viewport, where the header
-   first ran short of room. */
+/* `nowrap` on the figure: without it the one-row header (above 1320px) beside a
+   long kicker breaks the line between the `+` and the number (measured from 1321
+   to 1388px of viewport with the longest kicker the header writes). */
 .pfig{display:flex;flex-direction:column;line-height:1.1;white-space:nowrap}
-.plk{font-size:var(--t0);font-weight:var(--w-label);color:var(--dim);
-  text-transform:uppercase;letter-spacing:var(--tr-caps)}
-.ppl{font-family:var(--fig);font-variant-numeric:tabular-nums;font-size:var(--t7);
+.plk{font-size:var(--t0);font-weight:var(--w-label);color:var(--dim)}
+.ppl{font-size:var(--t7);
   font-weight:var(--w-fig);letter-spacing:var(--tr-tight)}
 
 /* ---- view options ----
    The button carries `anchor-name`, and the panel places itself against it with
-   CSS anchor positioning -- no measurement in JavaScript, which this page forbids
-   (see the CSP note in web.py), and no guessed offset that goes wrong the moment
-   the header changes height. Where anchoring is unsupported the two `anchor()`
+   CSS anchor positioning: no position written from script, which this page never
+   does (see the CSP note in web.py), and no guessed offset that goes wrong the
+   moment the header changes height. Where anchoring is unsupported the two `anchor()`
    declarations are dropped as invalid, the popover's own `inset:0` keeps top and
    right at zero, and the explicit `auto`s release the other two edges: the panel
    lands in the top-right corner, near the button and never over the content. */
@@ -703,59 +617,78 @@ html,body{margin:0;background:var(--bg);color:var(--fg);color-scheme:dark;
 .vacct{font-size:var(--t3);color:var(--dim)}
 .icobtn{width:38px;height:38px;border-radius:var(--r2);display:grid;place-items:center;
   background:var(--panel2);border:1px solid var(--line);color:var(--dim);
-  cursor:pointer;font-size:var(--t5)}
+  cursor:pointer;font-size:var(--t5);--off:.45}
 .icobtn:hover:not(:disabled){color:var(--fg);border-color:var(--line2)}
-.icobtn:disabled{opacity:.45;cursor:not-allowed}
 .icobtn.busy{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
+
+/* A control that cannot be used now fades, as far as its own `--off` says, and
+   refuses the pointer, unless its `--offcur` says it only waits. */
+.btn:disabled,.seg button:disabled,.pstep button:disabled,
+.tilemove button:disabled,.setbtn:disabled,.wtog:disabled,.wrm:disabled,
+.icobtn:disabled,.zpop:disabled,.tin:disabled,.wf .field:disabled,.jsave:disabled{
+  opacity:var(--off);cursor:var(--offcur,not-allowed)}
 
 /* ---- filter bar ---- */
 .filters{display:grid;gap:var(--s7);grid-template-columns:1fr auto 1fr;align-items:end;
   margin-top:var(--s6);padding:var(--s6) var(--s7);border-radius:var(--r3);
   background:var(--panel);border:1px solid var(--line)}
+/* The Watchlist's filter bar: the search box and its `+` on the left, the toggle groups on
+   the right, at `.filters`' own rank, so the 760px query's `.filters` reaches it.
+   The ground is `--bg2` because panel-on-panel is invisible inside a card. The
+   search track is `minmax(0,1fr)` so the toggles keep their width and the box
+   gives. */
+.filters:where(.wf){grid-template-columns:minmax(0,1fr) auto;margin:var(--s5) 0 0;
+  background:var(--bg2)}
+/* On a phone the bar is one column, and the Watchlist's one track still gives. */
+@media(max-width:760px){
+  .filters{grid-template-columns:1fr}
+  .filters:where(.wf){grid-template-columns:minmax(0,1fr)}}
 .flabel{font-size:var(--t2);font-weight:var(--w-label);margin-bottom:var(--s3)}
-select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r2);color:var(--fg);
+select{font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r2);color:var(--fg);
   background:var(--bg2);border:1px solid var(--line2)}
 .seg{display:flex;border:1px solid var(--line2);border-radius:var(--r2);overflow:hidden}
-.seg button{font:inherit;font-weight:var(--w-label);font-size:var(--t3);padding:var(--s3) var(--s7);cursor:pointer;
-  background:var(--panel2);border:0;border-right:1px solid var(--line2);color:var(--dim)}
-.seg button:last-child{border-right:0}
-.seg button.on{background:linear-gradient(160deg,var(--seg1),var(--seg2));color:var(--fg)}
-.seg button:disabled{opacity:.4;cursor:not-allowed}
+/* A segment's border is its edge when selected, and at rest only its right side
+   shows, the separator. The padding is a pixel short on each side the border
+   adds, so a segment keeps its steps' size. */
+.seg button{--segy:var(--s3);--segx:var(--s7);font:inherit;font-weight:var(--w-label);font-size:var(--t3);
+  padding:calc(var(--segy) - var(--hair)) var(--segx) calc(var(--segy) - var(--hair))
+    calc(var(--segx) - var(--hair));
+  cursor:pointer;background:var(--panel2);border:1px solid transparent;
+  border-right-color:var(--line2);color:var(--dim);--off:.4}
+.seg button:where(:last-child){border-right-color:transparent;
+  padding-right:calc(var(--segx) - var(--hair))}
+/* A selected toggle, pick-one or pick-any: one fill and one edge, keyed on the
+   state every toggle writes for a screen reader. */
+.seg>[aria-pressed="true"],.multi>[aria-pressed="true"],.wtogs>[aria-pressed="true"]{
+  background:var(--sel);color:var(--fg);border-color:var(--accentedge)}
 .center{text-align:center}
 
 /* ---- cards ---- */
 .card{margin-top:var(--s6);padding:var(--s7);border-radius:var(--r3);
   background:var(--panel);border:1px solid var(--line)}
 .card h2{font-size:var(--t6);font-weight:var(--w-fig);margin:0 0 var(--s1)}
-/* The app's own offers (a new version, a found journal): a card that names
-   itself by its edge, so it reads as the app speaking rather than as data. */
+/* The app's own word (collection, a new version, a found journal): a card that
+   names itself by its edge, so it reads as the app speaking rather than as data. */
 .card.banner{border-left:3px solid var(--accent);display:flex;flex-wrap:wrap;
   align-items:center;gap:var(--s3)}
 .card.banner .note,.card.banner details{flex-basis:100%}
 /* A release note is preformatted and a found journal is a path, and neither has
-   to fit a phone: unwrapped, the notes scrolled a 375px page out to 942px. The
-   `min-width` lets the flex item shrink below its longest line at all. */
+   to fit a phone: unwrapped, the notes would scroll a 375px page out to 942px.
+   The `min-width` lets the flex item shrink below its longest line at all. */
 .card.banner pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .card.banner .mono{overflow-wrap:anywhere}
 .card.banner>span,.card.banner details{min-width:0}
-/* `h3` is styled as an ELEMENT, deliberately, and it is the one place here that
-   earns an unclassed selector. This bug has been found twice: the Watchlist's
-   title was a classless `<h3>` wearing the user agent's size and its 1em margins
-   (see page.html, `<h2>`, not the old `<h3>`), and the fix that time was to change
-   that one tag -- which left the Market tab's two `<h3>`s doing it still. Measured
-   on the running page: "Economic Calendar" was rendering at 16.38px, the browser's
-   1.17em, the only size on any tab that is not on the scale.
-
-   A class would have to be remembered at every future site. Sizing the element
-   means the next unclassed `h3` is already right, which is the only version of
-   this fix that ends the bug rather than moving it. `.jsec h3` still overrides:
-   equal specificity, declared later. */
+/* `h3` is styled as an element, deliberately, the one place here that earns an
+   unclassed selector. An unclassed `<h3>` otherwise wears the browser's 1.17em
+   and 1em margins, off the scale, and a class would have to be remembered at
+   every future site. Sizing the element means the next unclassed `h3` is already
+   right. `div.jsec h3` still overrides it, by its element name. */
 .card h3{font-size:var(--t5);font-weight:var(--w-fig);margin:0 0 var(--s1)}
 /* Same measure cap as `.note`, and for the same reason: a panel caption that runs
-   the full 1350px of a card is a line the eye cannot return along. No rule or
-   indent here -- this one IS part of the panel's heading block, directly under the
-   title, so it needs no marker saying where it belongs. */
+   a card's full width is a line the eye cannot return along. No rule or indent
+   here: this one is part of the panel's heading block, directly under the title,
+   so it needs no marker saying where it belongs. */
 .card .sub{font-size:var(--t2);color:var(--dim);margin-bottom:var(--s6);
   max-width:86ch}
 /* `flex-wrap` so a narrow viewport moves the pill strip BELOW the caption as a
@@ -764,84 +697,52 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
 .crow{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s6);
   flex-wrap:wrap}
 
-/* THE SCOREBOARD. A grid again, and the arithmetic that once forbade one is the
-   reason it works now.
+/* THE SCOREBOARD. A grid, so every column edge lines up down the panel: wrapped
+   flex rows size independently, and co-equal boxes in ragged rows read as
+   assembled rather than laid out.
 
-   The history matters, because the obvious change here is a regression. This was
-   `display:grid;repeat(5,1fr)`, became `display:flex;flex-wrap:wrap;--sw:18%`,
-   and the flex was CORRECT for what it was given: the dashboard emitted exactly
-   nine cards, nine divides evenly into none of 5, 3 or 2, so every fixed grid
-   orphaned a cell in the wide view. `flex:1 1 <basis>` let the last row absorb
-   the remainder and end flush, which is a real fix for a real problem.
+   A grid orphans a cell unless the tile count divides its columns, so what keeps
+   it whole is the count rather than the layout. The reader chooses the tiles,
+   and the dashboard shows a multiple of `TILE_STEP` (settings.py), which 4, 2 and
+   1 columns all divide. The chooser and the server both enforce it (the page is
+   sent the step), so a hole is unrepresentable rather than merely unlikely.
 
-   It just paid for a flush right edge with the interior columns. Wrapped flex
-   rows size INDEPENDENTLY, so the nine cards came out as five of 260px above
-   four of 329px and not one column edge lined up down the panel -- measured at
-   1440px. Nine co-equal boxes in two ragged rows is most of what read as
-   unpolished here, and no amount of tuning the basis fixes it, because the
-   raggedness IS the mechanism.
-
-   So the premise went instead of the layout, twice. First Net P&L left the row:
-   it was the figure the tab exists to report, sat the same size as Avg Loss, and
-   spanning the full first row as a lead tile left EIGHT, which 4, 2 and 1 all
-   divide. Then the header gained the period's Net P&L beside the month stepper,
-   which made the header the headline, and the lead tile became a second copy of
-   it holding the grid's first row hostage: with one tile spanning it, an ORDER
-   meant nothing, because "put Win Rate first" had nowhere to go.
-
-   So the tiles are peers again and the READER chooses them, and what keeps the
-   grid whole is the count rather than the layout: a multiple of four shown, every one
-   of which 4, 2 and 1 divide. The chooser enforces it and the server refuses
-   anything else (`TILE_STEP` in page.html, `TILE_STEP` in web.py), so a hole is
-   unrepresentable rather than merely unlikely.
-
-   THE COLUMN COUNT IS PER SITE, because `.stats` serves four panels and they do
-   not hold the same number of tiles. Four columns is the dashboard's; the
-   portfolio summary holds THREE, which a four-column grid orphans exactly the
-   way five orphaned nine; an open lifecycle card holds two; and the 0DTE cohort
-   holds four inside a half-width `.duo` card, where four columns measured 148px
-   per tile and wrapped `€3,279.87` onto two lines. So each site names its count
-   and the invariant is checked rather than assumed: every count divides its card
-   total, at every breakpoint. A modifier is more words than `auto-fit` and it is the
-   right ones -- `auto-fit` sizes to the container and would have put five columns
-   under a twelve-tile dashboard, which is the orphan again by another route. */
+   THE COLUMN COUNT IS PER SITE, because `.stats` serves three panels that hold
+   different numbers of tiles, and `statsGrid` in format.js picks the modifier
+   from the count: four columns for the dashboard, three for the portfolio
+   summary's three (`c3`), and two across for the 0DTE cohort's four in a
+   half-width `.duo` card. The invariant is checked rather than assumed, every
+   count dividing its columns at every breakpoint
+   (`test_the_scoreboard_is_a_grid_whose_columns_every_tile_count_divides`).
+   `auto-fit` would size to the container and could put five columns under a
+   twelve-tile dashboard, which is the orphan again by another route. */
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--s5)}
-.stats.c3{grid-template-columns:repeat(3,1fr)}
-.stats.c2{grid-template-columns:repeat(2,1fr)}
+/* Each modifier and context is at the base's rank, `:where()` adding none, so a
+   query that resets `.stats` resets them all, and only one that must keep its
+   count says so in the query. Each comes after the base, and each query after
+   both. */
+.stats:where(.c3){grid-template-columns:repeat(3,1fr)}
+/* A grid in a half-width card holds two across. */
+:where(.duo) .stats{grid-template-columns:repeat(2,1fr)}
 .stats>*{min-width:0}
-/* A modifier must be named in a query to be changed by it -- `.stats.c3` is
-   specificity (0,2,0) and outranks a bare `.stats` whatever the media query. So
-   the lists here are deliberate on both counts: what they include AND what they
-   leave out.
-
-   At 1180px only the base collapses, 4 to 2. `c3` stays at THREE, and the first
-   attempt that dropped it to two was caught by the divisibility test in
-   tests/test_web.py: three tiles in two columns leaves an empty cell, which is
-   the exact orphan this whole layout exists to avoid. Three tiles at 1180px are
-   ~235px each, which a 19px `sm` figure fits comfortably. `c2` is already two. */
+/* At 1180px the grids collapse to two, and `c3` stays at three: three tiles in
+   two columns leave an empty cell, the orphan this layout exists to avoid, and
+   the divisibility test in tests/test_css.py catches it. Three tiles at 1180px
+   are about 235px each, room for any figure its tile sizes to it. */
 @media(max-width:1180px){
-  .stats{grid-template-columns:repeat(2,1fr)}}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .stats:where(.c3){grid-template-columns:repeat(3,1fr)}}
 /* The duo stacks BEFORE the tiles inside it collapse to one column, so the
    cohort never has to show a two-column grid in a 350px card. */
 @media(max-width:900px){.duo{flex-direction:column}}
 @media(max-width:760px){
-  .stats,.stats.c3,.stats.c2{grid-template-columns:1fr}
-  .filters{grid-template-columns:1fr}}
-/* Sub-headings inside a card. `.card h2` is the panel title at 19px; a card that
-   carries several sections needs a smaller one, and these were 7 separate
-   `style="font-size:var(--t5)"` attributes -- invisible to the layout assertions in
-   tests/test_web.py, which can only read this file. `.sub2` is the section heading,
-   `.sub3` the slightly larger variant two panels use. `mt-*` carry the spacing that
-   travelled with them, kept as separate utilities because the size and the gap were
-   independently chosen at each site. */
-.card h2.sub2{font-size:var(--t5)}
+  .stats{grid-template-columns:1fr}}
+/* A section heading inside a card that carries several sections: smaller than
+   the `.card h2` panel title. */
 .card h2.sub3{font-size:var(--t5)}
-.mt-1{margin-top:var(--s0)}
-.mt-2{margin-top:var(--s1)}
-.mt-3{margin-top:var(--s6)}
-.mt-4{margin-top:var(--s6)}
-.mt-5{margin-top:var(--s7)}
-.mt-6{margin-top:var(--s7)}
+.mt-s0{margin-top:var(--s0)}
+.mt-s6{margin-top:var(--s6)}
+.mt-s7{margin-top:var(--s7)}
 /* ---- the settings panel ----------------------------------------------
    One editable setting per row: label, control, action, status. `align-items:
    center` rather than baseline because the row mixes an input, a button and a
@@ -850,27 +751,27 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
    control instead of pushing the Save button off the card. */
 .setrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s4)}
 /* The label inside a row, so it does not carry `.flabel`'s bottom margin, which
-   was written for a label ABOVE its control. */
+   is for a label above its control. */
 .setrow .flabel{margin-bottom:0;min-width:118px}
 /* A text input, styled to match `.seg`/`.ccytog` controls rather than inheriting
-   the browser default -- a raw input beside those reads as an artefact. */
-.tin{background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);
-  color:var(--fg);font:inherit;font-size:var(--t3);padding:var(--s3) var(--s4);min-width:170px}
-.tin:focus{outline:none;border-color:var(--accentlit1)}
-.tin:disabled{opacity:.55;cursor:not-allowed}
-.setrow button{background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);
+   the browser default -- a raw input beside those reads as an artefact. `input`
+   ranks it above a `.mono` it also wears, so its `font:inherit` holds. */
+input.tin{background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);
+  color:var(--fg);font:inherit;font-size:var(--t3);padding:var(--s3) var(--s4);min-width:170px;--off:.55}
+.tin:focus{border-color:var(--focusedge)}
+/* A setting's own button, beside its field: the field's ground and edge, so the
+   pair reads as one control. A `.btn` in a settings row stays a `.btn`. */
+.setbtn{background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);
   color:var(--fg);font:inherit;font-weight:var(--w-label);font-size:var(--t3);padding:var(--s3) var(--s6);
-  cursor:pointer}
-.setrow button:hover:not(:disabled){border-color:var(--accentlit1)}
-.setrow button:disabled{opacity:.4;cursor:not-allowed}
-/* The tile chooser. ONE column, although twenty rows is tall: the list is an
-   ORDER, and two columns read row by row or column by column depending on who is
-   looking -- the ambiguity this control exists to remove. Capped so the label and
-   its arrows stay within one glance of each other on a wide panel. */
+  cursor:pointer;--off:.4}
+.setbtn:hover:not(:disabled){border-color:var(--focusedge)}
+/* The tile chooser. One column, although a row per dashboard tile is tall: the
+   list is an order, and two columns read row by row or column by column depending
+   on who is looking, the ambiguity this control exists to remove. Capped so the
+   label and its arrows stay within one glance of each other on a wide panel. */
 .tilelist{list-style:none;margin:var(--s3) 0 0;padding:0;max-width:420px;
   display:flex;flex-direction:column;gap:var(--s1)}
-.tilerow{display:flex;align-items:center;gap:var(--s4);padding:var(--s1) var(--s4);
-  border:1px solid var(--line);border-radius:var(--r2);background:var(--bg2);cursor:grab}
+.tilerow{display:flex;align-items:center;gap:var(--s4);padding:var(--s1) var(--s4);cursor:grab}
 /* A hidden tile stays in the list at its place, dimmed, so ticking it back
    returns it where the reader left it rather than at the end. */
 .tilerow.off label{color:var(--dim)}
@@ -882,9 +783,8 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
 .tilemove{display:flex;gap:var(--s1)}
 .tilemove button{background:var(--panel2);border:1px solid var(--line);color:var(--dim);
   border-radius:var(--r1);font:inherit;font-size:var(--t2);line-height:1;
-  padding:var(--s1) var(--s3);cursor:pointer}
+  padding:var(--s1) var(--s3);cursor:pointer;--off:.35}
 .tilemove button:hover:not(:disabled){color:var(--fg)}
-.tilemove button:disabled{opacity:.35;cursor:not-allowed}
 /* Diagnostics, folded away. The marker is styled as a control because it IS one:
    an unstyled <summary> triangle in a panel of rounded buttons reads as unfinished
    markup rather than as something to click. */
@@ -893,20 +793,26 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
 .adv>summary:hover{color:var(--fg)}
 .adv[open]>summary{color:var(--fg)}
 
-/* The two smaller inline labels beside a lifecycle heading. */
+/* The smaller inline labels: a calendar day list's strategy label, a job's
+   `retired`, and a pill set beside its neighbour (a job's failure count, the
+   Watchlist's BETA). */
 .lbl-sm{font-size:var(--t1)}
 .pill.gap{margin-left:var(--s3);font-size:var(--t1)}
 /* Two cards side by side, each taking half the row: the 0DTE panel's pair. */
 .duo{display:flex;gap:var(--s5);align-items:stretch}
-.duo>.card{background:var(--bg2);flex:1}
+.duo>.card{flex:1}
 /* A nested card, tinted to sit inside another one. */
-.card.inner{margin-top:var(--s6);background:var(--bg2)}
-.stat{padding:var(--s5) var(--s6);border-radius:var(--r2);background:var(--bg2);
-  border:1px solid var(--line);position:relative}
-/* "no losses yet" is not a missing number, so it does not wear the figure's
-   size or a sign colour: at 19px in --ok it read as a value, which is what an
-   em-dash was already failing to communicate. Sized down to sit as prose in
-   the slot a number would occupy. */
+.card.inner{background:var(--bg2)}
+/* A box inside a card, or the period's label in the header: the ground one step
+   down, which panel-on-panel would not show, a hairline edge and a control's
+   corner. Each box sets its own padding. */
+.stat,.zfield,.zpad,.jsec,.aside,.mkrow,.tilerow,.ledger .amt,.plabel,.day,.mkday{
+  background:var(--bg2);
+  border:1px solid var(--line);border-radius:var(--r2)}
+.stat{padding:var(--s5) var(--s6);container-type:inline-size}
+/* "none yet" and "n/a" are not missing numbers, so they do not wear the figure's
+   size or a sign colour: in a figure's size and hue they read as a value. Sized
+   down to sit as prose in the slot a number would occupy. */
 .stat .v .nil{font-size:var(--t4);font-weight:var(--w-label);color:var(--dim)}
 .stat .k{font-size:var(--t1);color:var(--dim);margin-bottom:var(--s3)}
 /* Instant, styled tooltip. NOT a `title` attribute: a native tooltip waits one
@@ -914,76 +820,92 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
    always-visible text behind one deletes it in practice. Absolute so revealing
    it cannot change a card's height and nudge the grid. */
 .tip{position:absolute;left:10px;top:calc(100% - 3px);z-index:40;
-  width:max-content;max-width:230px;padding:var(--s3) var(--s4);border-radius:var(--r2);
+  --tip:230px;width:max-content;max-width:var(--tip);padding:var(--s3) var(--s4);
+  border-radius:var(--r2);
   text-align:left;font-size:var(--t1);line-height:1.55;font-weight:var(--w-body);
   /* `normal` explicitly, because a tip inherits from whatever hosts it and `.pill`
-     is `nowrap`: a pill's tooltip rendered its whole paragraph as one line, 500px
-     of text running past a 342px box -- at every width, not only a narrow one,
-     which is where it was found. */
+     is `nowrap`, which would run a pill's tip as one line past its box. */
   white-space:normal;
   /* Explicit, not inherited: the heading's trigger is a monospace glyph, so an
-     inherited family rendered the same tooltip in two different typefaces
-     depending on which element opened it. The body's stack, spelled out, so it has
-     to track that one: a change to the body that skips this line renders every
-     tooltip in a different face from the text around it. */
-  font-family:"Geist",ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+     inherited family would set the same tooltip in two typefaces depending on
+     which element opened it. */
+  font-family:var(--ui);
   color:var(--dim);background:var(--panel2);border:1px solid var(--line2);
   box-shadow:0 8px 22px var(--shadow);
   opacity:0;visibility:hidden;transition:opacity .12s ease;pointer-events:none}
-/* `focus-within` as well as `focus`, so the card reveals whether the focus
-   landed on it or on something inside it. */
-/* WIDER, for a tip that is a paragraph rather than a caveat. 230px is right for
-   one sentence qualifying a figure; the calculator's two explanations are ~80
-   words each, which at that width is a 20-line column nobody reads. Both of its
-   triggers sit at the LEFT of a full-width card, so the extra width cannot run
-   off the viewport. */
-.tip.wide{max-width:430px}
-.tipped{cursor:help}
+/* Wider, for a tip that is a paragraph rather than a caveat. 230px is right for
+   one sentence qualifying a figure; a paragraph at that width is a column nobody
+   reads. `infoTip` in format.js opens every heading's `i` at this width unless
+   told otherwise. */
+.tip.wide{--tip:430px}
+/* The last of a row's several slots sits at the card's right edge: a header's
+   right end, a table row's last cell. A tip on any host there hangs from its host's
+   right edge and opens into the card, at the base's rank, so below 1180px the
+   card's own placing still wins. */
+:where(.crow>*+:last-child,tr>*+:last-child) .tip{left:auto;right:0}
+/* Every tip's host is positioned, so the tip hangs from it, whatever the host is:
+   a tile, a pill, a ledger amount, an `n/a`, a heading's glyph. Below 1180px the
+   card holds every tip but a tile's (the end of this file). `focus-within` as
+   well as `focus`, so a host reveals its tip whether the focus landed on it or
+   on something inside it. */
+.tipped{cursor:help;position:relative}
 .tipped:hover>.tip,.tipped:focus>.tip,.tipped:focus-within>.tip{
   opacity:1;visibility:visible}
-.tipped:focus{outline:1px solid var(--accent);outline-offset:1px}
 /* A heading states its section's rule on hover. A dotted underline is the right
    affordance under an 11px label and the wrong one under a 19px bold heading --
    at that weight a 1px dotted line reads as a rendering artefact rather than an
    invitation, so the heading gets an explicit glyph instead. */
 .info{display:inline-flex;align-items:center;justify-content:center;
-  position:relative;width:15px;height:15px;margin-left:var(--s3);border-radius:var(--rpill);
+  width:15px;height:15px;margin-left:var(--s3);border-radius:var(--rpill);
   background:var(--panel2);border:1px solid var(--line2);
   font-size:var(--t0);font-weight:var(--w-fig);font-family:var(--mono);color:var(--dim);
   vertical-align:middle}
 .info:hover{border-color:var(--accent);color:var(--fg)}
 .stat .k.hint{border-bottom:1px dotted var(--line2);display:inline-block;
   padding-bottom:var(--s0)}
-.stat .v{font-size:var(--t7);font-weight:var(--w-fig);font-family:var(--fig);
-  font-variant-numeric:tabular-nums;line-height:1.15}
+/* A tile's figure is a tenth of its tile's width, between the panel-title size
+   and the figure size: the longest figure the page prints is 8.5em, so any
+   figure fits, and a four-across tile at 1440px is wide enough for the full
+   size. */
+.stat .v{font-size:clamp(var(--t6),10cqi,var(--t7));font-weight:var(--w-fig);line-height:1.15}
+/* Without container queries (browsers before 2023) every figure is 26px, so a long one may wrap. */
+@supports not (container-type:inline-size){.stat .v{font-size:var(--t7)}}
 .stat .v.sm{font-size:var(--t6)}
 /* The evidence under a tile whose value is a NAME -- a strategy's summed P&L
    beneath the strategy. A figure, so the figure face; smaller than the name,
    because the name is the answer and this is why. */
-.stat .v .vsub{display:block;margin-top:var(--s0);font-size:var(--t3);
-  font-family:var(--fig);font-variant-numeric:tabular-nums;font-weight:var(--w-label)}
+.stat .v .vsub{display:block;margin-top:var(--s0);font-size:var(--t3);font-weight:var(--w-label)}
 
 .pill{font-size:var(--t2);padding:var(--s2) var(--s5);border-radius:var(--rpill);background:var(--panel2);
   border:1px solid var(--line2);color:var(--dim);white-space:nowrap}
-/* `.pill b` is the DEFAULT weight and colour for an emphasised figure in a pill,
-   so it must not outrank the sign tint. It did: `.pill b` is specificity (0,1,1)
-   and `.pos`/`.neg` are (0,1,0), so all four pills that render a tinted figure
-   -- open premium, Month P/L, book value, best month -- came out --fg. Measured
-   in a browser: `<b class="pos signed">` computed rgb(245,234,217) instead of
-   rgb(79,209,160), while the `+` glyph from `.pos.signed::before` still
-   appeared. A signed number with no hue beside its unsigned neighbours, which is
-   the same silent-no-op class as the dead grid rules.
-   Only the COLOUR is qualified; the weight stays unconditional, since a tint
+/* `.pill b` is the default weight and colour for an emphasised figure in a pill,
+   so it must not outrank the sign tint: `.pill b` is specificity (0,1,1) and
+   `.pos`/`.neg` are (0,1,0), so the tints are restated at its rank
+   (`test_a_sign_tint_outranks_the_default_colour_of_the_element_it_lands_on`).
+   Only the colour is qualified; the weight stays unconditional, since a tint
    should not also change the weight. */
 .pill b{color:var(--fg);font-weight:var(--w-label)}
 .pill b.pos{color:var(--ok)} .pill b.neg{color:var(--bad)}
-/* `flex:0 0 auto` is load-bearing. Without it the pill strip is a shrinkable
-   flex item, so a long caption beside it squeezed the strip to its narrowest
-   content width and every pill wrapped onto its own line -- a three-row column
-   taller than the header text, which pushed down into the stats grid. The
-   caption is the part that should reflow, so it shrinks and the pills do not.
-   `max-width` is the other end: once the strip has a row to itself it wraps its
-   own pills, where at 375px the Calendar's three ran 7px past the card. */
+/* The tones a note or a badge takes, one ground and one ink each. A pill in a tone
+   is edged in its ground, so it reads as filled; a pill marking a failure says so
+   by its edge alone and keeps its own ink. */
+.msgbar>.ok,.pill.ok{background:var(--okfill2);color:var(--ok)}
+.msgbar>.warn,.pill.warn,.devtag{background:var(--warnfill);color:var(--warnfg)}
+.msgbar>.bad{background:var(--badfill2);color:var(--badlit)}
+.pill.ok{border-color:var(--okfill2)}
+.pill.warn{border-color:var(--warnfill)}
+.pill.bad{border-color:var(--badedge)}
+/* The day's releases on the 0DTE tab, each a pill with its impact dot, and the
+   sigma badge beside the expected move. */
+.pill.zevent{display:inline-flex;align-items:center;gap:var(--s3);color:var(--fg);
+  border-color:var(--line);white-space:normal}
+.pill.zevent.dim2{color:var(--dim2)}
+.pill.zsig{font-size:var(--t0);padding:var(--s0) var(--s3);color:var(--dim2)}
+/* `flex:0 0 auto`: as a shrinkable flex item the pill strip is squeezed by a long
+   caption beside it to its narrowest content, and every pill wraps onto its own
+   line. The caption is the part that should reflow, so it shrinks and the pills
+   do not. `max-width` is the other end: once the strip has a row to itself it
+   wraps its own pills rather than running past the card. */
 .pills{display:flex;gap:var(--s3);flex-wrap:wrap;flex:0 0 auto;justify-content:flex-end;
   max-width:100%}
 /* Lets the text block shrink below its content width. A flex item defaults to
@@ -992,55 +914,40 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
 .crow>div:first-child{min-width:0}
 
 /* ---- costs ----
-   The Costs tab, and the two things it needs that no other tab does.
+   The Costs tab.
 
    A MULTI-select, which must not look like `.seg`. `.seg` is a segmented
-   control -- one flush row of joined buttons -- and every reader knows that
-   shape means "pick one". Reusing it for a selection where four options can be
-   on at once would teach the wrong rule, so these are separate chips with their
+   control (one flush row of joined buttons), and every reader knows that shape
+   means "pick one". Reusing it for a selection where several options can be on
+   at once would teach the wrong rule, so these are separate chips with their
    own gaps and an explicit tick. The tick is the affordance: colour alone says
-   "active", a checkbox glyph says "several of these can be on". */
+   "active", a checkbox glyph says "several of these can be on". The Market's
+   chips are pick-any too, and wear it. */
 .multi{display:flex;gap:var(--s3);flex-wrap:wrap}
-.multi button{font:inherit;font-weight:var(--w-label);font-size:var(--t2);padding:var(--s3) var(--s5);
-  cursor:pointer;border-radius:var(--rpill);color:var(--dim);
-  background:var(--panel2);border:1px solid var(--line2)}
-/* The same fill as `.seg button.on`, through the same names: these two controls
-   are deliberately different SHAPES (pick-one versus pick-any), but a selected
-   chip and a selected segment are the same state and must not drift apart in
-   colour. --accent, not the `--leather1` this rule was written against: the
-   palette names became role-based when themes arrived, and a var() pointing at
-   a name no theme declares resolves to nothing, silently dropping the border
-   that marks the selection. */
-.multi button.on{background:linear-gradient(160deg,var(--seg1),var(--seg2));
-  color:var(--fg);border-color:var(--accent)}
-.multi button:disabled{opacity:.4;cursor:not-allowed}
-.multi button::before{content:"○ ";font-family:var(--mono);opacity:.55}
-.multi button.on::before{content:"● ";opacity:1}
+.multi>.btn{border-radius:var(--rpill)}
+.multi>[aria-pressed]::before{content:"○ ";font-family:var(--mono);opacity:.55}
+.multi>[aria-pressed="true"]::before{content:"● ";opacity:1}
 /* The subset chip is a different KIND of narrowing -- 0DTE is a subset of
    options, not a fourth category -- so it reads as a modifier rather than as a
    peer. Dashed, because the thing it does is qualify its neighbours. */
-.multi button.subset{border-style:dashed}
+.multi>.subset{border-style:dashed}
 
 /* The headline. One figure, deliberately large, with the measured/estimated
    split immediately under it -- close enough that no reader takes the number
    for a measurement, which is the whole reason the split is not a footnote. */
 .hero{display:flex;align-items:flex-end;gap:var(--s6);flex-wrap:wrap;
   padding:var(--s1) 0 var(--s0)}
-.hero .fig{font-size:var(--t8);font-weight:var(--w-fig);font-family:var(--fig);
-  font-variant-numeric:tabular-nums;line-height:1.05}
+.hero .fig{font-size:var(--t8);font-weight:var(--w-fig);line-height:1.05}
 .hero .split{font-size:var(--t2);color:var(--dim);padding-bottom:var(--s2)}
 /* An estimated figure wears a marker in the text, not just a colour: the range
    is the honest form and the glyph is what survives a greyscale screenshot. */
 .hero .fig.est::after{content:"≈";font-size:var(--t5);color:var(--dim2);
   vertical-align:super;margin-left:var(--s1)}
 
-/* The charged ledger: one line per currency IBKR actually billed. A row of
-   these replaces the single restated figure `Money` would have offered, and the
-   base translation sits beside them labelled as what it is. */
+/* The charged ledger: one line per currency IBKR actually billed, with the base
+   translation beside them labelled as what it is. */
 .ledger{display:flex;gap:var(--s3);flex-wrap:wrap;margin-top:var(--s0)}
-.ledger .amt{font-size:var(--t2);padding:var(--s2) var(--s4);border-radius:var(--r2);
-  font-family:var(--fig);font-variant-numeric:tabular-nums;
-  background:var(--bg2);border:1px solid var(--line)}
+.ledger .amt{font-size:var(--t2);padding:var(--s2) var(--s4)}
 .ledger .amt .c{color:var(--dim2);margin-right:var(--s2);font-size:var(--t1)}
 /* The reconciliation, not a charge. Visually quieter than the charges it sums,
    because it is the derived figure and they are the facts. */
@@ -1049,39 +956,53 @@ select{width:100%;font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r
 /* A block of costs that cannot be attributed to anything the reader selected.
    Set apart rather than tinted: it is not a warning, it is a different KIND of
    figure, and it is always present at every scope. */
-.aside{margin-top:var(--s6);padding:var(--s6);border-radius:var(--r2);
-  background:var(--bg2);border:1px solid var(--line);
-  border-left:2px solid var(--line2)}
-.aside h2{font-size:var(--t3);font-weight:var(--w-fig);margin:0 0 var(--s1)}
-.aside .sub{font-size:var(--t1);color:var(--dim2);margin-bottom:var(--s4)}
+.aside{margin-top:var(--s6);padding:var(--s6)}
+/* One element name above the box's own edge, and the card's own heading and
+   caption. */
+div.aside{border-left:2px solid var(--line2)}
+div.aside h2{font-size:var(--t3)}
+div.aside .sub{font-size:var(--t1);color:var(--dim2);margin-bottom:var(--s4)}
 
 /* ---- tables ---- */
+/* A list whose rows each open a drawer beneath them: the Trades list and the
+   Watchlist. The open row wears `--sel`, the fill of a selected toggle, one
+   element name above the hover, so it reads as the same family of
+   selection as every other choice on the page; the drawer is no row to open.
+   Holdings' rows open a replay and take only the pointer. */
+.lrow,.rk{cursor:pointer}
+tbody tr.lrow:hover{background:var(--bg2)}
+table tbody tr.lrow.open{background:var(--sel)}
+tbody tr.ldrawer>td{background:var(--bg2);border-bottom:1px solid var(--line)}
 table{width:100%;border-collapse:collapse;font-size:var(--t3)}
 th{text-align:left;color:var(--dim);font-weight:var(--w-label);font-size:var(--t1);
-  letter-spacing:var(--tr-caps);text-transform:uppercase;padding:0 var(--s4) var(--s3);
+  padding:0 var(--s4) var(--s3);
   border-bottom:1px solid var(--line);white-space:nowrap}
 td{padding:var(--s3) var(--s4);border-bottom:1px solid var(--hairline)}
 tr:last-child td{border-bottom:0}
-/* A numeric cell is a quantity BY DEFINITION, so the figure face comes with the
-   class rather than from a `mono` written beside it at each of 42 call sites. That
-   is what `.n` already meant -- it is why the rule right-aligns -- and carrying the
-   face here is what let those 42 `class="n mono"` attributes drop the `mono`
-   instead of swapping it for a `fig`. */
-td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-nums}
-/* An empty state reads as a sentence, not a fragment: upright, capitalised, the
-   reference app's "No scheduled events for this day." It was lowercase italic,
-   which read as a placeholder the page forgot to replace. Capitalised HERE rather
-   than in twenty strings, so the text stays what the tests and the sweep match
-   and a new empty state cannot forget the rule. */
+/* A numeric cell is a quantity by definition, so it takes the figure face from
+   its own class (with `.fig`, above) rather than from a second class written at
+   every call site. */
+td.n,th.n{text-align:right}
+/* An empty state reads as a sentence, not a fragment: upright, and capitalised in
+   the view that writes it, like the reference app's "No scheduled events for this
+   day." Italic reads as a placeholder the page forgot to replace. */
 .empty{color:var(--dim2);padding:var(--s6) var(--s4);text-align:center}
-.empty::first-letter{text-transform:uppercase}
+/* A plain button: a control drawn as its text, a link's look with a button's
+   keyboard. */
+.sortb,.wselb,.linkish,.lunlink,.zlink,.zpop{background:none;border:0;cursor:pointer}
+/* A sortable header's control, on the Watchlist and the 0DTE ladder: a real
+   button, so Enter, Space and the global focus ring come free. It inherits the
+   `th` typography rather than restating it, which is what keeps a sortable header
+   looking like a header. `.sortg` is its direction glyph. */
+.sortb{font:inherit;color:inherit;letter-spacing:inherit;text-transform:inherit;padding:0}
+.sortb:hover{color:var(--fg)}
+.sortg{margin-left:var(--s1);color:var(--dim2)}
 
 /* ---- calendar ---- */
 .cal{display:grid;grid-template-columns:repeat(7,1fr);gap:var(--s3)}
-.dow{font-size:var(--t0);letter-spacing:var(--tr-caps);color:var(--dim2);text-align:center;
-  padding-bottom:var(--s2);text-transform:uppercase}
-.day{min-height:82px;border-radius:var(--r2);padding:var(--s3);background:var(--bg2);
-  border:1px solid var(--line);display:flex;flex-direction:column;
+.dow{font-size:var(--t0);color:var(--dim2);text-align:center;
+  padding-bottom:var(--s2)}
+.day{min-height:82px;padding:var(--s3);display:flex;flex-direction:column;
   justify-content:space-between;font-size:var(--t2)}
 .day.void{background:transparent;border-color:transparent}
 .day.g{background:linear-gradient(160deg,var(--okfill1),var(--okfill2));border-color:var(--okedge)}
@@ -1091,81 +1012,142 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 .day .dct{font-size:var(--t0);color:var(--dim)}
 .day.clk{cursor:pointer}
 .day.clk:hover{border-color:var(--dayhover)}
-.day.selected{outline:2px solid var(--accentlit1);outline-offset:-2px}
-/* Market strip. Reuses .cal/.day so the two calendars look like one idea; the
-   difference is what a cell holds: a P&L figure there, event titles here.
-   Seven EQUAL columns at every width, with a zero minimum. `.cal`'s `1fr` tracks
-   have an `auto` minimum, so each day refused to shrink below its longest title:
-   only the phone rule used to zero it, and from 761px, where the rail is back and
-   the card is narrow, the strip ran 207px past its card on the real journal and
-   drew its days 64 to 155px wide. A title is cut with an ellipsis instead; the
-   selected day's list below carries it in full. Scoped by class, so the Calendar
-   tab's grid is not touched. */
-.cal.mkweek{grid-template-columns:repeat(7,minmax(0,1fr))}
-.mktoday{border-color:var(--accentedge)}
-/* A day listed ahead of the calendar feed (see `ahead.py`). */
-.mkahead{border-style:dashed;border-color:var(--line2)}
-.mkahead.mktoday{border-color:var(--accentedge)}
+/* The picked day is ringed inside its edge, which leaves the outline to focus. */
+.day.selected{box-shadow:inset 0 0 0 2px var(--picked)}
+/* The day's figure is in the cell twice (calendar-view.js): the amount, and
+   `compact` for a cell too narrow for it. Which one shows is a question about the
+   cell, not about the window: from 761px the rail is back while the window is
+   still narrow, so a day can be 78px. Each dated day (`:has(>.dpl)`; the leading
+   blanks are not) is its own container, so one query decides it at every window
+   width: 72px is the room the
+   widest four-digit amount needs at --t3, and below that the compact form shows.
+   The compact form is at most five glyphs, about 2.9em, so sizing it at 34% of
+   the day's own width (`cqi`) keeps it inside the cell on the narrowest phone
+   while `--t1` caps it everywhere else.
+
+   ABOVE 72px THE AMOUNT ITSELF DECIDES, because one width cannot: 72px is the
+   four-digit room, and a larger amount needs more ("€12,345.67" 73px,
+   "−€123,456.78" 88, "−€9,999,999.99" 99). The figure is one line tall and clips
+   below it, and the amount is a flex item that WRAPS OFF that line when it does
+   not fit. The compact form is ordered first with no width of its own: while the
+   amount fits, the amount takes all the spare room (a grow factor that leaves the
+   compact form a zero-width box) and the compact form is invisible; once the
+   amount wraps away, the compact form is alone on the line and takes it. So the
+   switch happens exactly where the amount stops fitting, for any size, currency
+   or font, and nothing is measured in script. The one line is `1.5em` against a
+   line height of 1.5 set here, not `1lh`: Safari before 16.4 and Firefox before
+   120 drop `lh`, and without the height both lines show at once. */
+.cal>.day:has(>.dpl){container-type:inline-size}
+.day .dpl{font-weight:var(--w-label);font-size:var(--t3);
+  display:flex;flex-wrap:wrap;white-space:nowrap;line-height:1.5;height:1.5em;
+  overflow:hidden}
+.day .dplw{flex:1e6 0 auto}
+.day .dpln{order:-1;flex:1 0 0;overflow:hidden}
+/* Block again below 72px, where the compact form always shows, so it sits on the
+   figure's baseline at its smaller size. */
+@container (max-width:72px){
+  .day .dpl{display:block}
+  .day .dplw{display:none}
+  .day .dpln{font-size:min(var(--t1),34cqi)}}
+/* WITHOUT CONTAINER QUERIES OR :has() (Safari and iOS before 16, Firefox before
+   121 for :has) the rule above never applies. The wrap-off switch still does, so
+   the compact form shows wherever the amount does not fit, but at the figure's
+   13px, which a phone's cell cannot hold. Sized to the viewport instead: a day's
+   figure is at least 2.36% of the window wide from 320px up (23px at 320), and
+   the widest compact form is 3.04em, so 2.3vw fits it everywhere and reaches
+   --t1 from 478px. At that size its own line is shorter than the figure's box, so
+   it is stretched to the box, or the amount on the clipped second line would show
+   beneath it. The days are not containers there either, so a `1fr` track would
+   not shrink below its widest amount and a large one would widen the grid past
+   its card from 761px: the zero minimum the phone rule gives them, at every width.
+   A browser with both features skips this block. */
+@supports not ((container-type:inline-size) and selector(:has(*))){
+  .cal{grid-template-columns:repeat(7,minmax(0,1fr))}
+  .cal>.day{min-width:0}
+  .day .dpln{font-size:min(var(--t1),2.3vw);min-height:100%}}
+@media(max-width:700px){
+  .cal{gap:var(--s1)}
+  .cal>.day{padding:var(--s1)}
+  .day .top{flex-wrap:wrap}}
+.day.g .dct,.day.r .dct{color:var(--onfill)}
+/* Below 760px THE CALENDAR GRIDS' CELLS get a zero minimum and clip, which
+   holds the Calendar tab's grids to a phone (the Market strip's are beside its own
+   rules). */
+@media(max-width:760px){
+  .cal{grid-template-columns:repeat(7,minmax(0,1fr))}
+  .cal>.day{min-width:0;overflow:hidden}}
+/* Market strip. Its days are drawn like the Calendar tab's, so the two calendars
+   read as one idea; the difference is what a cell holds, a P&L figure there and
+   event titles here, and each has rules of its own, so a change to one moves only
+   it. Seven equal columns at every width, with a zero minimum: a `1fr` track's
+   `auto` minimum would hold each day at its longest title, and from 761px, where
+   the rail is back and the card is narrow, push the strip past its card in days
+   of unequal width. A title is cut with an ellipsis instead; the selected day's
+   list below carries it in full. */
+.mkweek{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:var(--s3)}
+.mkday{min-height:82px;padding:var(--s3);display:flex;flex-direction:column;
+  justify-content:space-between;font-size:var(--t2)}
+.mkday .top{display:flex;justify-content:space-between;align-items:baseline;gap:var(--s2)}
+.mkday.selected{box-shadow:inset 0 0 0 2px var(--picked)}
+.mkday.mktoday{border-color:var(--accentedge)}
+/* A day listed ahead of the calendar feed (see `events.py`). */
+.mkday.mkahead{border-style:dashed;border-color:var(--line2)}
+.mkday.mkahead.mktoday{border-color:var(--accentedge)}
+/* A browser without container queries or `:has()` gets the Calendar's fallback
+   minimum too, so the strip is drawn alike there. On a phone a day clips, and its
+   padding and gap shrink with the Calendar's. */
+@supports not ((container-type:inline-size) and selector(:has(*))){.mkday{min-width:0}}
+@media(max-width:760px){.mkday{min-width:0;overflow:hidden}}
+@media(max-width:700px){
+  .mkweek{gap:var(--s1)}
+  .mkday{padding:var(--s1)}
+  .mkday .top{flex-wrap:wrap}}
 .mkdots{display:flex;flex-direction:column;gap:var(--s1);margin-top:var(--s2)}
 .mkdot{font-size:var(--t0);color:var(--dim);display:flex;align-items:center;gap:var(--s2);
   white-space:nowrap;overflow:hidden}
 /* The line's text, in a box of its own because `text-overflow` applies to a block
-   container and the row is a flex one: set on `.mkdot` it did nothing, and a
-   clipped title ended mid-word ("Fina") rather than with "…". */
-.mkt{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.mkdot.dim{color:var(--dim2)}
+   container and the row is a flex one: set on `.mkdot` it does nothing, and a
+   clipped title ends mid-word rather than with "…". */
+.mkt{overflow:hidden;text-overflow:ellipsis}
+.mkdot.dim2{color:var(--dim2)}
 /* Impact as a colour AND a word (the row shows the country pill and the title);
    colour alone would make High indistinguishable from Low to a reader who
    cannot separate the hues. */
-.mkimp{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--dim2)}
-.mkimp.hi{background:var(--imphi)}
-.mkimp.md{background:var(--accentlit1)}
-.mkimp.lo{background:var(--implo)}
-.mksel{margin-top:var(--s6)}
-.mkrow{border:1px solid var(--line);border-radius:var(--r2);padding:var(--s4) var(--s5);
-  background:var(--bg2);margin-top:var(--s3)}
+.impdot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--dim2)}
+.impdot.hi{background:var(--imphi)}
+.impdot.md{background:var(--impmd)}
+.impdot.lo{background:var(--implo)}
+.mkrow{padding:var(--s4) var(--s5);margin-top:var(--s3)}
 .mkrow-h{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap}
 /* The title may break inside a word. As a flex item it would not shrink below its
-   longest one, so a 29-character title with no space ran its row 125px past a
-   phone's card. `anywhere` rather than `break-word` because only it lowers the
+   longest one, so a long title with no space would run its row past a phone's
+   card. `anywhere` rather than `break-word` because only it lowers the
    item's minimum width, and it only ever breaks where the row is narrower. */
 .mkrow-h b{overflow-wrap:anywhere}
 .mkfig{font-size:var(--t1);margin-top:var(--s1)}
-.mkattr{font-size:var(--t1);margin-top:var(--s6)}
-.wnote{font-size:var(--t0);margin-top:var(--s0)}
+/* Where a card's list came from, under it: the Market's feed and zone, the
+   Watchlist's symbols with no history yet. */
+.srcnote{font-size:var(--t1);margin-top:var(--s6)}
 
 /* ---- collection details (the Jobs strip, in Settings → Advanced) ----
-   One row per registered job. GRID, not flex, and the columns are fixed rather
+   One row per registered job. A grid, not flex, and the columns are fixed rather
    than content-sized on purpose: a job whose detail is "3 windows" and one whose
    detail is "0 bar(s), 4 empty" must put their status in the same place, or the
    eye cannot scan the column that matters. `1fr` on the detail is what absorbs
    the difference.
-   `min-width:0` on the detail cell lets it shrink below its content and ellipse;
-   a grid item defaults to min-content, which would otherwise widen the whole
-   row and push the timestamp off.
+   `overflow:hidden` on the detail cell lets it shrink below its content and
+   ellipse: a grid item that does not clip is at least its min-content wide,
+   which would widen the whole row and push the timestamp off.
 
-   The separator is `.jobrow+.jobrow`, NOT `border-top` plus `.jobrow:first-child
-   {border-top:0}`. That was the first attempt and it was DEAD: the first row is not
-   the card's first child -- the header `.crow` is -- so `:first-child` matched
-   nothing and the strip wore a rule above its top row. Measured in the browser
-   (`borderTopWidth` 1px on row one, where it should have been 0), which is the
-   third rule of this exact shape found today. A sibling combinator states the
-   intent directly and cannot be wrong about its position.
+   The separator is `.jobrow+.jobrow`, not `border-top` plus `:first-child` to
+   remove it: the first row is not its container's first child (the heading and
+   its pills come first), so `:first-child` would match nothing. A sibling
+   combinator states the intent directly and cannot be wrong about its position.
 
-   `job`, NOT `j`. These were `.jrow`/`.jname`/`.jstat`/`.jdet`/`.jwhen`/`.jrun`,
-   and `.jrow` was ALSO the journal write-up row 550 lines below (search `the
-   journal layer`). Same name, two features, and the later rule won: this strip
-   computed `display:flex`, so the six fixed columns above were inert and the
-   status word landed at five different x-positions down the panel -- 314, 356,
-   375, 386, 409 at 1440px. Every row also took that rule's `border-top`,
-   INCLUDING the first, which is precisely the defect the paragraph above says it
-   fixed. It had been shipping that way, green, because the collision is invisible
-   to every check here: each rule is individually valid, and the duplicate-
-   selector test in tests/test_web.py did not exist until this was found.
-
-   The journal's row keeps `j` because it is the journal. A strip of jobs is not,
-   and calling it `job` is what makes the collision unrepeatable. */
-.jobrow{display:grid;grid-template-columns:96px 74px 1fr auto auto;gap:var(--s4);
+   `job`, not `j`: the `j` names (`.jrow` and the rest) are the journal
+   write-up's, in the journal layer below, and a strip of jobs is not the
+   journal. */
+.jobrow{display:grid;grid-template-columns:var(--w-job) var(--w-jobstat) 1fr auto auto;gap:var(--s4);
   align-items:baseline;padding:var(--s3) var(--s0)}
 .jobrow+.jobrow{border-top:1px solid var(--line)}
 .jobname{font-size:var(--t2);font-weight:var(--w-label)}
@@ -1173,14 +1155,13 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
    distinguishable, and a hue cannot say which is which. Untinted by default --
    `never run` and `nothing` are facts, not alarms. */
 .jobstat{font-size:var(--t1);font-weight:var(--w-label)}
-.jobdet{font-size:var(--t1);min-width:0;overflow:hidden;text-overflow:ellipsis;
+.jobdet{font-size:var(--t1);overflow:hidden;text-overflow:ellipsis;
   white-space:nowrap}
 .jobwhen{font-size:var(--t1)}
-.pill.neg{border-color:var(--badedge)}
 @media(max-width:760px){
   /* The timestamp is the first thing to go: on a narrow screen the status and
      the detail are what answer the question. */
-  .jobrow{grid-template-columns:88px 70px 1fr auto}
+  .jobrow{grid-template-columns:var(--w-job-sm) var(--w-jobstat-sm) 1fr auto}
   .jobwhen{display:none}
 }
 
@@ -1189,88 +1170,70 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
    rather than a recoloured glyph, so the button keeps its own disabled and
    spinning looks. Up to date is a quiet green, a journal falling behind is the
    warning hue, and the states that need the reader are red. */
-#sync{position:relative}
-#sync.collect-ok::after,#sync.collect-behind::after,#sync.collect-need::after{
+.syncbtn{position:relative}
+.syncbtn.collect-ok::after,.syncbtn.collect-behind::after,.syncbtn.collect-need::after{
   content:"";position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%}
-#sync.collect-ok::after{background:var(--ok)}
-#sync.collect-behind::after{background:var(--warnfg)}
-#sync.collect-need::after{background:var(--bad)}
-/* Actions inside a card header. Borrowed from .seg's palette rather than given a
-   new one, so a Refresh beside a segmented toggle reads as the same family of
-   control. `sm` is the only size, kept as a modifier because a bare `.btn` would
-   invite a second, larger one that nothing needs. */
+.syncbtn.collect-ok::after{background:var(--ok)}
+.syncbtn.collect-behind::after{background:var(--warnfg)}
+.syncbtn.collect-need::after{background:var(--bad)}
+/* A push button. On `.seg`'s palette rather than a new one, so a Refresh beside a
+   segmented toggle reads as the same family of control. `.sm` is the same button
+   with less side padding. */
 .btn{font:inherit;font-weight:var(--w-label);font-size:var(--t2);padding:var(--s3) var(--s6);cursor:pointer;
   border-radius:var(--r2);color:var(--dim);background:var(--panel2);
-  border:1px solid var(--line2)}
-.btn:hover:not(:disabled){color:var(--fg);border-color:var(--dim2)}
-.btn:disabled{opacity:.45;cursor:not-allowed}
-.btn.busy{opacity:.6}
-.btn.sm{font-size:var(--t2);padding:var(--s3) var(--s5)}
+  border:1px solid var(--line2);--off:.45}
+.btn:hover:not(:disabled):where(:not([aria-pressed="true"])){color:var(--fg);border-color:var(--dim2)}
+/* A busy button is disabled too, while its run is in flight, and fades less than
+   an idle one. */
+.btn.busy{--off:.6}
+.btn.sm{padding:var(--s3) var(--s5)}
 /* Calendar filter: one labelled row per axis, currency above impact, with the
-   reset controls last. GRID with a fixed label column so the two chip rows start
-   at the same x -- ragged starts made the axes read as unrelated controls. */
+   reset controls last. A grid with a fixed label column so the two chip rows
+   start at the same x: ragged starts read as unrelated controls. */
 .mkfilter{display:grid;gap:var(--s3);margin:var(--s6) 0 var(--s1)}
 .mkaxis{display:grid;grid-template-columns:64px 1fr;gap:var(--s4);align-items:center}
 .mkaxlabel{font-size:var(--t1);text-transform:lowercase}
-.mkaxis .chips{display:flex;gap:var(--s2);flex-wrap:wrap}
+.mkaxis .multi{gap:var(--s2)}
 /* The actions are a third labelled axis row ("show"), so they inherit the same
    label column as the chip rows and line up under the chips they act on -- no
    grid-column override, and one less way for the layout to drift. */
 .mkbtns{display:flex;gap:var(--s3);flex-wrap:wrap}
 /* A chip is a TOGGLE, so it must not look like the pills beside it, which are
-   inert labels. Selection is border plus background plus weight, never colour
-   alone: `aria-pressed` carries it for a screen reader, and a reader who cannot
-   separate the hues still sees the border change. */
-.chip{font:inherit;font-size:var(--t1);font-weight:var(--w-label);padding:var(--s2) var(--s4);
-  cursor:pointer;border-radius:var(--rpill);color:var(--dim);background:var(--panel2);
-  border:1px solid var(--line2)}
-.chip:hover{color:var(--fg);border-color:var(--dim2)}
-/* The same gradient and edge `.seg button.on` and the selected calendar day use,
-   through their names rather than by repeating the values -- a literal here would
-   have survived a theme swap and left brown chips on the Admiralty page. */
-.chip.on{color:var(--fg);background:linear-gradient(160deg,var(--seg1),var(--seg2));
-  border-color:var(--accentedge)}
-/* The count is secondary to the value, and stays legible when the chip is on. */
-.chip .dim{font-weight:var(--w-label);font-size:var(--t0)}
-.chip.on .dim{color:var(--dim)}
+   inert labels. Selection is border plus background plus tick, never colour
+   alone, and a reader who cannot separate the hues still sees the border change.
+   A chip is a `.btn`, so its hover is the button's. */
+.btn.chip{font-size:var(--t1);padding:var(--s2) var(--s4)}
+/* The count is secondary to the value, and stays --dim when the chip is on. */
+.chipn{color:var(--dim);font-weight:var(--w-label);font-size:var(--t0)}
 /* Remove: quiet until hovered. A row of red crosses would read as errors, and
    the destructive act is confirmed rather than announced by colour. */
 .wrm{font:inherit;font-size:var(--t2);line-height:1;cursor:pointer;padding:var(--s0) var(--s3);
-  border-radius:var(--r1);color:var(--dim2);background:none;border:1px solid transparent}
+  border-radius:var(--r1);color:var(--dim2);background:none;border:1px solid transparent;--off:.4}
 .wrm:hover:not(:disabled){color:var(--badlit);border-color:var(--line2)}
-.wrm:disabled{opacity:.4;cursor:not-allowed}
 /* Marks a price as a stored close rather than a fetched quote. A glyph, not a
    colour: the distinction is factual, not good or bad. */
 .wstale{margin-left:var(--s0)}
+/* The age of the quotes on screen, under the refresh. */
+.wnote{font-size:var(--t0);margin-top:var(--s0)}
 
 /* ---- watchlist: one full-width table, IAG's shape ----
    The open row's detail is a drawer directly under it rather than a pane beside
    the table. Every rule below is scoped to a `w*` class or to `.wtab`, which is
-   what makes styling `tbody tr` safe: an unscoped one would repaint the eight
-   other tables on the page. */
+   what makes styling `tbody tr` safe: an unscoped one would repaint every other
+   table on the page. */
 .wtitle{display:flex;align-items:center;gap:var(--s4)}
-.wtitle h2{margin:0;font-size:var(--t7)}
+/* One element name above `.card h2`, as the pill below is above its `.gap`. */
+div.wtitle h2{margin:0;font-size:var(--t7)}
 /* BETA in the reference's gold, small, beside the title rather than competing. */
-.wtitle .pill{color:var(--warnfg);background:var(--warnfill);border-color:var(--warnfill);
-  font-size:var(--t0);font-weight:var(--w-label);letter-spacing:var(--tr-caps);
+div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:var(--tr-caps);
   padding:var(--s1) var(--s3)}
 /* The refresh glyph beside the title: a square icon button on `.btn`'s ground. */
-.wrefresh{display:grid;place-items:center;padding:var(--s3);line-height:1}
-/* The filter bar: the search box and its `+` on the left, the toggle groups on
-   the right. `.filters.wf` is specificity (0,2,0), which beats the 760px query's
-   `.filters` whatever the order, hence its own entry in that query below. The
-   ground is `--bg2` because panel-on-panel is invisible inside a card. The search
-   track is `minmax(0,1fr)` so the toggles keep their width and the box gives. */
-.filters.wf{grid-template-columns:minmax(0,1fr) auto;gap:var(--s7);align-items:end;
-  margin:var(--s5) 0 0;background:var(--bg2)}
-.wf input{font:inherit;font-size:var(--t2);padding:var(--s3) var(--s4);width:100%;
-  border-radius:var(--r2);color:var(--fg);background:var(--panel2);
-  border:1px solid var(--line2)}
-.wf input::placeholder{color:var(--dim2)}
-.wf input:disabled{opacity:.5}
+.btn.wrefresh{display:grid;place-items:center;padding:var(--s3);line-height:1}
+.wf .field{width:100%;--off:.5;--offcur:default}
 .wsrch{display:flex;gap:var(--s3);align-items:center;max-width:520px}
-/* The add button is the bar's one filled control, brass like the reference's. */
-.wplus{padding:var(--s3) var(--s5);font-size:var(--t4);line-height:1;
+/* The add button is the bar's one filled control, as the reference's is, in the
+   theme's accent. */
+.btn.wplus{padding:var(--s3) var(--s5);font-size:var(--t4);line-height:1;
   color:var(--accentfg);background:linear-gradient(160deg,var(--accent),var(--accent2));
   border-color:var(--accentedge)}
 .wfgroups{display:flex;gap:var(--s6);align-items:end;flex-wrap:wrap}
@@ -1279,43 +1242,33 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
   background:var(--panel2);border:1px solid var(--line2)}
 .wtog{font:inherit;font-size:var(--t2);display:grid;place-items:center;
   min-width:36px;height:32px;padding:0 var(--s3);cursor:pointer;
-  border-radius:var(--r1);background:none;border:1px solid transparent;color:var(--dim)}
+  border-radius:var(--r1);background:none;border:1px solid transparent;color:var(--dim);--off:.4}
 .wtog:hover:not(:disabled){color:var(--fg)}
-.wtog.on{color:var(--fg);background:linear-gradient(160deg,var(--seg1),var(--seg2));
-  border-color:var(--accentedge)}
-.wtog:disabled{opacity:.4;cursor:not-allowed}
 .wico{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;
   stroke-linecap:round;stroke-linejoin:round}
 .wf .flabel{font-family:var(--mono);font-size:var(--t0);color:var(--dim);
   letter-spacing:var(--tr-wide);text-transform:uppercase;font-weight:var(--w-body)}
-.wbxtogs .wtog:first-child{color:var(--bad)}
-.wbxtogs .wtog:last-child{color:var(--ok)}
-.wtier{font-family:var(--fig);font-variant-numeric:tabular-nums;
-  font-weight:var(--w-label);letter-spacing:var(--tr-caps)}
-/* A disabled chip. `.chip` had no disabled rule because the calendar's chips are
-   always offerable; the earnings filter is not, since it can only exclude dates that
-   have been recorded and a journal may hold none. Borrowed from `.btn:disabled`
-   through the same values rather than a new name, since it is the same statement. */
-.chip:disabled{opacity:.45;cursor:not-allowed}
-.chip:disabled:hover{color:var(--dim);border-color:var(--line2)}
+/* Each BX toggle wears the hue of the arm it filters for, whichever comes first,
+   and holds it on hover: `.wtogs` ranks these above `.wtog:hover`. */
+.wtogs.wbxtogs .wtog.wlow{color:var(--bad)}
+.wtogs.wbxtogs .wtog.whigh{color:var(--ok)}
+.wtier{font-weight:var(--w-label);letter-spacing:var(--tr-caps)}
 /* "7 of 12" at the header's right: a fact about the filter, in figures so the
    two numbers do not jump as they change. */
-.wshow{font-family:var(--fig);font-variant-numeric:tabular-nums;
-  font-size:var(--t2);white-space:nowrap}
+.wshow{font-size:var(--t2);white-space:nowrap}
 /* The table's own horizontal scroller, so a phone scrolls the table rather than
    the page. `container-type` is what lets the drawer below size itself to this
    box's VISIBLE width rather than to the table's full one. */
-.wtpane{margin-top:var(--s5);min-width:0;overflow-x:auto;container-type:inline-size}
-.wdpane{min-width:0}
+.wtpane{margin-top:var(--s5);overflow-x:auto;container-type:inline-size}
 /* A body scrolling under a static header loses the column names, which is worse
    than not scrolling. `--panel` is the card's own ground, so the header does not
    read as a floating strip. The hairline is repeated as an inset shadow because a
    collapsed border belongs to the TABLE rather than to the cell, and so does not
-   reliably travel with a sticky one. */
+   reliably travel with a sticky one. Every header is in the code face, the
+   numeric ones too: `thead` ranks this above `th.n`'s figure face. */
 .wtab thead th{position:sticky;top:0;z-index:1;background:var(--panel);
-  box-shadow:inset 0 -1px 0 var(--line)}
-.wtab tbody tr[data-wsel]{cursor:pointer}
-.wtab th{font-family:var(--mono);font-size:var(--t0);color:var(--dim);
+  box-shadow:inset 0 -1px 0 var(--line);
+  font-family:var(--mono);font-size:var(--t0);
   letter-spacing:var(--tr-wide);font-weight:var(--w-body)}
 .wtab td{padding-top:var(--s4);padding-bottom:var(--s4)}
 /* THE ONE TABLE WHOSE FIGURES ARE MONOSPACE, and on purpose. The page's rule is
@@ -1324,97 +1277,68 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
    none of them past 999, and the reference app sets every figure here in mono:
    it is most of why its table reads as one instrument rather than as prose. */
 .wtab td.n{font-family:var(--mono);font-weight:var(--w-body);font-size:var(--t3)}
-.wselb b{font-family:var(--mono);letter-spacing:var(--tr-caps)}
-.wselb .dim{margin-left:var(--s3)}
+.wselb b{letter-spacing:var(--tr-caps)}
+.wname{color:var(--dim);margin-left:var(--s3)}
+/* The ticker is the row's name on a phone; the company rides in its title. */
+@media(max-width:760px){.wname{display:none}}
 /* Daily: muted unless the reading is strengthening, the same rule the newest
    histogram bar follows, so the column and the bars agree at a glance. Muted as
-   far as AA allows and no further: at .62 a loss read 3.55:1 on its row, and
-   `.85` is the lowest that keeps --ok and --bad at 4.5:1 on every row surface of
-   every theme (the open row's --seg1 is the binding one; a test recomputes it).
-   So the strengthening reading is also set in the label weight, which is what
-   still tells the two apart. Every READING is muted, and the dash for a missing one
-   is not: that is already --dim and dimming it again read 2.85:1. Said as "a cell
-   that does not hold the dash" rather than as `.signed`, which `cls()` withholds
-   from a figure that prints as zero (deliberately: a sign it does not have), so
-   a reading of 0.0 was the one number in the column at full strength, wearing the
-   emphasis this column keeps for a strengthening one. `.strong` follows, and the
-   order matters: the two selectors tie on specificity. */
-.wtab td.wdaily:not(:has(>.dim)){opacity:.85}
-.wtab td.wdaily.strong{opacity:1;font-weight:var(--w-label)}
-/* Except the one row that is not a row: the empty-filter message. It carries no
-   `data-wsel`, so the pointer cursor above would promise a selection that clicking
-   it cannot make. */
-.wtab tbody td.empty{cursor:default}
-.wtab tbody tr:hover{background:var(--bg2)}
-/* AFTER the hover rule, and the order is load-bearing: both selectors are one
-   class and two elements, so specificity ties and source order decides -- with
-   these two swapped, hovering the open row made it read as unselected.
-   `--seg1`/`--seg2` are the names `.seg button.on`, `.chip.on` and the selected
-   calendar day already share, so an open row reads as the same family of selection
-   as every other choice on the page. */
-.wtab tbody tr.wsel{background:linear-gradient(160deg,var(--seg1),var(--seg2))}
-/* An INSET shadow, not a border-left: a border shifts the row's content by 3px
-   when it is selected, so the whole table twitches on every click. */
-.wtab tbody tr.wsel td:first-child{box-shadow:inset 3px 0 0 var(--accentedge)}
-/* The sort control is a real button, so Enter, Space and the global focus ring
-   come free. It inherits the `th` typography rather than restating it, which is
-   what keeps a sortable header looking like a header. */
-.wsb{font:inherit;color:inherit;letter-spacing:inherit;text-transform:inherit;
-  background:none;border:0;padding:0;cursor:pointer}
-.wsb:hover{color:var(--fg)}
-.wsg{margin-left:var(--s1);color:var(--dim2)}
-/* The symbol cell's control. The ellipsis TRIO -- `min-width:0`, `nowrap` and
-   `text-overflow` -- is `.mkdot`'s idiom, and all three are load-bearing: any one
-   missing silently disables the other two, and a company name beside a symbol
-   exceeds any share of a split card. The full name rides in the title. */
-.wselb{display:block;width:100%;text-align:left;font:inherit;color:inherit;
-  background:none;border:0;padding:0;cursor:pointer;
-  min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-/* The held marker before a symbol. `--accent`, not a hex: a hardcoded colour here
-   would wear Leather's brass on Admiralty and Ledger, which is the defect the
-   performance chart already shipped once. Sized down and nudged off the baseline
-   because it is a mark beside a word, not a word -- and it reserves no space when
-   absent, so an unheld row's symbol starts where the header does. */
-.whold{color:var(--accent);font-size:var(--t0);margin-right:var(--s2);vertical-align:middle}
-/* The provenance line under a figure: the window, the periods or the count it came
-   from. Always present, because a figure on this tab that cannot say where it came
-   from is one its reader cannot reproduce. */
-.wcap{font-size:var(--t0);color:var(--dim2);line-height:1.45}
-/* The two typed fields. `font-family:inherit` on the textarea because a textarea
-   defaults to monospace and a note is prose, not a figure. */
+   far as AA allows and no further: `.85` is the lowest that keeps --ok and --bad
+   at 4.5:1 on every row surface of every theme (the open row's --seg1 is the
+   binding one; a test recomputes it). So the strengthening reading is also set
+   in the label weight, which is what still tells the two apart. Every READING is
+   muted, and the dash for a missing one is not: that is already --dim, and
+   dimming it again reads 2.85:1. Keyed on the `reading` the view sets on a cell
+   holding one, rather than on its sign's class, which a figure that prints as
+   zero does not get (deliberately: a sign it does not have), so a reading of 0.0
+   is muted like the rest rather than wearing the emphasis this column keeps for
+   a strengthening one.
+   `.strong` outranks it by one element name, so a strengthening reading is at full
+   strength wherever either rule sits. */
+.wtab td.wdaily.reading{opacity:.85}
+.wtab tbody td.wdaily.strong{opacity:1;font-weight:var(--w-label)}
+/* The open row's edge: an INSET shadow, not a border-left, because a border
+   shifts the row's content by 3px when it is selected, so the whole table twitches
+   on every click. */
+.wtab tbody tr.lrow.open td:first-child{box-shadow:inset 3px 0 0 var(--accentedge)}
+/* The symbol cell's control. The name stays on one line and the cell grows to
+   it, so it is never cut. The full name rides in the title. */
+.wselb{display:block;width:100%;text-align:left;font:inherit;color:inherit;padding:0;
+  white-space:nowrap}
+/* The held marker before a symbol, in a role name rather than a hex, so it takes
+   each theme's colour. Sized down and nudged off the baseline because it is a
+   mark beside a word, not a word, and it reserves no space when absent, so an
+   unheld row's symbol starts where the header does. */
+.whold{color:var(--held);font-size:var(--t0);margin-right:var(--s2);vertical-align:middle}
+/* The typed fields. */
 .wed{display:flex;gap:var(--s3);align-items:flex-start;margin-top:var(--s3)}
-.wed input,.wed textarea{font:inherit;font-size:var(--t2);padding:var(--s3) var(--s4);flex:1;
-  min-width:0;border-radius:var(--r2);color:var(--fg);background:var(--panel2);
-  border:1px solid var(--line2)}
-.wed textarea{font-family:inherit;min-height:58px;resize:vertical}
-.wed input::placeholder,.wed textarea::placeholder{color:var(--dim2)}
-/* The drawer: the open row's detail, spanning the table under its row. Not a
-   hover target and not a selection, so neither rule above applies to it. */
-.wtab tbody tr.wdrawer:hover{background:none}
-.wtab tbody tr.wdrawer>td{padding:var(--s5) var(--s5) var(--s6);
-  background:var(--bg2);border-bottom:1px solid var(--line)}
+.wed .field{flex:1;min-width:0}
+/* The drawer: the open row's detail, spanning the table under its row. */
+.wtab tbody tr.ldrawer>td{padding:var(--s5) var(--s5) var(--s6)}
 /* The drawer stays in view while a narrow table scrolls sideways under it:
    pinned to the scroller's left edge and no wider than what is visible. */
-.wdrawer .wdpane{position:sticky;left:var(--s5);max-width:calc(100cqw - 2 * var(--s5))}
+.ldrawer .wdpane{position:sticky;left:var(--s5);max-width:calc(100cqw - 2 * var(--s5))}
 /* Three sections side by side, each a column of label-and-figure lines under a
    small tracked kicker: IAG's drawer is one card with kicker labels, not a grid
    of tiles, and the quiet is most of why it reads easily. */
 .wdet{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s8);
   padding:var(--s6) var(--s7);border-radius:var(--r3);background:var(--panel);
   border:1px solid var(--line)}
-.wsec{display:flex;flex-direction:column;gap:var(--s4);min-width:0}
-.wkick{font-family:var(--mono);font-size:var(--t0);color:var(--accentlit1);
+/* Two columns below 1180px, and one on a phone, where its tiles cannot fit three
+   across. */
+@media(max-width:1180px){.wdet{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:760px){.wdet{grid-template-columns:minmax(0,1fr)}}
+.wsec{display:flex;flex-direction:column;gap:var(--s4)}
+.wkick{font-size:var(--t0);color:var(--sectionkick);
   letter-spacing:var(--tr-wide);text-transform:uppercase;
   padding-bottom:var(--s3);border-bottom:1px solid var(--line)}
 .wkv{display:flex;align-items:baseline;justify-content:space-between;gap:var(--s4)}
-.wkl{font-family:var(--mono);font-size:var(--t0);color:var(--dim);
-  letter-spacing:var(--tr-caps);text-transform:uppercase}
-.wkf{font-family:var(--fig);font-variant-numeric:tabular-nums;font-size:var(--t3);
+.wkl{font-size:var(--t0);color:var(--dim)}
+.wkf{font-size:var(--t3);
   white-space:nowrap}
-.wbig{display:flex;align-items:baseline;gap:var(--s3);font-family:var(--fig);
-  font-variant-numeric:tabular-nums;font-size:var(--t6);font-weight:var(--w-label)}
+.wbig{display:flex;align-items:baseline;gap:var(--s3);font-size:var(--t6);font-weight:var(--w-label)}
 .wbig .wkl{margin-left:auto}
-.wdelta{font-size:var(--t1);font-family:var(--fig);font-variant-numeric:tabular-nums}
+.wdelta{font-size:var(--t1)}
 .wvolrow{display:grid;grid-template-columns:auto minmax(0,1fr);gap:var(--s5);
   align-items:start}
 .wvolrow>div{display:flex;flex-direction:column;gap:var(--s4)}
@@ -1424,7 +1348,7 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 .wkl[title],.wf .flabel[title]{text-decoration:underline dotted;
   text-decoration-color:var(--line2);text-underline-offset:var(--s1);cursor:help}
 .wsec .wrm{align-self:flex-start;margin-top:var(--s3)}
-.walerts input{flex:1 1 0}
+.wed.walerts .field{flex:1 1 0}
 /* The row's five-session histogram. Colour by class, the sign palette's own
    names; a faded bar is the arm moving back toward zero. */
 .whist{width:84px}
@@ -1432,22 +1356,21 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 /* History muted, the newest bright only when strengthening: IAG's reading. */
 .whb.pos{fill:var(--ok);opacity:.45}
 .whb.neg{fill:var(--bad);opacity:.45}
-.whb.strong{opacity:1}
-/* The alert bell: quiet when unset, brass when set, the warning colour when the
+/* `.whbars` ranks the bright bar above its sign's muting. */
+.whbars .whb.strong{opacity:1}
+/* The alert bell: quiet when unset, lit when set, the warning colour when the
    price has crossed it. */
 .wbell{display:inline-grid;place-items:center;color:var(--dim2)}
-.wbell.set{color:var(--accentlit1)}
+.wbell.set{color:var(--alertset)}
 .wbell.hit{color:var(--warnfg)}
 /* Filled when crossed, so the two lit states differ in shape as well as hue. */
 .wbell.hit .wico{fill:currentColor}
 
 /* ---- the two gauges ----
-   Both are inline SVG positioned by GEOMETRY attributes and coloured only from here.
-   Geometry attributes because `style="..."` is forbidden in the page (and invisible
-   to these tests); colour only from here because a presentation attribute cannot hold
-   a `var()`, so a hex in one survives every theme swap unchanged -- which is exactly
-   how the performance chart came to ring its dots in Leather's background on the
-   Admiralty page. Every name below already exists in all three theme blocks. */
+   Both are inline SVG positioned by geometry attributes and coloured only from
+   here. Geometry attributes because the page writes no `style="..."`; colour only
+   from here because a presentation attribute cannot hold a `var()`, so a hex in
+   one would survive every theme swap unchanged. */
 .wmeter{display:block;width:100%;max-width:230px;height:auto;margin-top:var(--s1)}
 /* The gradient's stops. `stop-color` belongs in CSS for the reason above, and the
    `stop.gpos` rules further down this file are the same idiom on the performance
@@ -1459,7 +1382,7 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 .wmeter stop.hi{stop-color:var(--okfill1)}
 /* Zero, which is the indicator's own centre and not the middle of the visible data.
    Quiet, because it is a reference and the knob is the reading. */
-.wmzero{stroke:var(--dim2);stroke-width:1}
+.wmzero{stroke:var(--dim2)}
 /* The knob takes the page's sign palette through `currentColor`, so `.pos` and
    `.neg` -- the same two classes every signed figure on this page wears -- colour it
    without a rule of their own here. A reading of exactly zero carries neither and
@@ -1469,111 +1392,86 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 /* The scale ends. Printed because a gauge whose bounds are not on screen could be
    showing anything, and `text-anchor` on the right one so the label ends where the
    track does rather than running past it. */
-.wmend{fill:var(--dim2);font-size:var(--t0);font-family:var(--fig);
-  font-variant-numeric:tabular-nums}
+.wmend{fill:var(--dim2);font-size:var(--meter-text)}
 .wmend.wmr{text-anchor:end}
 .wring{display:block;width:82px;height:auto;margin:var(--s2) 0 var(--s0)}
 /* The track, which is what makes the arc read as a PROPORTION: 40% of a circle and
    40% of nothing look identical. */
 .wrtrack{fill:none;stroke:var(--line2);stroke-width:6}
-/* The value arc. `--chartline` is the journal's own brass/gilt, the same name the
+/* The value arc. `--chartline` is the journal's own line colour, the same name the
    performance line uses, deliberately not `--accent`: this is a measurement, and it
    should read as the same kind of mark as the other measured line on the page.
    `round` caps so a small rank is still a visible mark rather than a hairline. */
 .wrarc{fill:none;stroke:var(--chartline);stroke-width:6;stroke-linecap:round}
-/* The threshold tick, at the same constant the two RVR chips are labelled from. Quiet
-   like the meter's centre tick, and for the same reason: it is a reference. */
+/* The threshold tick, at `ivr_high`, the cut the two IV rank chips are labelled
+   from. Quiet like the meter's centre tick, and for the same reason: it is a
+   reference. */
 .wrtick{stroke:var(--dim2);stroke-width:1.5}
-/* One column below 1180px, with the detail UNDER the table: stacking detail below
-   master is this page's only master-detail shape, and Calendar, Market and Replay
-   all do it. Its own entry at this existing breakpoint rather than a line inside
-   the `.stats` block, so each override sits beside the rule it overrides.
-   The spans reset with it: a `.wide` covering two of three columns and a `.tall`
-   covering two rows describe a grid that is no longer on screen. */
-@media(max-width:1180px){
-  .wdet{grid-template-columns:repeat(2,minmax(0,1fr))}
-}
-/* The filter row's OWN entry at the narrow breakpoint, and it is not optional:
-   `.filters.wf` is specificity (0,2,0) while the rule two lines below in the 760px
-   query is `.filters` at (0,1,0), so the modifier beats it whatever the source order
-   and five tracks would stay five tracks on a phone. The failure is silent -- a row
-   scrolling off the card edge, with the collapse rule sitting right there looking
-   like it applies. */
-@media(max-width:760px){.filters.wf{grid-template-columns:minmax(0,1fr)}
-  .wdet{grid-template-columns:minmax(0,1fr)}
-  /* The ticker is the row's name on a phone; the company rides in its title. */
-  .wselb .dim{display:none}}
 /* Replay drill-down. The panel is the chart's home rather than a table cell:
    reading a strike against a price scale needs a y-axis, and an axis needs
-   room. A Positions row or a Trades card's replay button opens it, and a Trades
-   row opens its card, the same act as clicking a calendar day -- one drill-down
+   room. A Holdings row or a Trades card's replay button opens it, and a Trades
+   row opens its card, the same act as clicking a calendar day: one drill-down
    grammar, not two. */
-.rk{cursor:pointer}
 .caret{display:inline-block;transition:transform .12s ease}
 .caret.open{transform:rotate(90deg)}
 .replay{margin-top:var(--s6);padding:var(--s6) var(--s4);border-radius:var(--r3);
   background:var(--bg2);border:1px solid var(--line)}
-.replay svg{display:block;width:100%;height:auto;margin-top:var(--s2)}
+.rwrap>svg{display:block;width:100%;height:auto;margin-top:var(--s2)}
 .rpanel>td{padding:0 0 var(--s1) 0;background:var(--bg2)}
-.ax{stroke:var(--line2);stroke-width:1}
-.gr{stroke:var(--line);stroke-width:1}
-.tk{fill:var(--dim2);font-size:var(--t1);font-family:var(--fig);
-  font-variant-numeric:tabular-nums}
-.pxline{stroke:var(--fg);stroke-width:1.7;fill:none;stroke-linejoin:round}
+.replay .ax{stroke:var(--line2)}
+.replay .gr{stroke:var(--line)}
+.replay .tk{fill:var(--dim2);font-size:var(--replay-text)}
+.replay .pxline{stroke:var(--fg);stroke-width:1.7;fill:none;stroke-linejoin:round}
 /* Session boundary. Faint on purpose: it restores the day breaks that an
    ordinal axis collapses, without competing with the price line. */
-.sess{stroke:var(--line);stroke-width:1;stroke-dasharray:2 5}
-.edge{stroke:var(--kicker);stroke-width:1;stroke-dasharray:3 3;opacity:.85}
-.edgelab{fill:var(--kicker);font-size:var(--t0);letter-spacing:var(--tr-caps);
-  text-transform:uppercase;font-family:var(--mono)}
-.fill{fill:var(--fg);stroke:var(--bg2);stroke-width:1.4}
+.replay .sess{stroke:var(--line);stroke-dasharray:2 5}
+.replay .edge{stroke:var(--mark);stroke-dasharray:3 3;opacity:.85}
+.replay .edgelab{fill:var(--mark);font-size:var(--replay-label)}
+.replay .fill{fill:var(--fg);stroke:var(--bg2);stroke-width:1.4}
 /* One standard deviation of expected move: a faint fill for the region and two
    thin edges so it reads as a RANGE rather than a wash. Never as firm as the
    price line, because it is a level the market was pricing rather than one
    anything traded at, and equal weight would claim equal standing. */
-.emband{fill:var(--accent2);opacity:.17}
-.emedge{fill:none;stroke:var(--accent);stroke-width:1;opacity:.5;stroke-dasharray:4 4}
-.cross{stroke:var(--dim);stroke-width:1;opacity:.5}
+.replay .emband{fill:var(--emoveband);opacity:.17}
+.replay .emedge{fill:none;stroke:var(--emove);opacity:.5;stroke-dasharray:4 4}
+.replay .cross{stroke:var(--dim);opacity:.5}
 /* WRAPS, like `.setrow`: three buttons, the scrubber, the speed, two checkboxes
-   and a readout of about 270px need some 730px, so as one unbreakable row they
-   ran past the card at every width up to 920px (456px past a phone's). Where one
-   row fits, nothing moves; where it does not, the controls flow onto further
-   lines. */
+   and a readout of about 270px need some 730px, more than the card has at any
+   window up to 920px. Where one row fits, nothing moves; where it does not, the
+   controls flow onto further lines. */
 .rctl{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s5);margin-top:var(--s3);padding:0 var(--s0)}
-.rbtn{font:inherit;font-size:var(--t1);font-weight:var(--w-label);padding:var(--s2) var(--s4);
-  border-radius:var(--r2);cursor:pointer;white-space:nowrap;
-  background:var(--panel2);color:var(--fg);border:1px solid var(--line2)}
-.rbtn:hover{border-color:var(--accent)}
-/* Wide enough for either label: "❚❚ pause" is 6em at this size and "▶ play" 5.2,
-   so sized by its label the button grew as playback started and, on a wrapped
-   row, pushed the scrubber onto a line of its own. */
-.rbtn[data-rplay]{min-width:6.5em}
+.btn.rbtn{font-size:var(--t1);padding:var(--s2) var(--s4);white-space:nowrap;color:var(--fg)}
+.btn.rbtn:hover:not(:disabled){border-color:var(--accent)}
+/* Both labels in one cell, the one not showing hidden rather than gone, so the
+   button is as wide as the wider in any font: sized by its label it would grow
+   as playback starts and, on a wrapped row, push the scrubber onto a line of its
+   own. */
+.btn.rbtn.rplay{display:inline-grid}
+.rplay>span{grid-area:1/1}
+.rplay.playing>span:first-child,.rplay:not(.playing)>span:last-child{visibility:hidden}
 .rscrub{flex:1;accent-color:var(--accent);cursor:pointer;min-width:80px}
-/* width and flex are explicit because the page has a global `select{width:100%}`
-   for the month picker, which as a flex item claimed the whole control row and
-   squeezed the scrubber to a stub. */
-.rspeed{font:inherit;font-size:var(--t1);padding:var(--s1) var(--s2);border-radius:var(--r2);
-  width:auto;flex:0 0 auto;
-  background:var(--panel2);color:var(--fg);border:1px solid var(--line2);cursor:pointer}
+/* The scrubber takes the row's spare room, so the speed never gives up its own. */
+.rspeed{font-size:var(--t1);padding:var(--s1) var(--s2);flex:0 0 auto;
+  background:var(--panel2);cursor:pointer}
 /* The readout ends the row, and a wrapped one stays at the right (`margin-left:
    auto` takes only space the scrubber has not grown into). Its width is RESERVED,
-   not taken from its text: sized by the text, the bar being shown decided where the
-   row broke, so during playback the row flipped between one line and two and the
-   event strip below jumped 28px. 30em holds every bar of every replay on the real
-   journal (the widest reads 25.1em) with room for a four-digit price; on a card
-   narrower than that it takes the card's width and may wrap, and the phone rule
-   below reserves its second line. */
-.rread{font-size:var(--t1);color:var(--dim);flex:0 0 30em;max-width:100%;margin-left:auto;
-  line-height:1.5;text-align:right;font-family:var(--fig);font-variant-numeric:tabular-nums}
-/* Where the card is narrower than 30em (below about 418px of window), the text
+   not taken from its text: sized by the text, the bar being shown would decide
+   where the row breaks, so during playback the row would flip between one line
+   and two and the event strip below would jump. `--w-readout` holds every bar of
+   every replay on the real journal; on a card narrower than that it takes the
+   card's width and may wrap, and the phone rule below reserves its second line. */
+.rread{font-size:var(--t1);color:var(--dim);flex:0 0 var(--w-readout);max-width:100%;margin-left:auto;
+  line-height:1.5;text-align:right}
+/* Where the card is narrower than the readout (below about 418px of window), the text
    takes one line or two depending on the bar, so two are reserved. */
 @media(max-width:420px){.rread{min-height:3em}}
 .rauto{font-size:var(--t1);color:var(--dim2);white-space:nowrap;cursor:pointer;
   display:flex;align-items:center;gap:var(--s1)}
 .rkey{font-size:var(--t0);color:var(--dim);margin-top:var(--s3);display:flex;
-  flex-wrap:wrap;gap:var(--s0);align-items:baseline}.lg{font-weight:var(--w-fig);margin-right:var(--s1)}
-.lg.put{color:var(--put)} .lg.call{color:var(--call)}
-.lg.px{color:var(--fg)} .lg.dl{color:var(--dim)}
+  flex-wrap:wrap;gap:var(--s0);align-items:baseline}
+/* A legend's key is drawn by its series' own rules; this places it beside its
+   label. */
+.lkey{width:18px;height:8px;margin-right:var(--s1);align-self:center;overflow:visible}
 /* Event annotation cards. One per DECISION, laid out along the timeline below
    the chart. They reveal as the replay reaches them rather than all at once:
    seeing the buyback card while scrubbing the day you opened would tell you the
@@ -1603,121 +1501,57 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
 .fx{background:none;border:0;color:var(--dim);cursor:pointer;font-size:var(--t5);
   line-height:1;padding:0 var(--s0)}
 .fx:hover{color:var(--fg)}
-.fw{font-size:var(--t0);color:var(--dim2);margin-top:var(--s0);margin-bottom:var(--s3)}
+.fw{margin-top:var(--s0);margin-bottom:var(--s3)}
 /* Label left, figure right: the reader scans the right column for the numbers,
-   which is why they are monospace and the labels are not. */
+   which is why they wear the figure face. */
 .fr{display:flex;justify-content:space-between;align-items:baseline;gap:var(--s6);
   padding:var(--s1) 0;font-size:var(--t1)}
-.fk{color:var(--dim);text-transform:uppercase;letter-spacing:var(--tr-caps);font-size:var(--t0)}
-.fv{color:var(--fg);font-family:var(--fig);font-variant-numeric:tabular-nums}
+.fk{color:var(--dim);font-size:var(--t0)}
+.fv{color:var(--fg)}
 .fa{color:var(--dim2)}
 .evh{display:flex;align-items:baseline;gap:var(--s2);flex-wrap:wrap}
-.evk{font-size:var(--t0);letter-spacing:var(--tr-caps);text-transform:uppercase;font-weight:var(--w-fig);
-  padding:var(--s0) var(--s2);border-radius:var(--r1);font-family:var(--mono)}
+.evk{font-size:var(--t0);font-weight:var(--w-fig);
+  padding:var(--s0) var(--s2);border-radius:var(--r1)}
 .evk.open{background:var(--callwash);color:var(--call)}
 .evk.close{background:var(--putwash);color:var(--put)}
 /* A roll is neither: it closes and opens in one act, and colouring it as either
    half would misreport which. Neutral, and the only kind that gets its own hue. */
-.evk.roll{background:var(--rollwash);color:var(--accent)}
+.evk.roll{background:var(--rollwash);color:var(--roll)}
 .evt{font-size:var(--t1);font-weight:var(--w-label)}
-.evw{font-size:var(--t0);color:var(--dim2)}
 .evl{font-size:var(--t0);color:var(--dim);margin-top:var(--s1);line-height:1.5}
-.evm{font-size:var(--t0);color:var(--dim2);margin-top:var(--s1);line-height:1.5}
-.lg.em{color:var(--accent)}
+.evm{margin-top:var(--s1)}
+/* The cards set their captions on the body's line. */
+.evc .cap,.fcard .cap{line-height:1.5}
 /* Two independent readings of one line: HUE says put or call, DASH says short or
    long. Deliberately not the pos/neg palette -- green/red means signed money
    everywhere else on this page, so these are a cooler green and a warmer rose
    that read as categories rather than as profit. */
-.sk{stroke-width:1.6}
-.sk.put{stroke:var(--put)}
-.sk.call{stroke:var(--call)}
-.sk.long{stroke-dasharray:5 4}
-.sklab{font-size:var(--t0);font-family:var(--mono)}
-.sklab.put{fill:var(--put)}
-.sklab.call{fill:var(--call)}
+.replay .sk{stroke-width:1.6}
+.replay .sk.put{stroke:var(--put)}
+.replay .sk.call{stroke:var(--call)}
+.replay .sk.long{stroke-dasharray:5 4}
+.replay .sklab{font-size:var(--replay-label)}
+.replay .sklab.put{fill:var(--put)}
+.replay .sklab.call{fill:var(--call)}
 /* Effective delta: dotted and dim, on its own right-hand scale. A derived
    sensitivity, not something that traded, so it must not read as firmly as the
    price line. */
-.dline{fill:none;stroke:var(--dim);stroke-width:1.1;stroke-dasharray:1.5 3}
+.replay .dline{fill:none;stroke:var(--dim);stroke-width:1.1;stroke-dasharray:1.5 3}
 /* A holding period only one bar long. A polyline of one point draws nothing, and
    a position held for a single bar is not nothing -- so it gets a dot. */
-.ddot{fill:var(--dim);stroke:none}
-.dax{fill:var(--dim2)}
-.zero{stroke:var(--line2);stroke-width:1;stroke-dasharray:2 4;opacity:.7}
-.linkish{background:none;border:none;color:var(--dim);cursor:pointer;
-  font:inherit;font-size:var(--t1);text-decoration:underline;padding:0}
+.replay .ddot{fill:var(--dim);stroke:none}
+.replay .zero{stroke:var(--line2);stroke-dasharray:2 4;opacity:.7}
+.linkish{font:inherit;font-size:var(--t1);color:var(--dim);text-decoration:underline;padding:0}
 .linkish:hover{color:var(--fg)}
-/* The day's figure is in the cell twice (page.html `calendar`): the amount, and
-   `compact` for a cell too narrow for it. WHICH one shows is a question about the
-   CELL, not about the window, and asking the window got it wrong in between: from
-   761px the rail is back while the window is still narrow, so a day is 78px, and
-   `overflow-wrap:anywhere` then broke the amount inside its digits: "−€1,729.42"
-   printed as "−", "€1,729.4", "2", which reads as a different number. The wrap rule
-   is gone and each day that carries a figure is its own container instead, so one
-   query decides it at every window width: 72px is the room the widest four-digit
-   amount needs at --t3, and below that the compact form shows. Only the days with a
-   figure, because the Market strip reuses .cal/.day to hold event titles, which
-   size their cells themselves. The compact form is at most five glyphs, about
-   2.9em, so sizing it at 34% of the day's own width (`cqi`) keeps it inside the
-   cell on the narrowest phone while `--t1` caps it everywhere else.
-
-   ABOVE 72px THE AMOUNT ITSELF DECIDES, because one width cannot: 72px is the
-   four-digit room, and a larger amount needs more ("€12,345.67" 73px,
-   "−€123,456.78" 88, "−€9,999,999.99" 99), so from 665 to 1030px those wrapped
-   after the minus or ran past the cell. The figure is one line tall and clips
-   below it, and the amount is a flex item that WRAPS OFF that line when it does
-   not fit. The compact form is ordered first with no width of its own: while the
-   amount fits, the amount takes all the spare room (a grow factor that leaves the
-   compact form a zero-width box) and the compact form is invisible; once the
-   amount wraps away, the compact form is alone on the line and takes it. So the
-   switch happens exactly where the amount stops fitting, for any size, currency
-   or font, and nothing is measured in script. The one line is `1.5em` against a
-   line height of 1.5 set here, not `1lh`: Safari before 16.4 and Firefox before
-   120 drop `lh`, and without the height both lines show at once. */
-.cal>.day:has(>.dpl){container-type:inline-size}
-.day .dpl{font-family:var(--fig);font-variant-numeric:tabular-nums;
-  font-weight:var(--w-label);font-size:var(--t3);
-  display:flex;flex-wrap:wrap;white-space:nowrap;line-height:1.5;height:1.5em;
-  overflow:hidden}
-.day .dplw{flex:1e6 0 auto}
-.day .dpln{order:-1;flex:1 0 0;min-width:0;overflow:hidden}
-/* Block again below 72px, where the compact form always shows, so it sits on the
-   figure's baseline at its smaller size exactly as it did before the flex line. */
-@container (max-width:72px){
-  .day .dpl{display:block}
-  .day .dplw{display:none}
-  .day .dpln{font-size:min(var(--t1),34cqi)}}
-/* WITHOUT CONTAINER QUERIES OR :has() (Safari and iOS before 16, Firefox before
-   121 for :has) the rule above never applies. The wrap-off switch still does, so
-   the compact form shows wherever the amount does not fit, but at the figure's
-   13px, which a phone's cell cannot hold. Sized to the viewport instead: a day's
-   figure is at least 2.36% of the window wide from 320px up (23px at 320), and
-   the widest compact form is 3.04em, so 2.3vw fits it everywhere and reaches
-   --t1 from 478px. At that size its own line is shorter than the figure's box, so
-   it is stretched to the box, or the amount on the clipped second line would show
-   beneath it. The days are not containers there either, so a `1fr` track would
-   not shrink below its widest amount and a large one widened the grid past its
-   card from 761px: the zero minimum the phone rule gives them, at every width.
-   A browser with both features skips this block. */
-@supports not ((container-type:inline-size) and selector(:has(*))){
-  .cal{grid-template-columns:repeat(7,minmax(0,1fr))}
-  .cal>.day{min-width:0}
-  .day .dpln{font-size:min(var(--t1),2.3vw);min-height:100%}}
-@media(max-width:700px){
-  .cal{gap:var(--s1)}
-  .cal>.day{padding:var(--s1)}
-  .day .top{flex-wrap:wrap}}
-.day.g .dct,.day.r .dct{color:var(--onfill)}
 
 /* ---- legs / strategy ---- */
 /* The Trades list: one row per position, its card in a drawer beneath it, the
-   Watchlist's shape. A row stays on one line so each column reads straight down. */
+   Watchlist's shape. A row stays on one line so each column reads straight down,
+   and a hovered open row takes the hover ground. */
 .tlist{margin-top:var(--s5)}
 .tlist td{white-space:nowrap}
-.tlist tbody tr.rk:hover{background:var(--bg2)}
-.tlist tbody tr.on{background:linear-gradient(160deg,var(--seg1),var(--seg2))}
-.tlist tbody tr.tdrawer>td{white-space:normal;padding:0 var(--s5) var(--s6);
-  background:var(--bg2);border-bottom:1px solid var(--line)}
+.tlist tbody tr.lrow.open:hover{background:var(--bg2)}
+.tlist tbody tr.ldrawer>td{white-space:normal;padding:0 var(--s5) var(--s6)}
 /* On a phone a row is the position, its strategy and its two figures, which is
    what fits 390px: status, dates and time held go (the switch above sorts open
    from closed, and the card the row opens dates every event), and "no price yet"
@@ -1728,20 +1562,22 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
   .tlist td:last-child{white-space:normal}}
 .tbar{display:flex;justify-content:flex-end;padding-top:var(--s5)}
 .grp{margin-top:var(--s5);border:1px solid var(--line);border-radius:var(--r2);overflow:hidden}
+/* A row that heads or totals a group of a table's rows, edged as the group box is. */
+tr.trgrp{border:1px solid var(--line)}
 .grp .gh{display:flex;justify-content:space-between;align-items:center;gap:var(--s5);
   padding:var(--s3) var(--s5);background:var(--panel2);font-size:var(--t2);
   border-bottom:1px solid var(--line)}
-.grp .gh .gl{font-family:var(--mono);color:var(--kicker)}
-.leg{display:grid;grid-template-columns:52px 1fr auto auto auto;gap:var(--s5);
+.grp .gh .gl{color:var(--label)}
+/* One track list for both callers. The calendar drill-down wedges a strategy
+   label in after the contract (legRow's `extra`), so there is a track for it, and
+   the Trades card passes none, so its figures take that track and the last one
+   stays empty. The space between cells is each cell's own margin rather than the
+   grid's gap, so an empty track adds none: a gap would sit beside it on every
+   Trades row. */
+.leg{display:grid;grid-template-columns:52px 1fr auto auto auto auto;
   align-items:center;padding:var(--s3) var(--s5);font-size:var(--t3);
   border-bottom:1px solid var(--hairline)}
-/* The calendar drill-down wedges a strategy label in as a SIXTH child (legRow's
-   `extra`), and a sixth child in a five-column grid wraps: the proceeds figure
-   dropped to a second row and left-aligned under the 52px action column, so the
-   money no longer sat beside the price it belonged to. The variant declares its
-   own column count rather than the base grid carrying an always-empty sixth
-   track, which would add a stray 12px gap to every Trades row. */
-.leg.ctx{grid-template-columns:52px 1fr auto auto auto auto}
+.leg>*+*{margin-left:var(--s5)}
 .leg:last-child{border-bottom:0}
 /* The contract's cells. `flex-wrap` because the contract track is the grid's
    `1fr`, the one that gives way first on a narrow window, and chips that wrap
@@ -1757,53 +1593,34 @@ td.n,th.n{text-align:right;font-family:var(--fig);font-variant-numeric:tabular-n
    told apart by P and C at any acuity, so the colour is a second signal, never
    the only one -- this page's rule for every categorical pair. */
 .kchip.put{color:var(--put)} .kchip.call{color:var(--call)}
-.act{font-family:var(--mono);font-size:var(--t1);font-weight:var(--w-fig);text-align:center;
-  padding:var(--s1) 0;border-radius:var(--r1);background:var(--seg2);border:1px solid var(--line2);
-  color:var(--kicker)}
-/* The Positions side cell wants the buy/sell HUE without the chip's box, and
-   the only buy/sell rules were compound (.act.buy / .act.sell) -- so a bare
-   <td class="sell"> matched nothing and Long/Short both rendered default white,
-   silently losing the colour coding the markup was asking for. Scoped to .side
-   rather than defining bare .buy/.sell, which would leak onto anything. */
+.act{font-size:var(--t1);font-weight:var(--w-fig);text-align:center;
+  padding:var(--s1) 0;border-radius:var(--r1);background:var(--actbg);border:1px solid var(--line2);
+  color:var(--actfg)}
+/* A side word (Holdings' side cell, a leg on a replay's event card) takes the
+   buy/sell hue without the chip's box. Scoped to .side rather than defining bare
+   .buy/.sell, which would leak onto anything. */
 .side.buy{color:var(--buy)}
 .side.sell{color:var(--sell)}
 .act.buy{color:var(--buy);border-color:var(--okedge);background:var(--buybg)}
 .act.sell{color:var(--sell);border-color:var(--badedge);background:var(--sellbg)}
 
 /* ---- chart ---- */
-/* NO `height`, and no fixed `width`. Both were set (`width:100%;height:230px`),
-   which combined with `preserveAspectRatio="none"` stretched the 1000x230 viewBox
-   to the card's ~1400px and made every glyph 40% wider than tall -- the blur.
-   `width:100%` with `height:auto` lets the viewBox's own ratio decide, so the
-   scale is uniform at any card width and the type stays the shape it was drawn.
-   `max-width` in viewBox units keeps it from scaling ABOVE 1:1 on a very wide
-   window, where a 230-unit-tall chart would otherwise grow into a banner. */
-.chart{display:block;width:100%;height:auto;max-width:1400px;margin:0 auto}
-.chart .grid{stroke:var(--gridline);stroke-width:1}
-/* 13px IN VIEWBOX UNITS, not on screen. Uniform scaling means the whole chart
-   shrinks to fit the card, so the type shrinks with it: at 10px the labels
-   rendered 7.9px on an 1100px card, which is smaller than anything else on the
-   page. 13px lands at 10.2-13px across the widths this card actually gets, which
-   is the range the rest of the small text occupies.
-   This is the trade uniform scaling asks for -- it was free before only because
-   `preserveAspectRatio="none"` was stretching the glyphs instead. */
-.chart .axis{fill:var(--dim2);font-size:var(--t3);font-family:var(--fig);
-  font-variant-numeric:tabular-nums}
-/* `.chart .zero` and `.chart .zerolab` lived here: a dashed rule at break-even
-   with an uppercase caption. Removed with the markup that drew them rather than
-   left behind -- `test_every_rule_in_the_stylesheet_is_reachable_from_the_page`
-   caught `zerolab` the moment the element went, which is the check that keeps
-   this file from accumulating rules for elements that no longer exist. The `.zero`
-   rule further up is a DIFFERENT element (the replay panel's delta baseline) and
-   stays. */
-/* The performance series. These were SVG presentation attributes carrying
-   literal hexes -- `stroke="#e0a877"` for the line, and a `stroke="#0a0806"`
-   halo on each dot that was Leather's own background, so on Admiralty the dots
-   were ringed in a brown the page no longer contains. An attribute is also
-   invisible to this file, which is why the whole chart sat out the theme swap.
-   `--chartline` is its own name rather than reusing --accent: the rising line
-   wants to read as the journal's own brass/gilt regardless of what the accent
-   is doing on tabs, and on Admiralty those are deliberately different hues. */
+/* No `height`, and no fixed `width`: `height:auto` lets the viewBox's own ratio
+   decide, so the scale is uniform at any card width and the type stays the shape
+   it was drawn. The SVG's own `width`, which lineFrame writes from its viewBox,
+   keeps it from scaling ABOVE 1:1 on a very wide window, where a 230-unit-tall
+   chart would otherwise grow into a banner, and `max-width` lets a narrower card
+   shrink it. */
+.chart{display:block;max-width:100%;height:auto;margin:0 auto}
+.chart .grid{stroke:var(--gridline)}
+/* `--chart-text` is in viewBox units, not on screen. Uniform scaling shrinks the
+   whole chart to fit the card, type included, so 13 lands at 10.2 to 13px across
+   the widths this card gets, the range the rest of the small text occupies. */
+.chart .axis{fill:var(--dim2);font-size:var(--chart-text)}
+/* The performance series, coloured here rather than by presentation attributes,
+   which cannot hold a `var()`. `--chartline` is its own name rather than --accent:
+   the rising line reads as the journal's own colour whatever the accent is doing
+   on the rail, and on Admiralty those are deliberately different hues. */
 .cline{stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .cline.pos{stroke:var(--chartline)}
 .cline.neg{stroke:var(--bad)}
@@ -1816,47 +1633,42 @@ stop.gneg{stop-color:var(--bad)}
 .cdot.pos{fill:var(--chartline)}
 .cdot.neg{fill:var(--bad)}
 
-/* The message banner. Was three inline `style.background`/`style.color` pairs
-   set from a literal table in `note()`, which no theme could repaint and no rule
-   could override -- inline styles win. Now a class per kind. */
+/* The message banner: a class per kind, so a theme can repaint it. */
 /* `opacity` carries the dismissal, not `display`: a success banner fades out
-   after NOTE_MS rather than blinking away, and fading is what tells a reader who
-   glanced up that the message LEFT rather than that they imagined it. `display`
-   still does the showing, so the element takes no layout space when idle and the
-   panels below do not shift. Only the fade is transitioned. */
-#msg{margin-top:var(--s6);padding:var(--s4) var(--s6);border-radius:var(--r2);font-size:var(--t3);
-  display:none;border:1px solid var(--msgline);opacity:1;
-  transition:opacity .45s ease}
-#msg.show{display:block}
-/* The fade-out state. It must keep `display:block` -- dropping `.show` instead
-   would set `display:none` in the same frame and the transition would never run,
-   which is exactly what the first attempt did. `.fading` is removed with `.show`
-   once the fade has finished. */
-#msg.show.fading{opacity:0}
-@media (prefers-reduced-motion:reduce){#msg{transition:none}}
-#msg.ok{background:var(--okfill2);color:var(--ok)}
-#msg.warn{background:var(--warnfill);color:var(--warnfg)}
-#msg.bad{background:var(--badfill2);color:var(--badlit)}
-/* APPARATUS, not body copy. These paragraphs explain how a figure was counted --
-   which unit the win rate used, why a round-trip total disagrees with a decision
-   count -- and they are the most valuable prose on the page. They also looked
-   like the page had spilled, and the cause was measure, not content: set full
-   bleed in a 1480px column they ran to roughly 200 characters a line, against the
-   45-75 a reader tracks comfortably. At that width the eye loses the line it is
-   returning to, so the text reads as something dumped rather than something
-   written, however good it is.
+   rather than blinking away, and fading is what tells a reader who glanced up
+   that the message LEFT rather than that they imagined it. `display` still does
+   the showing, so the element takes no layout space when idle and the panels
+   below do not shift. The fade is an animation, below. */
+/* Styled through its wrapper, because the note's own class is its kind and
+   `note()` writes it whole. */
+.msgbar>div{margin-top:var(--s6);padding:var(--s4) var(--s6);border-radius:var(--r2);font-size:var(--t3);
+  display:none;border:1px solid var(--msgline)}
+/* A note shows while it has a kind. A success fades out six seconds after it
+   lands, and app.js's `animationend` action takes its kind away when the fade
+   ends, so it leaves the layout instead of holding an invisible band above the
+   panels. Reduced motion keeps the six seconds and drops the fade, so the end
+   still arrives. */
+.msgbar>.ok,.msgbar>.warn,.msgbar>.bad{display:block}
+.msgbar>.ok{animation:msgfade .45s ease 6s forwards}
+@keyframes msgfade{to{opacity:0}}
+/* APPARATUS, not body copy. These paragraphs explain how a figure was counted
+   (which unit the win rate used, why a round-trip total disagrees with a decision
+   count), and they are the most valuable prose on the page. Set full bleed in a
+   1480px column they would run to roughly 200 characters a line, against the 45
+   to 75 a reader tracks comfortably; at that width the eye loses the line it is
+   returning to, and the text reads as something dumped rather than written.
 
    `max-width` in `ch` because the constraint is a character count and `ch` is the
    unit that survives a font-size change. The left rule and the indent say the
    same thing structurally: this is a note ABOUT the panel, not another row of it.
-   Nothing is hidden behind a hover -- the tooltip is right for a caveat on one
+   Nothing is hidden behind a hover: the tooltip is right for a caveat on one
    figure, and wrong for a reconciliation the reader is owed on sight. */
-.note{margin-top:var(--s5);font-size:var(--t2);color:var(--dim2);line-height:1.6;
-  max-width:78ch;padding-left:var(--s5);border-left:2px solid var(--line)}
-/* The footer is a `.note` by class and a single line of chrome by role: the
-   journal's path and "loopback only", which is neither apparatus nor prose and
-   should not wear a rule. */
-#foot{max-width:none;padding-left:0;border-left:0}
+.note{max-width:78ch;padding-left:var(--s5);border-left:2px solid var(--line)}
+/* The note's type, which the footer shares: the journal's version and path, a
+   single line of chrome rather than apparatus, so it takes no measure or rule. */
+.note,.foot{margin-top:var(--s5);font-size:var(--t2);color:var(--dim2);line-height:1.6}
+/* The path in the footer is one word, so it breaks anywhere rather than widen the page. */
+.foot{overflow-wrap:anywhere}
 
 /* ------------------------------------------------ the journal layer */
 /* The write-up on a lifecycle card. Set apart from the figures above it by a rule
@@ -1870,13 +1682,9 @@ stop.gneg{stop-color:var(--bad)}
    size of the buttons beside it. */
 .jtap{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap;font-size:var(--t2)}
 .jtap .seg{flex-wrap:wrap}
-.jtap .seg button{font-size:var(--t2);padding:var(--s2) var(--s4)}
-.pill.ok{background:var(--okfill2);color:var(--ok);border-color:var(--okfill2)}
-.pill.dim{color:var(--dim2)}
-.jbtn{font:inherit;font-size:var(--t2);padding:var(--s3) var(--s5);border-radius:var(--r2);
-  color:var(--fg);background:var(--panel2);border:1px solid var(--line2);
-  cursor:pointer;white-space:nowrap}
-.jbtn:hover{border-color:var(--dim2)}
+.jtap .seg button{font-size:var(--t2);--segy:var(--s2);--segx:var(--s4)}
+.pill.dim2{color:var(--dim2)}
+.btn.jbtn{font-weight:var(--w-body);padding:var(--s3) var(--s5);color:var(--fg);white-space:nowrap}
 .jbtns{display:flex;gap:var(--s4);flex-wrap:wrap}
 /* The 0DTE feed's standing, above the two readings it vouches for. */
 .zstat{margin-top:var(--s5)}
@@ -1890,14 +1698,12 @@ stop.gneg{stop-color:var(--bad)}
    against rather than a result. The gap is a wash, not a signed fill: its sign is
    already on the Market result tile, and colouring it would make a deposit month
    flash like a loss. */
-.pgap{fill:var(--chartline);fill-opacity:.12;stroke:none}
+.pgap{fill:var(--chartline);fill-opacity:.12}
 .pnav{stroke:var(--chartline);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .pput{stroke:var(--dim);stroke-width:1.5;stroke-dasharray:5 4;stroke-linejoin:round}
 .plegend{display:flex;gap:var(--s6);justify-content:flex-end;margin-top:var(--s3);
   font-size:var(--t1);color:var(--dim)}
-.plegend span{display:inline-flex;align-items:center;gap:var(--s2)}
-.pkey{display:inline-block;width:18px;height:0;border-top:2px solid var(--chartline)}
-.pkey.put{border-top:1.5px dashed var(--dim)}
+.plegend span{display:inline-flex;align-items:center;gap:var(--s0)}
 .pmon td{white-space:nowrap;font-variant-numeric:tabular-nums}
 .abar{display:block;width:100%;height:var(--s3)}
 .abtrack{fill:var(--bg2)}
@@ -1905,141 +1711,123 @@ stop.gneg{stop-color:var(--bad)}
 .abfill.neg{fill:var(--bad)}
 /* The roll-link picker: one sentence, a select and a button, under the row. */
 .lform{display:flex;align-items:center;gap:var(--s4);flex-wrap:wrap;margin-top:var(--s5)}
-.lform select{width:auto;max-width:100%}
-.lunlink{font:inherit;color:var(--dim2);background:none;border:0;padding:0;
-  margin-left:var(--s3);cursor:pointer}
+.lform select{max-width:100%}
+.lunlink{font:inherit;color:var(--dim2);padding:0;margin-left:var(--s3)}
 .lunlink:hover{color:var(--fg)}
 .jsave{font:inherit;font-size:var(--t2);font-weight:var(--w-label);padding:var(--s3) var(--s7);
   border-radius:var(--r2);color:var(--fg);background:var(--okfill2);
-  border:1px solid var(--ok);cursor:pointer}
-.jsave.busy,.jsave:disabled{opacity:.55;cursor:default}
+  border:1px solid var(--ok);cursor:pointer;--off:.55;--offcur:default}
 /* Two columns where the width allows, because entry and close are two moments
    and reading them side by side is the point: the plan on the left, whether it
    was followed on the right. One column below 900px, where side-by-side would
    make both unreadably narrow. */
 .jform{display:grid;grid-template-columns:1fr 1fr;gap:var(--s6);margin-top:var(--s6)}
 @media (max-width:900px){.jform{grid-template-columns:1fr}}
-.jsec{padding:var(--s6);border-radius:var(--r2);background:var(--bg2);
-  border:1px solid var(--line)}
-.jsec h3{margin:0;font-size:var(--t3)}
-.jsub{font-size:var(--t0);color:var(--dim2);line-height:1.45;margin:var(--s1) 0 var(--s4)}
+.jsec{padding:var(--s6)}
+div.jsec h3{margin:0;font-size:var(--t3)}
+.jsub{margin:var(--s1) 0 var(--s4)}
 .jf{display:block;margin-top:var(--s4)}
 .jl{display:block;font-size:var(--t1);color:var(--dim);margin-bottom:var(--s1)}
-.jh{display:block;font-size:var(--t0);color:var(--dim2);line-height:1.45;margin-top:var(--s1)}
-/* `font-family:inherit` for the same reason `.wed textarea` needs it: a plan is
-   prose, and a textarea defaults to monospace. */
-.jf textarea,.jf select{font:inherit;font-size:var(--t2);padding:var(--s3) var(--s4);width:100%;
-  box-sizing:border-box;border-radius:var(--r2);color:var(--fg);background:var(--panel2);
-  border:1px solid var(--line2)}
-.jf textarea{font-family:inherit;resize:vertical;min-height:44px}
+.jh{display:block;margin-top:var(--s1)}
+.jf .field{width:100%}
+/* A plan is prose, so it grows downward and keeps the page's face, which
+   `.field`'s `font:inherit` gives it where a textarea would default to monospace. */
+.jf textarea{resize:vertical;min-height:44px}
 /* A SIBLING of the grid, not a cell in it, so Save sits under the whole form
-   rather than under one half of it -- one button writes both sections. It was a
-   grid item spanning both columns first; outside the grid it needs no span, and
-   `.jform`'s job stays "two moments side by side" rather than "two moments and a
-   button". */
+   rather than under one half of it: one button writes both sections, and
+   `.jform`'s job stays "two moments side by side". */
 .jact{display:flex;align-items:center;gap:var(--s5);flex-wrap:wrap;margin-top:var(--s5)}
 
 /* The dev-mode marker in the footer. Amber (the warn pair, not the error one):
    dev mode is a state to be aware of, not a fault. Deliberately conspicuous, so a
    screenshot taken in dev mode is obviously in dev mode. Themed through the same
    tokens as every other surface, so it survives a palette switch. */
-.devtag{color:var(--warnfg);background:var(--warnfill);border-radius:var(--r1);
+.devtag{border-radius:var(--r1);
   padding:var(--s0) var(--s3);font-weight:var(--w-label);font-style:normal}
 
 /* ---- the 0DTE calculator ----
-   A WORKING SURFACE rather than a report, and the layout says so: two typed
-   readings at the top, two scratch pads under them, and the strike ladder
-   filling the rest. Nothing here is a figure the journal stated.
+   A WORKING SURFACE rather than a report, and the layout says so: the day's
+   releases and two typed readings at the top, two scratch pads under them, and
+   the strike ladder filling the rest. Nothing in the calculator is a figure the
+   journal stated.
 
-   Every colour is a name that already existed. The call/put pair is the one
-   this tab leans on -- `--call`/`--put` for the text and `--callwash`/
-   `--putwash` for the grounds -- because green-above / rose-below is what a
-   reader of an option chain already has in their eye, and it is deliberately
-   NOT `--ok`/`--bad`, which mean signed money everywhere else on this page. */
-.zcalc .zk{font-size:var(--t1);letter-spacing:var(--tr-caps);text-transform:uppercase;
-  color:var(--kicker);font-weight:var(--w-label)}
+   The call/put pair is the one this tab leans on (`--call`/`--put` for the text
+   and `--callwash`/`--putwash` for the grounds), because green above and rose
+   below is what a reader of an option chain already has in their eye, and it is
+   deliberately NOT `--ok`/`--bad`, which mean signed money everywhere else on
+   this page. */
+.zcalc .zk{font-size:var(--t1);
+  color:var(--label);font-weight:var(--w-label)}
 /* The day's releases, above the readings: a print at 08:30 is the reason a
    quiet tape becomes a 2% day, so it is the first thing read here. */
 .zevents{display:flex;gap:var(--s3);flex-wrap:wrap;margin:0 0 var(--s6)}
-.zevent{display:inline-flex;align-items:center;gap:var(--s3);font-size:var(--t2);
-  padding:var(--s2) var(--s5);border-radius:var(--rpill);background:var(--panel2);
-  border:1px solid var(--line)}
 /* ---- the two readings ----
    Side by side because they are read together: the close sets the rails and the
    VIX sets their width, and neither is interpretable alone. One column below
    760px, where two would make both fields too narrow for a six-figure level. */
 .zfeed{display:grid;grid-template-columns:1fr 1fr;gap:var(--s6)}
 @media (max-width:760px){.zfeed{grid-template-columns:1fr}}
-.zfield{padding:var(--s5) var(--s6);border-radius:var(--r2);background:var(--bg2);
-  border:1px solid var(--line)}
+.zfield{padding:var(--s5) var(--s6)}
 /* Larger than any other input on the page, on purpose: these two numbers are
    what every figure below is derived from, and they are typed against a moving
-   tape rather than filled in once. `box-sizing` because `.tin` is padded and a
-   percentage width would otherwise overflow the panel. */
-.zin{width:100%;box-sizing:border-box;margin-top:var(--s3);font-size:var(--t5);
+   tape rather than filled in once. The figure face is stated here because
+   `input.tin`'s `font:inherit` outranks the `.fig` class. */
+.tin.zin{width:100%;margin-top:var(--s3);font-size:var(--t5);
   font-family:var(--fig);font-variant-numeric:tabular-nums}
 .zin::placeholder{color:var(--dim2);font-size:var(--t3)}
-.zfield .wcap{margin-top:var(--s3)}
+.zfield .cap{margin-top:var(--s3)}
 /* "use it" -- the way back to the feed's reading, inline in the provenance line
    rather than a button of its own: it is a footnote to a sentence about where
    the number came from, and it only exists while a typed one is standing. */
-.zlink{font:inherit;font-size:var(--t0);color:var(--accentlit1);background:none;
-  border:0;padding:0 0 0 var(--s1);cursor:pointer;text-decoration:underline}
+.zlink{font:inherit;font-size:var(--t0);color:var(--link);padding:0 0 0 var(--s1);text-decoration:underline}
 .zlink:hover{color:var(--fg)}
 /* The expected move: one line carrying the figure, with the reasoning behind its
-   `i`. A flex row rather than a paragraph because that is what it now is -- a
-   label, two readings and a hover -- and because the parts must stay on one
-   baseline as the numbers change width. */
+   `i`. A flex row rather than a paragraph because that is what it is (a label,
+   two readings and a hover), and because the parts must stay on one baseline as
+   the numbers change width. */
 .zmove{display:flex;align-items:baseline;gap:var(--s3);flex-wrap:wrap;margin-top:var(--s6);
   font-size:var(--t3);color:var(--dim)}
 /* The two figures. Its own class rather than `.zmove b`, because that selector
-   also caught every `<b>` inside the hover's paragraph -- and because a rule
+   would also catch every `<b>` inside the hover's paragraph, and because a rule
    setting colour on a `b` is one a `.pos`/`.neg` sign tint would lose the cascade
-   to, which tests/test_web.py checks for across the whole stylesheet. */
-.zfig{font-size:var(--t5);color:var(--fg);font-family:var(--fig);
-  font-variant-numeric:tabular-nums}
-/* The sigma badge. Says which reading the two figures are, in the place a reader
-   looks for a unit -- the alternative was spelling "one sigma" on the line, which
-   is the sentence the hover is for. */
-.zsig{font-size:var(--t0);padding:var(--s0) var(--s3);border-radius:var(--rpill);
-  background:var(--panel2);border:1px solid var(--line2);color:var(--dim2)}
+   to, which tests/test_css.py checks for across the whole stylesheet. */
+.zfig{font-size:var(--t5);color:var(--fg)}
 /* ---- the scratch pads ---- */
 .zpads{display:grid;grid-template-columns:1fr 1fr;gap:var(--s6);margin-top:var(--s6)}
 @media (max-width:760px){.zpads{grid-template-columns:1fr}}
-.zpad{padding:var(--s5) var(--s6);border-radius:var(--r2);background:var(--bg2);
-  border:1px solid var(--line)}
-.zpadcall .zk{color:var(--call)}
-.zpadput .zk{color:var(--put)}
+.zpad{padding:var(--s5) var(--s6)}
+/* Each label rule names one container more than `.zcalc .zk`, and a reading
+   tile's one more than its pad's, so the nearest container's style is the one
+   shown. */
+.zcalc .zpadcall .zk{color:var(--call)}
+.zcalc .zpadput .zk{color:var(--put)}
 .zpadh{display:flex;align-items:center;justify-content:space-between;gap:var(--s4)}
 /* The Broker Companion's handle. Quiet until there is something to float, and
    disabled rather than hidden so its absence is never a mystery. */
-.zpop{font:inherit;font-size:var(--t3);line-height:1;color:var(--dim);
-  background:none;border:0;padding:var(--s0) var(--s1);cursor:pointer}
+.zpop{font:inherit;font-size:var(--t3);line-height:1;color:var(--dim);padding:var(--s0) var(--s1);--off:.35}
 .zpop:hover:not(:disabled){color:var(--fg)}
-.zpop:disabled{opacity:.35;cursor:not-allowed}
 /* Three readings of one level, in a row, because they answer three different
    questions about it and none of them is the headline. */
 .zreads{display:grid;grid-template-columns:repeat(3,1fr);gap:var(--s3);margin-top:var(--s4)}
 .zread{padding:var(--s3) var(--s4);border-radius:var(--r2);border:1px solid var(--line)}
 .zpadcall .zread{background:var(--callwash)}
 .zpadput .zread{background:var(--putwash)}
-/* --kicker, like every other label on this tab: --dim on Leather's call wash read
+/* --kicker, like every other label on this tab: --dim on Leather's call wash reads
    4.45:1 at 10px. */
-.zread .zk{font-size:var(--t0);letter-spacing:var(--tr-caps);color:var(--kicker)}
-.zv{font-size:var(--t5);font-weight:var(--w-fig);font-family:var(--fig);margin-top:var(--s2);
-  font-variant-numeric:tabular-nums}
-.zwarn{margin-top:var(--s3);color:var(--warnfg)}
+.zcalc .zpad .zread .zk{font-size:var(--t0);color:var(--label)}
+.zv{font-size:var(--t5);font-weight:var(--w-fig);margin-top:var(--s2)}
+.zcalc .zwarn{margin-top:var(--s3);color:var(--warnfg)}
 /* ---- the ladder ----
-   Seven columns around one: calls read leftward from the strike, puts rightward,
-   so each side's figures sit against the column they describe and the middle is
-   the only thing a reader has to track down the page. */
-/* The ladder is a PANEL, not a bare table on the card, and it is the one element
-   here that had to be told so twice: the readings and the pads are already boxed,
-   so a seven-column grid floating between them read as spill rather than as the
-   thing the tab is for. `overflow:hidden` is what lets the header band and the
-   footer button sit flush inside the rounded edge. */
+   Three columns either side of the strike: calls read leftward from it, puts
+   rightward, so each side's figures sit against the column they describe and the
+   middle is the only thing a reader has to track down the page. */
+/* The ladder is a PANEL, not a bare table on the card: the readings and the pads
+   are boxed, so an unboxed grid floating between them reads as spill rather than
+   as the thing the tab is for. `overflow:auto` is what lets the header band and
+   the footer button sit flush inside the rounded edge, and lets a narrow window
+   scroll the ladder rather than cut off its outer columns. */
 .zladwrap{margin-top:var(--s7);border:1px solid var(--line);border-radius:var(--r3);
-  overflow:hidden;background:var(--bg2)}
+  overflow:auto;background:var(--bg2)}
 .zlad thead tr{background:var(--panel2)}
 .zlad th{padding-top:var(--s4);padding-bottom:var(--s4)}
 .zlad td:first-child,.zlad th:first-child{padding-left:var(--s6)}
@@ -2047,21 +1835,14 @@ stop.gneg{stop-color:var(--bad)}
 /* No hairline under the last row: the footer's own top border is the closing
    edge, and two lines 1px apart read as a rendering fault. */
 .zlad tbody tr:last-child td{border-bottom:0}
-.zlad th{text-transform:uppercase;letter-spacing:var(--tr-caps);font-weight:var(--w-label)}
-.zlad th.zc,.zlad td.zc{text-align:right}
-.zlad th.zp,.zlad td.zp{text-align:left}
 .zlad th.zc{color:var(--call)}
 .zlad th.zp{color:var(--put)}
 .zlad td.zc{color:var(--call)}
 .zlad td.zp{color:var(--put)}
-.zlad td.zc,.zlad td.zp{font-family:var(--fig);font-weight:var(--w-label);
-  font-variant-numeric:tabular-nums}
-.zlad td.center{text-align:center}
-.zlad th.center{text-align:center}
+.zlad td.zc,.zlad td.zp{font-weight:var(--w-label)}
 /* The strike itself: the page's only draggable cell, and `grab` is what says so
    before the drag starts. */
-.zstrike{font-weight:var(--w-fig);color:var(--fg);cursor:grab;
-  font-family:var(--fig);font-variant-numeric:tabular-nums}
+.zstrike{font-weight:var(--w-fig);color:var(--fg);cursor:grab}
 .zstrike:active{cursor:grabbing}
 .zlad tbody tr:hover{background:var(--hairline)}
 /* The expected move's own two strikes. Brass, the accent this page uses for "the
@@ -2070,19 +1851,21 @@ stop.gneg{stop-color:var(--bad)}
 /* The market, between the two sides. Reads as a divider rather than as a row
    because nothing in it is for sale: same gradient as a selected list row, and
    the word CURRENT either side of the level in the label colour. */
-.zcur{background:linear-gradient(160deg,var(--seg1),var(--seg2))}
+.zcur{background:var(--sel)}
 .zcur td{color:var(--dim)}
-.zcur .zk{font-size:var(--t0);letter-spacing:var(--tr-wide);color:var(--dim2)}
+.zcalc .zcur .zk{font-size:var(--t0);letter-spacing:var(--tr-wide);color:var(--dim2)}
 /* A sold level that IS a shown strike tints its row; one that falls between two
    strikes draws a line on the edge it fell past. The line is the more common
    case by far -- a sold level is rarely a $5 centre -- and it is the honest
-   picture either way: everything on the far side of it is still yours. */
-.zoncall{background:var(--callwash)}
-.zonput{background:var(--putwash)}
+   picture either way: everything on the far side of it is still yours. A sold row
+   outranks a 1σ row, and where both pads mark one strike the put's wash and line
+   outrank the call's. */
+tr.zoncall{background:var(--callwash)}
+.zlad tr.zonput{background:var(--putwash)}
 .zlad td.zctop{border-top:2px solid var(--call)}
 .zlad td.zcbot{border-bottom:2px solid var(--call)}
-.zlad td.zptop{border-top:2px solid var(--put)}
-.zlad td.zpbot{border-bottom:2px solid var(--put)}
+.zlad tbody td.zptop{border-top:2px solid var(--put)}
+.zlad tbody td.zpbot{border-bottom:2px solid var(--put)}
 .zmore{display:flex;justify-content:center;padding:var(--s5) 0 var(--s0);
   border-top:1px solid var(--line)}
 /* ---- the rails' own record ----
@@ -2092,10 +1875,7 @@ stop.gneg{stop-color:var(--bad)}
    footnote to the ladder rather than competing with it. */
 .zscore{margin-top:var(--s7);padding-top:var(--s6);border-top:1px solid var(--line)}
 .zsc{width:auto;min-width:17rem;margin-top:var(--s5)}
-.zsc th{text-transform:uppercase;letter-spacing:var(--tr-caps);
-  font-weight:var(--w-label);padding-bottom:var(--s3)}
-.zsc td{font-family:var(--fig);font-variant-numeric:tabular-nums}
-.zsc td.n,.zsc th.n{text-align:right;padding-left:var(--s6)}
+.zsc td.n,.zsc th.n{padding-left:var(--s6)}
 /* The expected move's row, in the same brass the ladder gives its own two
    strikes: the reader is comparing this rate against 68%, and the other rows are
    the context it is read in. */
@@ -2103,10 +1883,11 @@ stop.gneg{stop-color:var(--bad)}
 .zsig-row td{font-weight:var(--w-fig)}
 /* ---- the Broker Companion window ----
    The same two pads, in a document of its own (src/optjournal/companion.html),
-   sized to float over a broker's order ticket. No `.wrap`: at 330px a centred
-   1480px column with 22px of padding is all padding, so the window's own edge is
-   the margin. Its pads inherit every rule above, which is the whole reason it
-   reuses the calculator's classes rather than growing a second vocabulary. */
+   sized to float over a broker's order ticket. No `.wrap`: at the window's width
+   a centred 1480px column with `--s8` of padding is all padding, so the window's
+   own edge is the margin. Its pads inherit every rule above, which is the whole
+   reason it reuses the calculator's classes rather than growing a second
+   vocabulary. */
 .zcomp{padding:var(--s5);display:flex;flex-direction:column;gap:var(--s4)}
 .zcomp .zpad{padding:var(--s4) var(--s5)}
 .zcomp .zreads{gap:var(--s2)}
@@ -2117,84 +1898,58 @@ stop.gneg{stop-color:var(--bad)}
   font-size:var(--t1);color:var(--dim)}
 
 /* ---- below 1180px: tables and tooltips ----
-   Split out of the 760px block below because the band between failed too:
-   measured at 761px, with the rail's 108px beside the content, the Annual page
-   ran to 1041px and nine tooltips clipped. The containment rules therefore start
-   at the page's next breakpoint, where the widest tables stop fitting.
+   Not only below 760px: from 761px the rail is back beside the content and the
+   cards are narrow again, so the containment rules start at the page's next
+   breakpoint, where the widest tables stop fitting.
 
-   Tooltips keep their 230/430px caps here, and are only forbidden to exceed the
+   Tooltips keep their own caps (`--tip`) here, and are only forbidden to exceed the
    card: a card-wide tip is right on a phone and absurd in an 800px card. Stat
-   tiles are positioned, so their tips stay anchored to the tile.
+   tiles stay positioned, so their tips stay anchored to the tile.
 
-   WIDE TABLES each scroll inside themselves. The note's objection to the
-   one-line fix was that `.card{overflow-x:auto}` clips the tooltips, which hang
-   out of their card by design; no tooltip lives inside a table, so a table can
-   be its own scroller and clip nothing. `display:block` is what gives a table an
-   overflow box, and it is harmless here because at this width every one of them
-   is wider than the viewport anyway. The watchlist table and the 0DTE ladder are
-   excluded: both already sit in scroll containers with sticky headers, which a
-   second scroller on the table itself would break. No sticky first column: a
-   contract name pinned over scrolling numbers is a second decision, not needed
-   for the page to stop scrolling sideways.
+   WIDE TABLES each scroll inside themselves. `.card{overflow-x:auto}` would clip
+   the tooltips, which hang out of their card by design; no tooltip's containing
+   block lies inside a table, so a table can be its own scroller and clip nothing.
+   `display:block` is what gives a table an overflow box. Such a table carries
+   `.tscroll`; the watchlist table and the 0DTE ladder do not, as each sits in a
+   scroller of its own (the watchlist's keeps its header sticky, which a second
+   scroller would break). No sticky first column: a contract name pinned over
+   scrolling numbers is a second decision, not needed for the page to stop
+   scrolling sideways.
 
-   HEADING TOOLTIPS stop running off the edge, by the route the note's dead ends
-   did not try. Each of those kept an explicit `top`, which is what dropped the
-   tip to the card's foot once the card became its containing block. `top:auto`
-   keeps the tip's STATIC position instead -- level with the glyph it hangs from
-   -- while `left`/`right` insets against a positioned card pin its width inside
-   the card, so no viewport can clip it. Pure CSS, so the page still sets no style
+   A DRAWER in such a table, a Trades card or a Holdings replay, spans the whole
+   table, which on a phone runs on past what the reader sees of it, so it is held to
+   the card's width, the table's visible box. The card is the container because it is
+   already every tip's containing block here, so sizing a drawer against it moves no
+   tip. The drawer is not pinned as the watchlist's is: pinned, it would hold the
+   replay's tip itself, and the table would clip the tip and grow to make room for
+   it. A Holdings table's collapsed border takes half a pixel inside each edge.
+
+   HEADING TOOLTIPS stay inside the card. An explicit `top` would drop the tip to
+   the card's foot once the card is its containing block; `top:auto` keeps the
+   tip's STATIC position instead, level with the glyph it hangs from, while
+   `left`/`right` insets against the positioned card pin its width inside the
+   card, so no viewport can clip it. Pure CSS, so the page still sets no style
    from script.
 
-   EVERY TOOLTIP IN A CARD, not only a heading's, is held inside the card. A
-   pill's tip is `.wide`, 430px from a 10px offset, in a card ~340px wide on a
-   phone -- and hidden or not it counts for layout, since `visibility:hidden` keeps
-   its box, so one invisible tip on a header pill widened the Costs page to 524px.
+   EVERY TOOLTIP IN A CARD, not only a heading's, is held inside the card: hidden
+   or not, a tip counts for layout, since `visibility:hidden` keeps its box, so an
+   invisible tip on a header pill could widen a phone's page past the window.
    Pills get `top:auto` like the headings, for the same reason. */
 @media(max-width:1180px){
-  table:not(.wtab):not(.zlad){display:block;overflow-x:auto}
+  .tscroll{display:block;overflow-x:auto}
+  .card:has(>.tscroll :is(.ldrawer,.rpanel)){container-type:inline-size}
+  .tscroll .ldrawer>td>*{max-width:calc(100cqw - 2 * var(--s5))}
+  .tscroll .rpanel>td>*{max-width:calc(100cqw - 1px)}
   .card{position:relative}
-  .info{position:static}
-  .card .tip{left:var(--s4);right:auto;max-width:min(230px,calc(100% - var(--s8)))}
-  .card .tip.wide{max-width:min(430px,calc(100% - var(--s8)))}
+  .tipped:not(.stat){position:static}
+  .card .tip{left:var(--s4);right:auto;max-width:min(var(--tip),calc(100% - var(--s8)))}
   .info .tip,.pill .tip{top:auto;margin-top:var(--s7)}}
 
-/* ---- below 760px ----
-   The width docs/design-notes.md recorded as unsupported. Its two named causes,
-   tables and tooltips, are answered in the 1180px block above; what is left here
-   is the layout itself.
-
-   THE RAIL becomes a strip across the top: a 108px column beside a phone's
-   content leaves the content ~250px. Sticky, like the column it was, with the
-   page's ground behind it so rows scrolling under it do not show through; it
-   scrolls sideways itself when seven items outrun the width.
-
-   THE HEADER stacks: mark and title, then the period, then the actions -- and
-   with no period, just title then actions, so the tabs without one grow no empty
-   row. As at 1320px the period row is the plain rule and `:has()` removes it, so
-   a browser without `:has()` still stacks the period. The `:has()` form restates
-   the columns and the gap because the 1320px one is specificity (0,3,0) and
-   would win them here, source order or not.
-
-   THE CALENDAR GRIDS' CELLS get a zero minimum and clip. This was written for
-   the Market strip, whose seven `1fr` tracks each refused to shrink below their
-   longest event title (the Market page ran to 467px); the strip now carries that
-   minimum at every width (`.cal.mkweek`), because 761px needed it as much, and
-   what is left here holds the Calendar tab's grids to a phone. The watchlist
-   detail's three columns go to one, as its tiles cannot fit three across a
-   phone. */
-@media(max-width:760px){
-  .shell{grid-template-columns:minmax(0,1fr)}
-  .rail{flex-direction:row;overflow-x:auto;z-index:30;background:var(--bg);
-    height:auto;padding:var(--s3) var(--s5);border-right:0;
-    border-bottom:1px solid var(--line)}
-  .rail .tab{flex:0 0 auto}
-  .wrap{padding:var(--s5)}
-  .brand{grid-template-columns:auto 1fr;
-    grid-template-areas:"mark head" "period period" "actions actions";row-gap:var(--s5)}
-  .brand:has(.period:empty){grid-template-columns:auto 1fr;
-    grid-template-areas:"mark head" "actions actions";row-gap:var(--s5)}
-  .period{justify-self:start;flex-wrap:wrap;row-gap:var(--s3)}
-  .hdr-actions{justify-self:start}
-  .cal{grid-template-columns:repeat(7,minmax(0,1fr))}
-  .cal>.day{min-width:0;overflow:hidden}
-  .wdet{grid-template-columns:minmax(0,1fr)}}
+/* Reduced motion, for every element at once: an animation plays its end at
+   once, a spin included, and a transition does not play, so a motion added later
+   is covered without remembering. A success note keeps its six-second delay and
+   drops its fade, so its end still arrives, and the sheen is removed outright. */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;
+    transition:none!important}
+  .logo::after{display:none}}
