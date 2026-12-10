@@ -16,6 +16,7 @@ from conftest import DEMO_STATEMENT, add_statement, as_released, connect_migrate
 
 from optjournal import marketdata, net
 from optjournal.barplan import (
+    EXPIRED_DAYS,
     BackfillOutcome,
     backfill_bars,
     bars_manifest,
@@ -24,6 +25,8 @@ from optjournal.barplan import (
 )
 from optjournal.bars import (
     close_series,
+    option_series,
+    reference_key,
     session_closes,
     underlying_conids,
     upsert_bars,
@@ -33,11 +36,17 @@ from optjournal.clock import MARKET_TZ, et_day, midnight, session_open
 from optjournal.db import migrate, write
 from optjournal.ingest import ingest_file
 from optjournal.marketdata import (
+    MONEY_REACH,
     Bar,
     BarRequest,
     BarSize,
+    OptionParts,
     context_requests,
+    money_reach,
+    money_strike,
     occ_symbol,
+    option_parts,
+    option_symbol,
     parse_chart,
     parse_quote,
 )
@@ -1476,3 +1485,196 @@ def test_the_translation_is_applied_where_bars_and_quotes_share_it(monkeypatch):
         marketdata.fetch_quote("SPX")
     assert asked == ["^GSPC", "^GSPC"]
 
+
+
+# --------------------------------------------------------------------------
+# Reference contracts: the put nearest the money on each expiry held, which the
+# journal never traded and names itself.
+# --------------------------------------------------------------------------
+
+
+def test_an_occ_symbol_says_its_contract_padded_or_not_and_nothing_else_does():
+    """IBKR pads the root to six characters and the price source does not, and
+    both name one contract. `SPXW` and `SPX` are two roots on one index, settled
+    at different times, so the root is kept as spelled."""
+    want = OptionParts(root="TSLA", expiry="2026-09-04", right="P", strike=270.0)
+    assert option_parts("TSLA  260904P00270000") == want
+    assert option_parts("TSLA260904P00270000") == want
+    assert option_parts("SPXW  260831P07495000") == OptionParts(
+        root="SPXW", expiry="2026-08-31", right="P", strike=7495.0)
+    assert option_parts("SNDK  270115P00066250").strike == 66.25
+    for other in ("TSLA", "^GSPC", "AAA OPT1", "260904P00270000", "TSLA  261304P00270000",
+                  "TSLA  260904X00270000", ""):
+        assert option_parts(other) is None, other
+
+
+def test_a_contract_the_journal_names_is_spelled_as_a_statement_spells_one():
+    for symbol in ("TSLA  260904P00270000", "SPXW  260831P07495000", "SNDK  270115P00066250",
+                   "AAOI  261218C00002500"):
+        parts = option_parts(symbol)
+        assert option_symbol(parts.root, parts.expiry, parts.right, parts.strike) == symbol
+    assert reference_key("TSLA  260904P00270000") == "ref:TSLA260904P00270000"
+
+
+def test_the_reach_of_the_money_is_a_quarter_of_a_standard_deviation():
+    """At 20% vol a quarter of a year's standard deviation is 10%, and a quarter
+    of that is how far a contract may sit and still state the vol at the money. An
+    underlying with no realised vol yet has no reach to measure."""
+    assert money_reach(0.25, 20.0) == pytest.approx(MONEY_REACH * 0.20 * 0.5)
+    assert MONEY_REACH == 0.25
+    assert money_reach(0.0, 20.0) == 0.0
+    assert money_reach(0.25, None) is None
+
+
+@pytest.mark.parametrize(("spot", "reach", "strike"), [
+    (446.52, 0.058, 450.0),     # the roundest that reaches: 50s before 10s and 5s
+    (446.52, 0.005, 445.0),     # 450 is 0.8% away, so the 5s
+    (446.52, 0.002, 447.0),     # and only a dollar strike is within 0.2%
+    (7257.08, 0.0021, 7250.0),  # the S&P a day out: 7250 is 7 points away
+    (54.55, 0.09, 50.0),
+    (0.4, 0.3, 0.5),            # under a dollar the roundest is the first above nothing
+    (446.52, 0.00001, None),    # nothing listed is that near
+])
+def test_the_strike_named_at_the_money_is_the_roundest_within_reach(spot, reach, strike):
+    """The journal holds no option chain, so the strike it asks for is a guess,
+    and a round strike is listed on every expiry where a fine one is listed only
+    near the money on a near one."""
+    assert money_strike(spot, reach) == strike
+
+
+def _session_bar(day: str, close: float) -> Bar:
+    return _bar(session_open(_ts(day) + 12 * 3600), close)
+
+
+def test_a_hold_is_served_by_a_strike_for_each_stretch_the_money_stays_within_reach():
+    """At 20% vol and three months out the reach is 2.5%. The money sits at 100,
+    moves to 106 for a day and comes back: the 100 strike serves every session
+    but that one, which names the 105, and the 105 is asked for that session
+    alone. The strike serving the newest close is asked to the hold's end, since
+    the sessions after it have no close to name another by."""
+    from optjournal.barplan import _references
+
+    days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
+    closes = [(session_open(_ts(day) + 12 * 3600), close)
+              for day, close in zip(days, (100.0, 101.5, 106.0, 101.0), strict=True)]
+    expiry = _ts("2026-04-06") + 16 * 3600
+    end = _ts("2026-01-20")
+
+    spans = _references(closes, expiry, realised=20.0, end=end)
+    assert spans == {100.0: (_ts("2026-01-05"), end),
+                     105.0: (_ts("2026-01-07"), _ts("2026-01-08"))}
+    # A strike already named is kept while it reaches, though a rounder one now
+    # reaches too: at 102.5 the 100 and the 105 are as near, and the 105 is stored.
+    drifted = [(closes[0][0], 106.0), (closes[1][0], 102.5)]
+    assert _references(drifted, expiry, realised=20.0, end=end) == {
+        105.0: (_ts("2026-01-05"), end)}
+    assert _references(closes, expiry, realised=None, end=end) == {}, (
+        "an underlying with no realised vol has no reach to name a strike by")
+    assert _references(closes, _ts("2026-01-05"), realised=20.0, end=end) == {}, (
+        "an expiry behind every close has no money left to be near")
+
+
+def _held_put(conn, *, expiry: str, opened: str = "2026-11-02") -> None:
+    """A put on AAA sold far below a market closing at 100 and 101 by turns, its
+    underlying's daily closes stored from a fortnight before the sale."""
+    _option_trade(conn, conid="C1", symbol=option_symbol("AAA", expiry, "P", 80.0),
+                  underlying="AAA", ucid="U1", date=opened, trade_id="t1")
+    day, closes = date.fromisoformat(opened) - timedelta(days=14), []
+    while len(closes) < 20:
+        if day.weekday() < 5:
+            closes.append(_session_bar(day.isoformat(), 100.0 + len(closes) % 2))
+        day += timedelta(days=1)
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size=BarSize.DAILY, source="yahoo",
+                bars=closes)
+    conn.commit()
+
+
+def test_an_option_on_an_expiry_ahead_has_the_put_nearest_the_money_asked_for(conn):
+    """The replay's band is the underlying's expected move, which the vol at the
+    money states and the far strike held does not. So beside the 80 put the plan
+    asks for the 100, a contract the journal never traded: keyed apart from any
+    conid, daily like every option, and marked as one the exchange may not list."""
+    _held_put(conn, expiry="2026-12-18")
+    now = datetime(2026, 11, 20, 12, tzinfo=UTC)
+
+    (reference,) = [r for r in bars_manifest(conn, now=now) if r.kind == "reference"]
+    assert (reference.symbol, reference.conid, reference.bar_size) == (
+        "AAA   261218P00100000", "ref:AAA261218P00100000", BarSize.DAILY)
+    assert reference.may_not_exist and reference.may_vanish
+    (held,) = [r for r in bars_manifest(conn, now=now) if r.kind == "option"]
+    assert (reference.start, reference.end) == (_ts("2026-10-29"), held.end), (
+        "asked from the day of the first close in the hold's window to the hold's own end")
+
+
+@pytest.mark.parametrize(("days_past", "asked"), [(EXPIRED_DAYS - 1, True),
+                                                  (EXPIRED_DAYS + 1, False)])
+def test_a_reference_is_asked_for_only_while_the_source_still_serves_its_expiry(
+        conn, days_past, asked):
+    """The source removes an option's chart days after it expires, so a reference
+    never asked for while it was listed is gone, and asking for every one of them
+    would spend a run on 404s. Just behind is still asked: a 0DTE is first heard
+    of the day after it expired."""
+    _held_put(conn, expiry="2026-11-13")
+    now = datetime(2026, 11, 13, 21, tzinfo=UTC) + timedelta(days=days_past)
+    assert bool([r for r in bars_manifest(conn, now=now) if r.kind == "reference"]) is asked
+
+
+def _reference(end: str = "2026-12-01") -> BarRequest:
+    return BarRequest(conid="ref:AAA261218P00100000", symbol="AAA   261218P00100000",
+                      bar_size=BarSize.DAILY, start=_ts("2026-11-02"), end=_ts(end),
+                      kind="reference", may_vanish=True, may_not_exist=True)
+
+
+@pytest.mark.parametrize("error", [
+    NotFound("AAA261218P00100000 1d: HTTP 404", status=404),
+    FetchError("AAA261218P00100000 1d: HTTP 400", status=400),
+])
+def test_a_reference_the_source_does_not_hold_is_no_failure_while_its_window_is_live(
+        conn, error):
+    """The plan names a reference's strike without a chain to look it up in, so
+    the exchange may never have listed it (a 404), or listed it after the days
+    asked for (a 400, "Data doesn't exist for startDate"). Either is the answer,
+    whenever it comes: the band then reads the strikes held."""
+
+    def absent(symbol, *, bar_size, start, end):
+        raise error
+
+    outcome = fetch_requests(journal_path(conn), [_reference()], fetch=absent,
+                             now=datetime(2026, 11, 20, tzinfo=UTC))
+    assert (outcome.failures, outcome.skipped) == ((), 1)
+
+
+def test_a_400_for_a_contract_the_journal_traded_is_still_a_failure(conn):
+    """Only a contract the plan named is asked for days it may not have traded on.
+    For one a statement names, a 400 is a request gone wrong."""
+
+    def refused(symbol, *, bar_size, start, end):
+        raise FetchError(f"{symbol} {bar_size}: HTTP 400", status=400)
+
+    traded = BarRequest(conid="C1", symbol="AAA   261218P00080000", bar_size=BarSize.DAILY,
+                        start=_ts("2026-11-02"), end=_ts("2026-12-01"), kind="option",
+                        may_vanish=True)
+    outcome = fetch_requests(journal_path(conn), [traded], fetch=refused,
+                             now=datetime(2026, 11, 20, tzinfo=UTC))
+    assert outcome.failures
+
+
+def test_every_stored_option_is_found_by_its_root_and_expiry(conn):
+    """What the band reads a vol at the money from: every option whose daily closes
+    are stored on an expiry, the ones traded under their conids and the references
+    under theirs, and nothing that is no option."""
+    stamp = session_open(_ts("2026-11-02") + 12 * 3600)
+    for conid, symbol, size in (
+            ("C1", "AAA   261218P00080000", BarSize.DAILY),
+            ("ref:AAA261218P00100000", "AAA   261218P00100000", BarSize.DAILY),
+            ("C2", "AAA   270115C00120000", BarSize.DAILY),
+            ("U1", "AAA", BarSize.DAILY),
+            ("C3", "AAA   261218P00090000", BarSize.HOURLY)):
+        upsert_bars(conn, conid=conid, symbol=symbol, bar_size=size, source="yahoo",
+                    bars=[_bar(stamp)])
+    assert option_series(conn) == {
+        ("AAA", "2026-12-18"): {
+            "C1": OptionParts("AAA", "2026-12-18", "P", 80.0),
+            "ref:AAA261218P00100000": OptionParts("AAA", "2026-12-18", "P", 100.0)},
+        ("AAA", "2027-01-15"): {"C2": OptionParts("AAA", "2027-01-15", "C", 120.0)},
+    }

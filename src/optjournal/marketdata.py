@@ -206,7 +206,7 @@ class Bar:
 @dataclass(frozen=True)
 class BarRequest:
     """One contract, one granularity, one window. ``start``/``end`` are epoch
-    seconds. ``kind`` is ``option``, ``underlying``, ``watchlist`` or ``context``,
+    seconds. ``kind`` is ``option``, ``reference``, ``underlying``, ``watchlist`` or ``context``,
     which names the window in a dry run and orders the manifest: what the source
     does with a request is told by the facts it was planned with.
     """
@@ -220,6 +220,10 @@ class BarRequest:
     #: The source removes the contract's chart once it has expired, an option's,
     #: so a 404 for a window wholly past says there is nothing left to ask for.
     may_vanish: bool = False
+    #: The contract is one this journal never traded, named from a strike ladder
+    #: (`money_strike`), so the exchange may never have listed it: a 404 says so,
+    #: at any time, and is no failure of the run.
+    may_not_exist: bool = False
 
     @property
     def key(self) -> tuple[str, BarSize]:
@@ -277,6 +281,97 @@ def occ_symbol(symbol: str) -> str:
     no padding and pass through unchanged, so this is safe to apply to both.
     """
     return "".join(symbol.split())
+
+
+@dataclass(frozen=True)
+class OptionParts:
+    """What an OCC symbol says of its contract (`option_parts`)."""
+
+    #: The root as the symbol spells it, unpadded: `SPXW` and `SPX` are two roots
+    #: on one index, settled at different times, and are kept apart.
+    root: str
+    #: The expiry as the journal spells a day, ``YYYY-MM-DD``.
+    expiry: str
+    right: str
+    strike: float
+
+
+#: The tail every OCC symbol ends in: the expiry as YYMMDD, the right, and the
+#: strike in thousandths over eight digits.
+_OCC_TAIL = 15
+
+
+def option_parts(symbol: str) -> OptionParts | None:
+    """The contract an OCC symbol names, padded as IBKR writes it or not, or None
+    for anything that is not one: a stock, an index, a symbol a test made up."""
+    text = occ_symbol(symbol)
+    root, tail = text[:-_OCC_TAIL], text[-_OCC_TAIL:]
+    if (not root or len(tail) != _OCC_TAIL or tail[6] not in "PC"
+            or not (tail[:6] + tail[7:]).isdigit()):
+        return None
+    try:
+        expiry = datetime.strptime(tail[:6], "%y%m%d").date()
+    except ValueError:
+        return None
+    return OptionParts(root=root, expiry=expiry.isoformat(), right=tail[6],
+                       strike=int(tail[7:]) / 1000)
+
+
+def option_symbol(root: str, expiry: str, right: str, strike: float) -> str:
+    """The OCC symbol of a contract, padded as IBKR writes one, so a contract the
+    journal names itself is spelled like the ones a statement names. `expiry` is
+    ``YYYY-MM-DD``."""
+    day = datetime.strptime(expiry, "%Y-%m-%d")
+    return f"{root:<6}{day:%y%m%d}{right}{round(strike * 1000):08d}"
+
+
+#: How far from the money a contract may sit and still be read as AT the money,
+#: in standard deviations of the underlying's move to its expiry (`money_reach`).
+#: A quarter: near enough that the skew has little to add, and far enough that a
+#: hold is served by a few strikes rather than by one for each day the money
+#: moved. Measured on this journal's SPY January puts on 2026-11-27, vol rose 0.9
+#: points for each 1% out of the money; a quarter of a standard deviation was
+#: 1.4% there, so a contract at the edge of this reach reads a point and a third
+#: off a level of 23, and one nearer reads less.
+MONEY_REACH = 0.25
+
+
+def money_reach(years: float, realised: float | None) -> float | None:
+    """How far from the money, as a fraction of spot, a contract with `years` left
+    is still read as at the money: `MONEY_REACH` standard deviations of the move
+    to its expiry, at the underlying's own `realised` vol (`vol.realised_vol`, a
+    percentage).
+
+    The realised vol and not an implied one, because it measures a distance and
+    prices nothing: the planner that names a contract by it holds no option model
+    (`barplan`), and the reader that picks one must draw the same line
+    (`replay.MoneyVols`). None where the underlying's history is too short to
+    have one, and then nothing is known to be near the money.
+    """
+    if realised is None:
+        return None
+    return MONEY_REACH * realised / 100 * math.sqrt(max(years, 0.0))
+
+
+#: The strike spacings exchanges list on, coarsest first. A round strike is
+#: listed for every expiry, a fine one only near the money on a near expiry, so
+#: the coarsest that reaches is the one most surely there to ask for.
+_STRIKE_STEPS = (1000.0, 500.0, 250.0, 100.0, 50.0, 25.0, 10.0, 5.0, 2.5, 1.0, 0.5)
+
+
+def money_strike(spot: float, reach: float) -> float | None:
+    """The roundest strike within `reach` of `spot`, as a fraction of it, or None
+    where no listed spacing has one that near.
+
+    The journal holds no option chain, so it cannot look a strike up: it names
+    one, and the source answers 404 for a contract that was never listed
+    (`BarRequest.may_not_exist`). Round strikes are what makes the guess good.
+    """
+    for step in _STRIKE_STEPS:
+        strike = round(spot / step) * step
+        if strike > 0 and abs(strike / spot - 1) <= reach:
+            return strike
+    return None
 
 
 #: Index roots as IBKR names them, mapped to the price source's spelling of the

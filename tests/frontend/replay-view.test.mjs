@@ -34,8 +34,9 @@ function replay(bars, events = []) {
     points: Array.from({ length: bars }, (_, i) => [T0 + i * 3600, 100 + i]),
     strikes: [{ strike: 140, put_call: "P", side: SOLD, frm: null, to: null }],
     opened_ts: T0, closed_ts: null,
-    fills: [], marks: [], band: [], events };
+    fills: [], marks: [], band: [], band_from: null, events };
 }
+const BAND = [[T0, 95, 105], [T0 + 3600, 96, 106], [T0 + 7200, 97, 107]];
 
 let doc, rp, queue, ids, now;
 const draw = (html) => render(html, { actions: [REPLAY_ACTIONS] });
@@ -199,8 +200,29 @@ test("the panel's note speaks of strikes and the model only for a replay that dr
   assert.doesNotMatch(stock, /option|strike|MODELLED/i, "a stock's replay has no strike and no model");
   assert.match(stock, /hidden ahead of the scrubber/);
   assert.doesNotMatch(note(replay(3)), /MODELLED/, "a replay with no band draws no expected move");
-  const banded = note({ ...replay(3), band: [[T0, 95, 105], [T0 + 3600, 96, 106]] });
+  const banded = note({ ...replay(3), band: [[T0, 95, 105], [T0 + 3600, 96, 106]], band_from: "money" });
   assert.match(banded, /^The line is the UNDERLYING's price, not the option's\..*Each strike spans .*hidden ahead .*Expected move and eff Δ are MODELLED/);
+});
+
+test("a band says where its vol is from, on the legend and in the note", () => {
+  /* The vol at the money states the underlying's expected move. A band read from
+     the strikes held carries their skew, and a reader who is not told reads it as
+     the underlying's. */
+  const said = (band_from) => {
+    open({ ...replay(3), band: BAND, band_from });
+    return [one(".rkey").textContent.replace(/\s+/g, " ").trim().split(" · ").at(-1),
+      doc.querySelectorAll(".note").at(-1).textContent.replace(/\s+/g, " ")];
+  };
+  const [money, why] = said("money");
+  assert.equal(money, "expected move (1 SD)");
+  assert.match(why, /option nearest the money/);
+  assert.doesNotMatch(why, /skew/, "a band at the money was said to carry a skew");
+  const [strikes, whyStrikes] = said("strikes");
+  assert.equal(strikes, "expected move (1 SD, from your strikes)");
+  assert.match(whyStrikes, /holds no price for an option at the money.*strikes you held.*skew/);
+  const [both, whyBoth] = said("both");
+  assert.equal(both, "expected move (1 SD, partly from your strikes)");
+  assert.match(whyBoth, /nearest the money.*Elsewhere.*strikes you held/);
 });
 
 test("the kicker and the legend call the line the underlying only on a replay that draws strikes", () => {

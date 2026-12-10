@@ -23,8 +23,12 @@ from optjournal.marketdata import (
     INDEX_SYMBOLS,
     SOURCE_RANK,
     SYNTHETIC_SOURCE,
+    VOL_GRID,
     Bar,
     BarSize,
+    OptionParts,
+    occ_symbol,
+    option_parts,
     source_symbol,
 )
 
@@ -84,6 +88,14 @@ def watch_key(symbol: str, conids: Mapping[str, str]) -> str:
     rows onto it, so a symbol's series has one key.
     """
     return series_key(symbol, conids) or f"watch:{symbol}"
+
+
+def reference_key(symbol: str) -> str:
+    """The key a reference contract's series is stored and read under: an option
+    the journal never traded, fetched for the vol at the money (`barplan`), so no
+    statement names a conid for it. `ref:` and its OCC symbol, which cannot
+    collide with an IBKR integer id, as `watch_key`'s cannot."""
+    return f"ref:{occ_symbol(symbol)}"
 
 
 def upsert_bars(
@@ -252,6 +264,25 @@ def opens(
             (conid, bar_size, start, end),
         )
     }
+
+
+def option_series(conn: sqlite3.Connection) -> dict[tuple[str, str], dict[str, OptionParts]]:
+    """Every option whose daily closes are stored, by its root and expiry: each
+    one's contract by the key its series is kept under. The contracts the journal
+    traded and the reference ones it fetched beside them (`reference_key`), which
+    together are what it can read a vol at the money from (`replay.MoneyVols`).
+
+    Told by the symbol each series was stored with, an OCC symbol for an option
+    and nothing else, so a series a test stored under a made-up name is no
+    option's.
+    """
+    found: dict[tuple[str, str], dict[str, OptionParts]] = {}
+    for row in conn.execute(
+            "SELECT DISTINCT conid, symbol FROM price_bars WHERE bar_size = ?", (VOL_GRID,)):
+        parts = option_parts(row["symbol"])
+        if parts is not None:
+            found.setdefault((parts.root, parts.expiry), {})[row["conid"]] = parts
+    return found
 
 
 def last_fetched(

@@ -35,6 +35,28 @@ Three consequences worth stating because they are easy to "fix" wrongly:
   and daily for a long one, so a five-day trade shows an hourly underlying
   against daily option marks. That asymmetry is real and the chart must say so
   rather than imply the option line has intraday resolution.
+
+**A reference contract is one the journal never traded.** The replay's band is
+the underlying's expected move, which the vol AT THE MONEY states, and the
+contracts a premium seller holds are far from it: their vols carry the skew, not
+the move. So beside each option held, the plan names the put nearest the money
+on its expiry (`_references`) and asks for its closes. Three things follow:
+
+* **Its strike is named, not looked up.** The journal holds no option chain, so
+  the plan names the roundest strike within reach of the money
+  (`marketdata.money_strike`) and the source answers 404 where the exchange
+  never listed it. That is no failure (`BarRequest.may_not_exist`): the band
+  then reads the vols of the strikes held and says so.
+
+* **Only while its expiry is ahead, or just behind.** The source removes an
+  option's chart days after it expires, so a contract never asked for while it
+  was listed is gone, and a plan that asked for every one of them would spend a
+  run on 404s. Just behind (`EXPIRED_DAYS`), because a 0DTE is first heard of
+  the day after it expired, in the statement that reports it.
+
+* **It follows the money.** The money moves, so over a hold the plan names a
+  strike for each stretch the last one no longer reaches, each asked only for
+  the days it is the nearest.
 """
 
 from __future__ import annotations
@@ -48,10 +70,13 @@ from typing import TypedDict
 
 from optjournal import clock, ibkr
 from optjournal.bars import (
+    close_series,
     first_stored,
     fold_watch_bars,
     mark_asked,
+    reference_key,
     series_key,
+    session_closes,
     underlying_conids,
     upsert_bars,
     watch_key,
@@ -66,16 +91,27 @@ from optjournal.marketdata import (
     BarSize,
     context_requests,
     horizon,
+    money_reach,
+    money_strike,
+    option_parts,
+    option_symbol,
     window,
 )
 from optjournal.net import FetchError, NotFound
 from optjournal.scope import TRADE_TYPES
 from optjournal.stored import orders
 from optjournal.strategies import position_groups
+from optjournal.vol import realised_vol
 from optjournal.watchlist import WATCH_LOOKBACK_DAYS, symbols
 
 #: Days after a window's end past which its stored bars are final. See `_settled`.
 SETTLED_DAYS = 7
+
+#: What the price source answers for a contract it lists over days it holds no
+#: bar of. Measured on 2026-12-10: the TSM December 325 put, first traded on
+#: 2026-11-24, asked for the 20th, answered 400 "Data doesn't exist for
+#: startDate", where a strike never listed answers 404.
+_NO_DATA = 400
 
 
 class BackfillData(TypedDict):
@@ -108,9 +144,10 @@ def window_data(window: BarRequest) -> BarWindow:
 class BackfillOutcome:
     """What one `fetch_requests` call did.
 
-    ``skipped`` counts requests with no obtainable bars: either the source
-    returned an empty series, or a historical option endpoint has disappeared
-    after the requested window ended. Neither is repaired by retrying the rest
+    ``skipped`` counts requests with no obtainable bars: the source returned an
+    empty series, a historical option endpoint has disappeared after the
+    requested window ended, or a contract the plan named itself is not listed or
+    did not trade over the days asked for. None is repaired by retrying the rest
     of the same run.
     """
 
@@ -136,6 +173,57 @@ def _watch_request(name: str, conids: Mapping[str, str], moment: datetime) -> Ba
         start=int((moment - timedelta(days=WATCH_LOOKBACK_DAYS)).timestamp()),
         end=horizon(moment), kind="watchlist",
     )
+
+
+#: Days after an option's expiry the price source still serves its chart, so a
+#: reference on an expiry that far behind is still asked for. Measured on
+#: 2026-12-10: a contract expired on the 9th answered, one expired on the 4th did
+#: not. Four covers the weekend after a Friday expiry and a run missed on Monday.
+EXPIRED_DAYS = 4
+
+#: The right a reference contract is asked for. A put and a call at the money
+#: state one vol, so one is enough.
+REFERENCE_RIGHT = "P"
+
+
+def _references(
+    closes: list[tuple[int, float]], expiry: int, *, realised: float | None, end: int,
+) -> dict[float, tuple[int, int]]:
+    """The strikes nearest the money over an expiry's holds, each with the span
+    it is asked for: ``{strike: (start, end)}``.
+
+    `closes` are the underlying's settled daily closes on the sessions the expiry
+    was held, oldest first, `expiry` its close, as an epoch, and `realised` the
+    underlying's realised vol, which the reach is measured in. Each session is
+    served by the strike already named that sits nearest its close, when that one
+    is within reach (`marketdata.money_reach`, which narrows as the expiry
+    nears), and names the roundest one that is (`marketdata.money_strike`)
+    otherwise. So a strike's span is the sessions it serves, and one the money
+    has left for good stops being asked for, where the whole hold for each would
+    ask for every strike a LEAP's underlying ever passed, on every run.
+
+    The strike serving the newest close is asked to `end`, the holds' own: the
+    sessions after it have no settled close to name another by yet.
+    """
+    spans: dict[float, tuple[int, int]] = {}
+    newest: float | None = None
+    for stamp, spot in closes:
+        years = (expiry - clock.session_close(stamp)) / clock.YEAR_S
+        reach = money_reach(years, realised)
+        if years <= 0 or spot <= 0 or reach is None:
+            continue
+        near = min(spans, key=lambda strike: abs(strike / spot - 1), default=None)
+        if near is None or abs(near / spot - 1) > reach:
+            near = money_strike(spot, reach)
+        if near is None:
+            continue
+        day = clock.midnight(datetime.fromtimestamp(stamp, clock.MARKET_TZ).date())
+        first, _last = spans.get(near, (day, day))
+        spans[near] = (first, day + 86400)
+        newest = near
+    if newest is not None:
+        spans[newest] = (spans[newest][0], max(spans[newest][1], end))
+    return spans
 
 
 def bars_manifest(
@@ -182,15 +270,47 @@ def bars_manifest(
                             opening.first_fill_at, card.closed_at)
     # Each option's own closes, which the vol solve reads, across its own hold; and
     # an option on no card (held from before the archive, no fill), replayed alone.
+    # Each expiry the source still serves is held over its options' holds, by its
+    # root and underlying: what a reference contract is named for (`_references`).
+    served = int(moment.timestamp()) - EXPIRED_DAYS * 86400
+    held_on: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     for episode in books[ibkr.OPT].report.episodes:
         _grid, start, end = window(episode.opened_at, episode.closed_at, moment)
         if end > start:
             keep(BarRequest(conid=episode.conid, symbol=episode.symbol,
                             bar_size=VOL_GRID, start=start, end=end, kind="option",
                             may_vanish=True))
+            parts = option_parts(episode.symbol)
+            expiry = clock.expiry_epoch(parts.expiry) if parts else None
+            name = (episode.underlying_symbol or "").strip()
+            if parts and expiry is not None and expiry > served and name:
+                held_on.setdefault((parts.root, parts.expiry, name), []).append((start, end))
         if id(episode) not in on_card:
             keep_underlying((episode.underlying_symbol or "").strip(),
                             episode.opened_at, episode.closed_at)
+
+    # The put nearest the money on each of those expiries, for the vol the band
+    # reads (`replay.MoneyVols`), named from the underlying's closes stored so
+    # far: a hold whose underlying is not stored yet names none until it is.
+    for (root, day, name), holds in held_on.items():
+        key, expiry = series_key(name, underlyings), clock.expiry_epoch(day)
+        if key is None or expiry is None:
+            continue
+        closes = [
+            (stamp, close)
+            for stamp, close in close_series(
+                conn, key, bar_size=VOL_GRID, start=min(start for start, _end in holds),
+                end=max(end for _start, end in holds))
+            if any(start <= stamp <= end for start, end in holds)
+        ]
+        spans = _references(
+            closes, expiry, realised=realised_vol([c for _day, c in session_closes(conn, key)]),
+            end=max(end for _start, end in holds))
+        for strike, (first, last) in spans.items():
+            symbol = option_symbol(root, day, REFERENCE_RIGHT, strike)
+            keep(BarRequest(conid=reference_key(symbol), symbol=symbol, bar_size=VOL_GRID,
+                            start=first, end=last, kind="reference", may_vanish=True,
+                            may_not_exist=True))
 
     # Watched symbols: one merely watched is in no position, so only this asks
     # for its bars.
@@ -271,19 +391,23 @@ def fetch_requests(
                 start=request.start,
                 end=request.end,
             )
-        except NotFound as exc:
+        except FetchError as exc:
             # Once a window that may vanish is wholly historical, a 404 is data
-            # that is gone rather than a broken run. Keep it loud for a live
-            # option or anything else: it can mean a malformed symbol or a
-            # provider outage, which should still fail the job.
-            if request.may_vanish and request.end <= cutoff:
+            # that is gone rather than a broken run, and for a contract the plan
+            # named itself it is the exchange never having listed it. Keep it
+            # loud for a live option or anything else: it can mean a malformed
+            # symbol or a provider outage, which should still fail the job.
+            absent = isinstance(exc, NotFound) and (
+                request.may_not_exist or (request.may_vanish and request.end <= cutoff))
+            # The source's own answer for a contract it lists and holds nothing of
+            # over the days asked for, one that first traded after them: "Data
+            # doesn't exist for startDate", a 400. Only a named contract is asked
+            # for days it may not have traded on.
+            if absent or (request.may_not_exist and exc.status == _NO_DATA):
                 skipped += 1
                 with write(db_path) as conn:
                     _mark_asked(conn, request, cutoff)
                 continue
-            failures.append(str(exc))
-            continue
-        except FetchError as exc:
             failures.append(str(exc))
             continue
         with write(db_path) as conn:

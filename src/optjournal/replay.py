@@ -10,10 +10,21 @@ That quarantine is why this is a module apart from `bars.py`, whose job is
 storage: a module that prices is one whose whole purpose is pricing, and
 `bars.py` imports no pricing at all.
 
-WHAT IS SHARED, AND WHY IT IS ONE SOLVE. The band and the marks are two halves of
-one picture: an envelope, and the P&L series drawn inside it. `replay_model`
-solves vol once and hands the result to both, so they cannot disagree about what
-the market charged for a contract.
+TWO VOLS, TWO QUESTIONS. The marks price the contracts held, so each leg is
+priced at its own vol, the one the market charged for THAT strike
+(`_vol_series`). The band is the underlying's expected move, which is no
+strike's: it is what the vol AT THE MONEY states, and a strike far from the
+money carries the skew on top of it. Measured on this journal's SPY January
+puts at one close, 2026-11-27: 23.0% at the 700 strike, 26.8% at the 670 and
+32.2% at the 625, with the money at 727. A band from the strike held would be a
+different expected move for each of the three. So the band reads the contract
+nearest the money on the expiry it measures to (`MoneyVols`), and the vols of
+the strikes held only where the journal holds no such contract, and the payload
+says which (`ReplayData.band_from`).
+
+`replay_model` solves each once and hands the legs' vols to both, so where the
+band does fall back on them it cannot disagree with the marks about what the
+market charged for a contract.
 
 WHAT PRICING READS FROM STORAGE. A vol solve reads an option's and its
 underlying's daily closes (`bars.close_series`), and `_path` reads the
@@ -37,30 +48,61 @@ apart, the marks would cross a module boundary or vol would be solved twice.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from functools import cache
 from typing import Any, Literal, TypedDict
 
 from optjournal import ibkr
-from optjournal.bars import close_series, opens, series_key, underlying_conids
+from optjournal.bars import (
+    close_series,
+    opens,
+    option_series,
+    series_key,
+    session_closes,
+    underlying_conids,
+)
 from optjournal.blackscholes import bs_delta, bs_price, implied_vol
 from optjournal.clock import (
+    MARKET_TZ,
+    SESSION_S,
     YEAR_S,
     epoch_et,
     expiry_epoch,
+    is_trading_day,
     session_close,
     session_open,
 )
 from optjournal.fills import OrderId, Position, order_of, position_key
-from optjournal.marketdata import VOL_GRID, BarSize, day_epoch, window
+from optjournal.marketdata import (
+    VOL_GRID,
+    BarSize,
+    OptionParts,
+    day_epoch,
+    money_reach,
+    option_parts,
+    window,
+)
 from optjournal.money import MoneyData, payload_of
 from optjournal.stored import Fill, Snapshot, position_of
 from optjournal.strategies import Card, Event, Kind
-from optjournal.vol import expected_move
+from optjournal.vol import TRADING_DAYS, realised_vol
+
+#: Every option whose daily closes are stored, by root and expiry, as
+#: `bars.option_series` reads them.
+OptionSeries = Mapping[tuple[str, str], Mapping[str, OptionParts]]
+
+#: The vol at the money on each expiry a replay's legs hold, by the root and
+#: expiry it is listed under (`_listing`), as `MoneyVols.on` solves it.
+AtTheMoney = Mapping[tuple[str, str], list[tuple[int, float]]]
+
+#: Where a replay's band read its vol: at the money, from the strikes held, or
+#: from each on some of its bars.
+BandFrom = Literal["money", "strikes", "both"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +147,10 @@ class ReplayLeg:
     multiplier: float = 100.0
     #: (epoch, signed quantity delta, price per unit) per fill, oldest first.
     fills: tuple[tuple[int, float, float], ...] = ()
+    #: Its contract's OCC symbol, which names the root its expiry is listed
+    #: under: what the vol at the money is looked up by (`MoneyVols`). Empty
+    #: where a statement gave none, and then its expiry has no such vol.
+    symbol: str = ""
 
 
 #: Cached for `clock.et_day`'s reason: a pure function of a bar stamp, called
@@ -186,10 +232,9 @@ def _vol_series(
     """Implied vol per contract, as ``(observed_at, vol)``, from each option's OWN
     prices.
 
-    The reference implementation this feature imitates labels its band
-    "IV ref: VIX" -- S&P 500 implied vol applied to a gold ETF -- because the
-    underlying is all it has. We hold the contract's prices, so we can ask what
-    the market charged for THIS contract.
+    What a leg is priced at: the vol the market charged for THIS contract, which
+    the marks read, and the band only where it has no vol at the money
+    (`MoneyVols`).
 
     An option's daily close is paired with the underlying's daily close for the
     same session, which both are stamped at the open of, and both are the 16:00
@@ -201,11 +246,9 @@ def _vol_series(
     daily close into it prices the option against a spot the market never
     showed and books the discrepancy as volatility.
 
-    Per CONTRACT rather than averaged, because pricing a leg wants its own vol;
-    the band averages afterwards, since expected move is a property of the
-    underlying and a strangle's two legs are two observations of it. A contract
-    closed and opened again on one card is two legs (`_replay_legs`), so its vol
-    is solved once, from its closes and every leg's fills of it.
+    Per CONTRACT rather than averaged, because pricing a leg wants its own vol.
+    A contract closed and opened again on one card is two legs (`_replay_legs`),
+    so its vol is solved once, from its closes and every leg's fills of it.
     """
     if not points or not legs or not underlying_conid:
         return {}
@@ -275,6 +318,166 @@ def _anchor_vols(
     return found
 
 
+#: The share of a trading day's variance that lands between one close and the
+#: next open, as an ASSUMPTION rather than a per-underlying measurement. Measured
+#: on this journal's stored daily opens and closes, nineteen underlyings over up
+#: to 843 sessions each: 0.27 to 0.50, 0.39 on average, 0.37 on SPY and 0.31 on
+#: the S&P's own index, whose open is printed from stocks not yet open.
+OVERNIGHT_SHARE = 0.4
+
+
+@cache
+def _sessions_after(day: date, last: date) -> int:
+    """The trading days after `day` up to and including `last`: five to a week,
+    and the weekdays of what is left of one, as `clock.is_trading_day` counts."""
+    weeks, rest = divmod(max((last - day).days, 0), 7)
+    return weeks * 5 + sum(is_trading_day(day + timedelta(days=n)) for n in range(1, rest + 1))
+
+
+def _trading_years(at: int, expiry: int) -> float:
+    """The time left from `at` to `expiry` on the clock the vol at the money is
+    solved and spent on: in TRADING days, each a night and then a session, over
+    the trading-day year (`vol.TRADING_DAYS`).
+
+    A calendar clock spends an expected move evenly over nights and weekends,
+    when the market is shut and the underlying does not move. At a close that is
+    harmless, since the vol solved there carries the same clock back out. Between
+    closes it is not: held forward from Friday's close, a Monday 0DTE would have
+    spent nine tenths of its time by the open with all of its session ahead. On
+    this clock a night is `OVERNIGHT_SHARE` of a day and lands at the open, and
+    the session spends the rest evenly, so the band tapers across the hours a
+    chart draws and holds across the ones it does not.
+    """
+    if expiry <= at:
+        return 0.0
+    moment = datetime.fromtimestamp(at, MARKET_TZ)
+    day, last = moment.date(), datetime.fromtimestamp(expiry, MARKET_TZ).date()
+    today = 0.0
+    if is_trading_day(day):
+        if at < session_open(at):
+            today = 1.0
+        else:
+            close = min(session_close(at), expiry)
+            today = (1 - OVERNIGHT_SHARE) * max(close - at, 0) / SESSION_S
+    return (today + _sessions_after(day, last)) / TRADING_DAYS
+
+
+#: How long a vol at the money is held forward, in seconds: four days, so a
+#: Friday's close reaches the Tuesday after a holiday Monday. A reference
+#: contract prints every session, so this spans a missed print and no more.
+#: Older than that it was observed in another market, which is what a contract
+#: the journal traded, near the money for a day and far from it since, leaves
+#: behind: measured on the real S&P, a 7625 put near the money on 2026-09-18
+#: would have banded the 25th, a week later and three days from its expiry. The
+#: band then reads the strikes held, and says so.
+MONEY_FRESH_S = 4 * 86400
+
+
+def _listing(leg: ReplayLeg) -> tuple[str, str] | None:
+    """The root and expiry a leg's contract is listed under, what the vol at the
+    money is kept by, or None where its symbol is no OCC one."""
+    parts = option_parts(leg.symbol)
+    return None if parts is None else (parts.root, leg.expiry)
+
+
+@dataclass
+class MoneyVols:
+    """Implied vol AT THE MONEY per expiry, as ``(observed_at, vol)``, oldest
+    first: what the band reads, solved once for every replay on an expiry.
+
+    An expected move is the underlying's, and the vol that states it is the one at
+    the money: a strike away from it carries the skew (see the module docstring),
+    so the band of a put sold far below the market drew wider than the same
+    underlying's band beside a call.
+
+    At each session's close it is solved from the contract nearest the money of
+    every one stored on that expiry (`bars.option_series`): the ones the journal
+    traded and the reference ones fetched beside them (`barplan`). One further
+    out than `marketdata.money_reach`, at the underlying's realised vol over
+    every close stored, as `barplan` measures it, is not at the money, and one
+    whose close solves no plausible vol is a print and not a price (`_plausible`).
+    A session with none has no observation, and the band holds the last one
+    forward for as long as it is fresh (`_fresh`). Of two as near, the one out of
+    the money is read, where the trading is.
+
+    Solved on the trading clock (`_trading_years`), the one the band spends it
+    on, so at a close the two cancel and the band is what the option's price
+    said.
+
+    One for a whole payload (`replays`), because several cards hold one expiry
+    and each would solve it again: a listing is solved when the first replay on
+    it asks, over every close stored, and read by the rest.
+    """
+
+    conn: sqlite3.Connection
+    #: Every option whose daily closes are stored, by root and expiry.
+    series: OptionSeries
+    _solved: dict[tuple[str, tuple[str, str]], list[tuple[int, float]]] = field(
+        default_factory=dict)
+
+    @classmethod
+    def stored(cls, conn: sqlite3.Connection) -> MoneyVols:
+        return cls(conn, option_series(conn))
+
+    def on(self, underlying_conid: str, listing: tuple[str, str]) -> list[tuple[int, float]]:
+        """The vol at the money on `listing`, a root and expiry (`_listing`), of
+        the underlying whose series `underlying_conid` keys."""
+        key = (underlying_conid, listing)
+        if key not in self._solved:
+            self._solved[key] = self._solve(underlying_conid, listing)
+        return self._solved[key]
+
+    def _solve(self, underlying_conid: str, listing: tuple[str, str]) -> list[tuple[int, float]]:
+        expiry, contracts = expiry_epoch(listing[1]), self.series.get(listing)
+        realised = realised_vol(
+            [close for _day, close in session_closes(self.conn, underlying_conid)])
+        if expiry is None or not contracts or realised is None:
+            return []
+        daily = dict(close_series(self.conn, underlying_conid, bar_size=VOL_GRID))
+        closes = {conid: dict(close_series(self.conn, conid, bar_size=VOL_GRID))
+                  for conid in contracts}
+        observed: list[tuple[int, float]] = []
+        for stamp in sorted({stamp for by_stamp in closes.values() for stamp in by_stamp}):
+            spot, at = daily.get(stamp), _closed_at(stamp, VOL_GRID)
+            if spot is None or at >= expiry:
+                continue
+            reach = money_reach((expiry - at) / YEAR_S, realised)
+            assert reach is not None, "an underlying with a realised vol has a reach"
+            nearest = sorted(
+                (abs(parts.strike / spot - 1), _in_the_money(parts, spot), conid)
+                for conid, parts in contracts.items() if stamp in closes[conid])
+            for distance, _inside, conid in nearest:
+                if distance > reach:
+                    break
+                parts = contracts[conid]
+                vol = implied_vol(closes[conid][stamp], spot, parts.strike,
+                                  _trading_years(at, expiry), parts.right)
+                if vol is not None and _plausible(vol, realised):
+                    observed.append((at, vol))
+                    break
+        return observed
+
+
+#: How many times over, or under, an implied vol at the money may sit from what
+#: its underlying has realised and still be a vol. A close is a last print, and
+#: on a strike nobody was trading yet the last print is no price: measured on
+#: this journal's reference contracts, the SNDK January 100 put printed 0.15 with
+#: its underlying at 101.14, which solves 4% on a stock realising 106%. Of 920
+#: closes within reach of the money the other 918 solved between 0.48 and 1.77
+#: times the realised vol, those two 0.02 and 0.04.
+MONEY_VOL_SANE = 4.0
+
+
+def _plausible(vol: float, realised: float) -> bool:
+    """Whether an implied vol at the money is within `MONEY_VOL_SANE` times of the
+    underlying's `realised` one, a percentage on the same trading-day year."""
+    return realised / MONEY_VOL_SANE <= vol * 100 <= realised * MONEY_VOL_SANE
+
+
+def _in_the_money(parts: OptionParts, spot: float) -> bool:
+    return parts.strike > spot if parts.right == "P" else parts.strike < spot
+
+
 def _held_forward(series: list[tuple[int, float]], stamp: int) -> float | None:
     """The last observed value at or before ``stamp``, or None before the first.
 
@@ -289,6 +492,17 @@ def _held_forward(series: list[tuple[int, float]], stamp: int) -> float | None:
         if observed_at > stamp:
             break
         found = value
+    return found
+
+
+def _fresh(series: list[tuple[int, float]], stamp: int) -> float | None:
+    """The last value observed at or before ``stamp`` and no more than
+    `MONEY_FRESH_S` before it, or None."""
+    found: float | None = None
+    for observed_at, value in series:
+        if observed_at > stamp:
+            break
+        found = value if stamp - observed_at <= MONEY_FRESH_S else None
     return found
 
 
@@ -356,8 +570,10 @@ def expected_move_band(
     points: list[tuple[int, float]],
     bar_size: BarSize,
     vols: dict[str, list[tuple[int, float]]],
-) -> list[list[float]]:
-    """A one-standard-deviation envelope, per underlying bar, keyed by its close.
+    money: AtTheMoney,
+) -> tuple[list[list[float]], BandFrom | None]:
+    """A one-standard-deviation envelope, per underlying bar, keyed by its close,
+    and where it read its vol: ``(band, band_from)``.
 
     Spot and time-to-expiry are per BAR, so the envelope moves and tapers hourly;
     the vol input steps daily, because the source serves no intraday option
@@ -368,30 +584,52 @@ def expected_move_band(
     the last bar of an expiry session, which closes AT the expiry, is drawn with
     no width: nothing is left to move.
 
-    Each bar is measured from its `_basis`, the legs held at that bar: the vol is
-    their average and the horizon the NEAREST of their expiries, which is the one
-    that dominates the risk. That is what makes the envelope narrow as a trade
-    ages and step outward when a roll pushes expiry further out.
+    Each bar is measured from its `_basis`, the legs held at that bar, to the
+    NEAREST of their expiries, which is the one that dominates the risk. That is
+    what makes the envelope narrow as a trade ages and step outward when a roll
+    pushes expiry further out.
+
+    The vol is the one AT THE MONEY on that expiry (`MoneyVols`), spent on the
+    trading clock it was solved on. Where the journal holds none by that bar it
+    is the average of the vols of the legs held, on the calendar clock those are
+    solved on (`_vol_series`): the strikes' own vols, which carry their skew, so
+    the payload says which a band read (`BandFrom`).
+
+    The edges are a standard deviation of the LOG of the price either side of
+    it, ``spot * exp(-sd)`` and ``spot * exp(sd)``, because a price moves by
+    ratios: it cannot fall as far as it can rise. ``spot - move`` and ``spot +
+    move`` are near enough on a month and wrong on a LEAP, where on the real TSLA
+    June 2027 call they drew a lower edge of 8.39 under a price of 263.55.
     """
-    if not vols:
-        return []
     band: list[list[float]] = []
+    sources: set[BandFrom] = set()
     for at, spot in _at_close(points, bar_size):
         basis = _basis(legs, at)
-        observed = [
-            vol
-            for vol in (_held_forward(vols.get(leg.conid, []), at) for leg, _ in basis)
-            if vol is not None
-        ]
-        if not observed:
+        if not basis:
             continue
         horizon = min(expiry for _, expiry in basis)
-        average = sum(observed) / len(observed)
-        move = 0.0 if at == horizon else expected_move(spot, average, (horizon - at) / YEAR_S)
-        if move is None:
-            continue
-        band.append([at, round(spot - move, 4), round(spot + move, 4)])
-    return band
+        nearest = (_listing(leg) for leg, expiry in basis if expiry == horizon)
+        at_money = [
+            vol
+            for listing in sorted({found for found in nearest if found is not None})
+            if (vol := _fresh(money.get(listing, []), at)) is not None
+        ]
+        if at_money:
+            deviation = sum(at_money) / len(at_money) * math.sqrt(_trading_years(at, horizon))
+            sources.add("money")
+        else:
+            observed = [
+                vol
+                for vol in (_held_forward(vols.get(leg.conid, []), at) for leg, _ in basis)
+                if vol is not None
+            ]
+            if not observed:
+                continue
+            deviation = sum(observed) / len(observed) * math.sqrt((horizon - at) / YEAR_S)
+            sources.add("strikes")
+        band.append([at, round(spot * math.exp(-deviation), 4),
+                     round(spot * math.exp(deviation), 4)])
+    return band, "both" if len(sources) > 1 else next(iter(sources), None)
 
 
 def modelled_marks(
@@ -447,10 +685,11 @@ def modelled_marks(
     past its expiry and still held (no closing fill yet) is worth its
     settlement: intrinsic at the expiry's own spot, frozen there, with no delta.
 
-    A bar is modelled on the same terms as the band (see `_basis`): when a leg it
-    is measured from has a vol. So the two series start and end together, and a
-    trade whose every contract has expired ends where the envelope does rather
-    than drawing a P&L that swings with spot for a contract that settled.
+    A bar is modelled when a leg it is measured from (see `_basis`) has a vol. So
+    a trade whose every contract has expired ends where the envelope does rather
+    than drawing a P&L that swings with spot for a contract that settled. The
+    envelope can start before it, on a bar the money had a vol by and the strike
+    held did not.
 
     Its P&L is None on every bar of a position part of whose cost is unknown
     (`Basis.price`): what it made is unknown, and its exposure is still drawn.
@@ -513,22 +752,28 @@ def replay_model(
     *,
     underlying_conid: str | None,
     bar_size: BarSize | None,
-) -> tuple[list[list[float]], list[list[float | None]]]:
-    """The band and the modelled marks for one replay, as ``(band, marks)``.
+    money: MoneyVols | None = None,
+) -> tuple[list[list[float]], list[list[float | None]], BandFrom | None]:
+    """The band, the modelled marks and where the band read its vol, for one
+    replay: ``(band, marks, band_from)``.
 
     ``bar_size`` is the grid ``points`` are on, which is what places each price
     at its close. None only for an underlying the journal does not know, and
-    then there is nothing to model.
+    then there is nothing to model. ``money`` is the payload's `MoneyVols`, from
+    a caller that models many replays, and made here for one that models one.
 
-    Vol is solved once here and handed to both, so the envelope and the P&L
-    series drawn inside it cannot disagree about what the market charged for a
-    contract (see the module docstring).
+    The legs' vols are solved once here and handed to both, so where the band
+    falls back on them it cannot disagree with the P&L series drawn inside it
+    about what the market charged for a contract (see the module docstring).
     """
     if not points or bar_size is None:
-        return [], []
+        return [], [], None
     vols = _vol_series(conn, legs, points, underlying_conid, bar_size)
-    return (expected_move_band(legs, points, bar_size, vols),
-            modelled_marks(legs, points, bar_size, vols))
+    money = money or MoneyVols.stored(conn)
+    at_money = {listing: money.on(underlying_conid, listing)
+                for listing in map(_listing, legs) if listing and underlying_conid}
+    band, band_from = expected_move_band(legs, points, bar_size, vols, at_money)
+    return band, modelled_marks(legs, points, bar_size, vols), band_from
 
 
 def delta_around(
@@ -761,6 +1006,9 @@ class ReplayData(TypedDict):
     closed_ts: int | None
     fills: list[int]
     band: list[list[float]]
+    #: Where the band read its vol (`expected_move_band`): at the money, from
+    #: the strikes held, or from each on some of its bars. None with no band.
+    band_from: BandFrom | None
     marks: list[list[float | None]]
     #: Whether what it held before its first fill on record cost is unknown, so no
     #: mark carries a P&L (`modelled_marks`).
@@ -846,6 +1094,7 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
                 share = leg.over(parts)
                 entry = grouped.setdefault(i, {
                     "conid": conid,
+                    "symbol": leg.symbol,
                     "strike": float(leg.strike),
                     "right": leg.put_call or "",
                     "expiry": leg.expiry,
@@ -869,6 +1118,7 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
                         else cost.native / (quantity * multiplier)) if quantity
             else Basis(0.0, None) if episode.held_cost_unknown else None,
             multiplier=multiplier, fills=tuple(sorted(entry["fills"])),
+            symbol=entry["symbol"],
         ))
     return out
 
@@ -894,6 +1144,7 @@ def _snapshot_leg(snapshot: Snapshot) -> ReplayLeg:
         sold=snapshot.position < 0,
         basis=Basis(float(snapshot.position), snapshot.cost_basis_price),
         multiplier=float(snapshot.multiplier or 100.0),
+        symbol=snapshot.symbol,
     )
 
 
@@ -984,6 +1235,7 @@ _BARS_NAMED: dict[BarSize, Literal["hourly", "daily"]] = {
 def _replay(
     conn: sqlite3.Connection,
     underlyings: dict[str, str],
+    money: MoneyVols,
     *,
     key: str,
     underlying: str | None,
@@ -1009,8 +1261,9 @@ def _replay(
     """
     bars = replay_bars(conn, underlying or "", conids=underlyings,
                        opened_at=start, closed_at=closed, now=now)
-    band, marks = replay_model(conn, legs, bars.points, underlying_conid=bars.conid,
-                               bar_size=bars.bar_size)
+    band, marks, band_from = replay_model(
+        conn, legs, bars.points, underlying_conid=bars.conid, bar_size=bars.bar_size,
+        money=money)
     points = _drawn(bars.points, bars.bar_size)
     return {
         "key": key,
@@ -1027,6 +1280,7 @@ def _replay(
         "closed_ts": epoch_et(closed),
         "fills": sorted({ts for ts in map(epoch_et, filled) if ts is not None}),
         "band": band,
+        "band_from": band_from,
         "marks": marks,
         "cost_unknown": not _priced(legs),
         "events": _annotations(events, legs, marks, [int(at) for at, _close in points]),
@@ -1063,14 +1317,14 @@ def replays(
     contract held from before the archive, which has no fills anywhere and is
     otherwise the position with the most history and no way to see it.
     """
-    underlyings = underlying_conids(conn)
+    underlyings, money = underlying_conids(conn), MoneyVols.stored(conn)
     held = {card.anchor: card for card in holdings}
     shown = {card.anchor: card for card in cards} | held
     out: dict[str, ReplayData] = {}
     for key, card in shown.items():
         opening, currencies = card.opening, {leg.currency for leg in card.legs}
         out[key] = _replay(
-            conn, underlyings, key=key, underlying=opening.underlying,
+            conn, underlyings, money, key=key, underlying=opening.underlying,
             start=opening.first_fill_at, opened=card.opened_at, closed=card.closed_at,
             legs=_replay_legs(card),
             currency=currencies.pop() if len(currencies) == 1 else None,
@@ -1085,7 +1339,7 @@ def replays(
         # A snapshot has no fills, so its side comes from the signed position and
         # its window from the open date the snapshot states, if any.
         out[key] = _replay(
-            conn, underlyings, key=key, underlying=snapshot.underlying_symbol,
+            conn, underlyings, money, key=key, underlying=snapshot.underlying_symbol,
             start=snapshot.open_date_time, opened=snapshot.open_date_time, closed=None,
             legs=[_snapshot_leg(snapshot)], currency=snapshot.currency, filled=[], events=[],
             now=now,
