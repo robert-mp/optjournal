@@ -42,7 +42,7 @@ this journal chooses to translate it. `raw` carries the source's own dict for th
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from optjournal.clock import day_of
@@ -113,7 +113,7 @@ class NormalisedFill:
     mtm_pnl: float | None
 
     #: The source's own representation, stored verbatim in the `raw` column.
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,7 +141,7 @@ class NormalisedCash:
     currency: str
     fx_rate_to_base: float
 
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,7 +183,7 @@ class NormalisedPosition:
     currency: str
     fx_rate_to_base: float
 
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +216,7 @@ class NormalisedSecurity:
     isin: str | None
     listing_exchange: str | None
 
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,11 +241,11 @@ class NormalisedNav:
     account_id: str
     currency: str
     total_base: float
-    cash_base: float | None = None
-    stock_base: float | None = None
-    options_base: float | None = None
+    cash_base: float | None
+    stock_base: float | None
+    options_base: float | None
 
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any]
 
 
 class OrderId(NamedTuple):

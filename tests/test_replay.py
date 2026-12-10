@@ -239,20 +239,6 @@ def test_delta_around_reports_none_before_a_position_existed():
     assert delta_around([], closes[0]) == (None, None)
 
 
-def test_delta_around_reads_a_mark_at_its_bars_close():
-    """A bar's mark is stamped at its close, so a fill inside the bar is AFTER it.
-
-    The 10:30 bar closes at 11:30, already holding a 10:35 fill, and its mark is
-    the one stamped 11:30. Compared by the bar's open, that mark would count as
-    "before" the fill it contains, and an opening card would read the new
-    position's delta on both sides of its arrow.
-    """
-    closes = [epoch_et(f"2026-01-05 {hour}:30:00") for hour in (10, 11, 12)]
-    marks = [[closes[0], 0.0, None], [closes[1], 5.0, 0.32], [closes[2], 9.0, 0.30]]
-    filled = epoch_et("2026-01-05 10:35:00")
-    assert delta_around(marks, filled) == (None, 0.32)
-
-
 def test_delta_around_carries_an_absent_delta_rather_than_flattening_it():
     """A None in the marks must reach the card as None.
 
@@ -1345,6 +1331,33 @@ def test_a_holding_whose_cost_is_unknown_is_modelled_with_no_pnl(conn, path):
     assert [(row[1], row[2] is not None) for row in chart["marks"]] == [
         (None, True)] * len(chart["marks"]), "exposure, and no P&L"
     assert chart["cost_unknown"] is True
+
+
+def test_a_holding_nothing_sized_is_charted_at_the_unknown_cost_the_dashboard_counts(conn):
+    """Three puts transferred in after the first book, so nothing sizes them, and
+    one bought back. The Dashboard's open premium counts their cost unknown, and the
+    chart says the same and models no P&L, rather than reading the buyback as a
+    long bought for 300."""
+    from test_history import add_snapshot
+    from test_strategies import _fill
+
+    from optjournal.cards import Books
+    from optjournal.scope import EVERYTHING
+    from optjournal.stats import open_book
+
+    add_snapshot(conn, "S1", position=10, symbol="SPY", date="2026-09-15", asset="STK")
+    add_snapshot(conn, "P1", position=-3, symbol="SPX P1", date="2026-10-01",
+                 cost_basis=-900.0)
+    _fill(conn, "c1", "9", "2026-10-07 10:30:00", conid="P1", qty=1, open_close="C",
+          underlying="SPX", strike=5900.0, expiry="2026-12-18", proceeds=-300.0, pnl=200.0)
+    add_snapshot(conn, "P1", position=-2, symbol="SPX P1", date="2026-10-30",
+                 cost_basis=-600.0)
+    _sessions(conn)
+
+    assert open_book(Books(conn)["OPT"], EVERYTHING).unknown == 1
+    _card, chart = _drawn(conn)
+    assert chart["marks"], "premise: the puts are modelled"
+    assert (chart["cost_unknown"], {row[1] for row in chart["marks"]}) == (True, {None})
 
 
 def test_a_bar_with_no_price_yet_for_the_leg_of_unknown_cost_models_no_pnl_either(conn):

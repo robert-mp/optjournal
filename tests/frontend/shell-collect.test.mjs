@@ -10,10 +10,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { declared } from "./dom.mjs";
 import { $, PAYLOAD, advance, boot, press, serve, text } from "./shell.mjs";
 
 const SENT = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url), "utf8"));
-const CSS = readFileSync(new URL("../../src/optjournal/static/app.css", import.meta.url), "utf8");
 const FETCH = "Fetch from IBKR now (spends one request).";
 let stamp = 1, collection = SENT.collection.ok, sync = PAYLOAD.sync;
 serve((method, path) => (path === "/api/pulse"
@@ -37,7 +37,8 @@ for (const [state, cn] of Object.entries(SENT.collection)) {
     if (cn.tone) {
       dotOf[cn.tone] ??= dot[0];
       assert.equal(dot[0], dotOf[cn.tone], "a tone wears one dot whatever the state");
-      assert.ok(CSS.includes(`.syncbtn.${dot[0]}::after{background:`), `${dot[0]} is not painted`);
+      const paint = declared(`.syncbtn.${dot[0]}::after`);
+      assert.ok(paint.background ?? paint["background-color"], `${dot[0]} is not painted`);
     }
     assert.equal(worn().includes("busy"), cn.busy);
     assert.equal($("#sync").disabled, cn.sync_held !== null);
@@ -46,7 +47,7 @@ for (const [state, cn] of Object.entries(SENT.collection)) {
     const banner = [...$("#body").querySelectorAll(".banner span")].map((s) => s.textContent.replace(/\s+/g, " "))
       .filter((s) => s.startsWith("Collection:"));
     assert.deepEqual(banner, cn.banner ? [`Collection: ${cn.message}`] : []);
-    assert.equal(!!$("#collectfix"), cn.banner && cn.fix === "settings");
+    assert.equal(!!$("#collectfix"), cn.banner && cn.fix != null);
     if ($("#collectfix")) {
       await press("#collectfix");
       assert.ok(text("#body").includes("IBKR connection"), "Open Settings opened them");

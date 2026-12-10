@@ -208,7 +208,7 @@ def _day(value: Any, placeholder: str = "-") -> str:
 
 def render_history(data: HistoryData, *, remedy: str | None, again: str) -> str:
     """The history, or what fills it (`_nothing`), where `again` is this command
-    as its advice names it (`cli._again`)."""
+    as its advice names it (`cli._again`), less the `--assets` that advice sets."""
     closed, still_open = data["closed"], data["open"]
     cur = data["base_currency"]
     scope = data["asset_category"]
@@ -542,11 +542,12 @@ def render_market(data: Upcoming, *, again: str) -> str:
     return "\n".join(out)
 
 
-def render_friction(data: BrokerCosts, *, remedy: str | None) -> str:
+def render_friction(data: BrokerCosts, *, remedy: str | None, again: str) -> str:
     """The Costs tab's three-part shape, for the same reason: what narrows with the
     scope, what cannot be attributed at all, and what was never billed. The
     estimate is printed as a RANGE rather than a single figure -- a terminal report
     that collapsed it would be the one surface where the uncertainty disappears.
+    `again` is this command as its advice names it (`cli._again`).
     """
     # A journal holding a statement has a base and a scope to print, empty or not.
     if data["empty"] and remedy is not None:
@@ -608,7 +609,7 @@ def render_friction(data: BrokerCosts, *, remedy: str | None) -> str:
                 ["fee", "n", "total"],
                 [*([fee["name"], fee["count"], _base(fee["total"])] for fee in owed),
                  ["TOTAL", "", _money(totals["unattributable"]["base"])]]))
-        out.extend(_unlisted(notes["fees_refunded"]))
+        out.extend(_unlisted(notes["fees_refunded"], again))
         out.append(f"  note: {notes['fees']}. {notes['narrow']}")
 
     if withheld := data["withholding"]:
@@ -620,22 +621,24 @@ def render_friction(data: BrokerCosts, *, remedy: str | None) -> str:
                   _base(line["withheld"]),
                   "-" if line["effective_rate"] is None else f"{line['effective_rate']:,.1f}%"]
                  for line in listed]))
-        out.extend(_unlisted(notes["withholding_refunded"]))
+        out.extend(_unlisted(notes["withholding_refunded"], again))
 
     if notes["credit"]:
         out.append(f"\n  note: {notes['credit']}")
     return "\n".join(out)
 
 
-def _unlisted(refunded: str | None) -> list[str]:
+def _unlisted(refunded: str | None, again: str) -> list[str]:
     """The line under a cost section naming what it leaves out (`CostNotes`)."""
     return [] if refunded is None else [
-        f'  not listed: {refunded} (marked "refunded" under `optjournal friction --json`)']
+        f'  not listed: {refunded} (marked "refunded" under `{again} --json`)']
 
 
-def render_watchlist(rows: list[WatchRow], rules: WatchRules) -> str:
+def render_watchlist(rows: list[WatchRow], rules: WatchRules, *, watch: str, bars: str) -> str:
     """The watchlist as a table, its footnotes stated against `rules`, the
-    captions the tab prints too (`watchlist.rules_data`).
+    captions the tab prints too (`watchlist.rules_data`), where `watch` and `bars`
+    are the commands that add a symbol and collect the closes as its advice names
+    them (`cli._again`).
 
     The vol column is headed `realised vol` on purpose (see vol.py): `iv` would fit
     the column better and be wrong. `rvr` is headed as a realised vol rank and its
@@ -649,7 +652,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules) -> str:
     the count each dash is waiting on rather than one blanket sentence.
     """
     if not rows:
-        return "  (nothing watched -- `optjournal watch AAPL` adds a symbol)"
+        return f"  (nothing watched -- `{watch} AAPL` adds a symbol)"
 
     def pct(value: Any) -> str:
         return "-" if value is None else f"{value:+.2f}%"
@@ -737,7 +740,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules) -> str:
         _wrapped(
             f"earnings counts the days to a date. {rules['earnings_whose']}. Nasdaq's "
             f"are fetched when the Watchlist tab refreshes. A dash means neither is "
-            f"stored: a fund has none. `optjournal watch NVDA --earnings 2026-08-27` "
+            f"stored: a fund has none. `{watch} NVDA --earnings 2026-08-27` "
             f"records one; the days beside it are counted from the ET trading day on "
             f"every run and never stored"
         ),
@@ -746,7 +749,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules) -> str:
     out.extend(_wrapped(f"no vol yet for {r['symbol']}. {r['realised_vol_why']}.")
                for r in thin)
     if thin:
-        out.append("  `optjournal bars` collects the closes.")
+        out.append(f"  `{bars}` collects the closes.")
     # Each gate names its own unit and its own count, because a symbol can be past
     # one and short of another: the weekly arm counts ISO weeks, so it is the last
     # of the three to answer.

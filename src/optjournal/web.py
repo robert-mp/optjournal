@@ -161,7 +161,7 @@ def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
 
 
 #: The loopback names a client may put in `Host` besides the bound address.
-_HOST_NAMES = ("127.0.0.1", "localhost", "[::1]")
+_HOST_NAMES = ("127.0.0.1", "localhost")
 
 
 def _authorities(host: str, port: int, *names: str) -> set[str]:
@@ -559,9 +559,11 @@ _COLLECTING = "fetching from IBKR now, which is the only thing that can confirm 
 def _collect_now(cfg: WebConfig) -> bool:
     """Ask this server's scheduler for the first collection, when the journal
     wants it (`runner.first_collection_wanted`). False with no scheduler
-    (`--no-scheduler`, or the demo journal), when the reader has to press Sync."""
+    (`--no-scheduler`, or the demo journal) and once a stop has begun, which
+    starts no run (`_job_run`), when the reader has to press Sync."""
     clock = cfg.collector
-    if clock is None or not first_collection_wanted(_job_context(cfg)):
+    if (clock is None or cfg.stopping.reason is not None
+            or not first_collection_wanted(_job_context(cfg))):
         return False
     clock.request(*FIRST_COLLECTION)
     return True
@@ -671,7 +673,7 @@ def _watchlist_write(req: Request[WatchAsk]) -> tuple[int, WatchWrite]:
         feeds = req.cfg.feeds
         fetched = "; ".join(fetch_watch_bars(req.cfg.home.journal, symbol, fetch=feeds.bars,
                                              now=clock.now()).failures) or None
-        watchlist.refresh_earnings(req.cfg.home.journal, [symbol], feeds, force=True)
+        watchlist.refresh_earnings(req.cfg.home.journal, [symbol], feeds)
     return 200, {"ok": True, "action": action,
                  "symbol": symbol, "changed": changed, "fetch_error": fetched}
 
@@ -1193,7 +1195,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, code: int, payload: Any) -> None:
-        self._send(code, json.dumps(payload, default=str).encode(), "application/json")
+        self._send(code, json.dumps(payload).encode(), "application/json")
 
     def _failed(self, exc: Exception) -> None:
         """The last resort: an exception no route caught still gets a JSON 500.
@@ -1661,5 +1663,5 @@ def companion_html() -> str:
 
 #: What a link reaches outside /api/, by exact path.
 DOCUMENTS: dict[str, Callable[[], str]] = {
-    "/": page_html, "/index.html": page_html, "/companion": companion_html,
+    "/": page_html, "/companion": companion_html,
 }

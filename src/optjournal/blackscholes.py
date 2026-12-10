@@ -62,7 +62,7 @@ def bs_price(spot: float, strike: float, years: float, sigma: float, right: str)
     intrinsic -- returned rather than raising, because a journal legitimately
     holds expired contracts and asking for their value is not an error.
     """
-    is_put = str(right).upper().startswith("P")
+    is_put = right.upper().startswith("P")
     if years <= 0 or sigma <= 0:
         edge = (strike - spot) if is_put else (spot - strike)
         return max(0.0, edge)
@@ -84,7 +84,7 @@ def bs_delta(spot: float, strike: float, years: float, sigma: float, right: str)
     At or past expiry delta is the step function -- fully in or fully out -- which
     is what a held-to-expiry contract actually behaves like on its last day.
     """
-    is_put = str(right).upper().startswith("P")
+    is_put = right.upper().startswith("P")
     if years <= 0 or sigma <= 0:
         if is_put:
             return -1.0 if spot < strike else 0.0

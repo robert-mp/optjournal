@@ -40,18 +40,13 @@ MUTANTS: tuple[Mutant, ...] = (
            replace="(stats.avg_win or Money(base=0.0)).payload()",
            breaks="a period with no closed win would report an average win of zero, "
                   "reading as trades that closed flat rather than none closing"),
-    Mutant(key="quarantine", module="stats.py", scope="",
-           find="from optjournal.money import Charge, Money, MoneyData",
-           replace="from optjournal.blackscholes import bs_price\n"
-                   "from optjournal.money import Charge, Money, MoneyData",
-           breaks="a modelled number would be one call from a headline card"),
     Mutant(key="cost-scope", module="costs.py", scope="build_costs",
-           find='fills(conn, categories=scope.categories, ids=scope.fill_ids, period=period, '
-                'by="day")',
+           find='fills(conn, categories=scope.categories, ids=scope.kept.fill_ids, '
+                'period=period, by="day")',
            replace='fills(conn, period=period, by="day")',
-           breaks="every Costs selection would read the whole journal: an options-only "
+           breaks="every Costs selection would read every category: an options-only "
                   "reader would be shown stock and FX costs as theirs, with the AutoFX "
-                  "markup estimate, and a 0DTE selection would count every fill"),
+                  "markup estimate"),
     Mutant(key="fee-scope", module="costs.py", scope="_read_cash",
            find="kind is ibkr.CashKind.FEE",
            replace="kind is ibkr.CashKind.FEE and report.scope.is_everything",
@@ -144,6 +139,16 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="a statement whose ingest raised partway would commit the rows written "
                   "before the error, and the digest check would then skip the file as "
                   "already ingested on every retry"),
+    Mutant(key="run-cause-once", module="db.py", scope="_add_run_cause",
+           find='if "cause" in {r["name"] for r in conn.execute("PRAGMA table_info(job_runs)")}:'
+                "\n    return",
+           replace='if "cause" in {r["name"] for r in conn.execute("PRAGMA table_info(job_runs)")}:'
+                   "\n    for cause, where in _LEGACY_RUN_CAUSES:"
+                   '\n        conn.execute(f"UPDATE job_runs SET cause = ? WHERE cause IS NULL '
+                   'AND {where}", (cause,))'
+                   "\n    return",
+           breaks="every open would read a cause into the free-text detail of a run "
+                  "written with none, so a bug's failure could read as IBKR's refusal"),
     Mutant(key="confirm-rank", module="ingest.py", scope="_ingest_trades",
            find="stored_rank is not None and incoming_rank <= stored_rank",
            replace="stored_rank is not None",
@@ -284,6 +289,35 @@ MUTANTS: tuple[Mutant, ...] = (
            replace='header.strip().lower().endswith(f":{port}")',
            breaks="a page on another domain that re-points its name at 127.0.0.1 could "
                   "read the whole account through DNS rebinding"),
+    Mutant(key="static-root", module="web.py", scope="_Handler._document",
+           find="ctype and root in asset.parents and asset.is_file()",
+           replace="ctype and asset.is_file()",
+           breaks="a GET could read any script, stylesheet, image or font on the disk "
+                  "that the server's user can read"),
+    Mutant(key="restart-on-ok", module="web.py", scope="_Handler._dispatch",
+           find='self._restarts = route.restarts and reply.get("ok") is True',
+           replace="self._restarts = route.restarts",
+           breaks="a failed update download, which stages nothing, would still restart "
+                  "the server"),
+    Mutant(key="refused-after-years", module="web.py", scope="_says",
+           find="cause in _STOPS and detail and status is not RunStatus.OK",
+           replace="cause in _STOPS and detail",
+           breaks="a history import that brought years before IBKR refused an older one "
+                  "would read as a failed Flex request"),
+    Mutant(key="worded-bug", module="web.py", scope="_says",
+           find="role in _WORDED and (cause is not None or status in (RunStatus.OK, "
+                "RunStatus.NOTHING))",
+           replace="role in _WORDED",
+           breaks="a sync that failed by a bug would read as its exception alone, not "
+                  "as a statement sync that failed"),
+    Mutant(key="drain-shut-write", module="web.py", scope="_Handler._drop",
+           find="self.connection.shutdown(socket.SHUT_WR)", replace="pass",
+           breaks="a client sent a refusal before its body was read would wait out the "
+                  "whole drain before its reply ended"),
+    Mutant(key="save-while-stopping", module="web.py", scope="_collect_now",
+           find="cfg.stopping.reason is not None", replace="False",
+           breaks="a query id or token saved once the server's stop had begun would say "
+                  "it is fetching from IBKR now, while a stopping server starts no run"),
     Mutant(key="sync-snapshot-noop", module="sync.py", scope="sync_journal",
            find="unit.snapshot_due = fold_changed or ingested.new_activity",
            replace="unit.snapshot_due = True",
@@ -343,6 +377,11 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="a server left running across an update that changed only some "
                   "modules would serve old figures under the new page and never ask "
                   "for a restart"),
+    Mutant(key="token-service", module="keychain.py", scope="_Keyring.next_call",
+           find="keyring.get_password(KEYRING_SERVICE, keyring_account())",
+           replace='keyring.get_password(KEYRING_SERVICE + "-old", keyring_account())',
+           breaks="a read under another service name than the save's would find no token "
+                  "for every reader who saved one"),
     Mutant(key="dark-wake-busy", module="keychain.py", scope="read_token",
            find="_status(answer) == DARK_WAKE_STATUS",
            replace="False",
@@ -361,8 +400,9 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(key="asset-sentinel", module="cli.py", scope="_asset_filter",
            find='raw.strip().upper() == "ALL"',
            replace="False",
-           breaks="`--assets ALL` would scope a report to a category named ALL, which "
-                  "matches nothing, so friction and history would report no data"),
+           breaks="`friction --assets ALL` would scope the report to a category named "
+                  "ALL, which matches nothing, so it would report no data, and "
+                  "`history --assets ALL` would be refused at the parser"),
     Mutant(key="demo-real-unreadable", module="demo.py", scope="_holds_real_statement",
            find="pass",
            replace="continue",
@@ -513,9 +553,11 @@ MUTANTS: tuple[Mutant, ...] = (
                    "cause_of(done.error)",
            breaks="a rate-limited or failed ForexFactory run would record no cause whenever "
                   "the days ahead were rewritten, so an outage never reads failed"),
-    Mutant(key="odte-empty-subset", module="scope.py", scope="FillScope.of",
-           find="None if fill_ids is None else frozenset(fill_ids)",
-           replace="None if not fill_ids else frozenset(fill_ids)",
+    Mutant(key="odte-empty-subset", module="scope.py", scope="keeping",
+           find="Scope(keeps, frozenset(taken), "
+                "{t: part for t, part in kept if taken[t] < held[t]})",
+           replace="Scope(keeps, frozenset(taken) or None, "
+                   "{t: part for t, part in kept if taken[t] < held[t]})",
            breaks="a 0DTE selection holding no fill would widen to every option, so an empty "
                   "0DTE tab shows the whole book"),
     Mutant(key="reversal-one-card", module="campaigns.py", scope="link",

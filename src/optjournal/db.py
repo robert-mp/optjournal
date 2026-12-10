@@ -373,10 +373,11 @@ CREATE TABLE IF NOT EXISTS watchlist (
   -- wrong tomorrow, so `watchlist.watchlist_data` derives it against
   -- `clock.today` on every read and it cannot drift from the date it counts to.
   earnings_on TEXT,
-  -- Price alerts the reader typed; see `_ADDED_COLUMNS` for why they are plain.
+  -- Price alerts the reader typed, a level above or below and nothing else.
+  -- Whether one is crossed is derived from the price on every load, never stored.
   alert_above REAL,
   alert_below REAL,
-  -- Fetched earnings; see `_ADDED_COLUMNS`.
+  -- The next earnings date as fetched, with the feed's confirmed flag and timing.
   earnings_next TEXT,
   earnings_confirmed INTEGER,
   earnings_timing TEXT,
@@ -1568,6 +1569,15 @@ def probe_accounts(path: Path, *, immutable: bool = False) -> set[str]:
             return accounts(conn)
     except sqlite3.Error:
         return set()
+
+
+def check_opens(path: Path, *, immutable: bool = False) -> None:
+    """Raise `Refused` as an open of the journal at `path` would (`_stamp`), read
+    without migrating it (`read_only`), so a move or an offer can ask before it
+    hands this release a journal it cannot open. `sqlite3.Error` where SQLite
+    cannot read one."""
+    with read_only(path, immutable=immutable) as conn:
+        _stamp(conn)
 
 
 @contextmanager

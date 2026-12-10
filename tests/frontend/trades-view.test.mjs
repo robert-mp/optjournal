@@ -23,6 +23,9 @@ const NOW = Date.parse("2026-10-15T15:00:00Z");
 /* The rules block as `watchlist.rules_data` sends it, which test_frontend holds
    this file to. */
 const RULES = JSON.parse(readFileSync(new URL("./watch-rules.json", import.meta.url), "utf8"));
+/* The field kinds the server sends, which test_frontend holds to Python. */
+const [TEXT, CHOICE, TRIGGER] = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url),
+  "utf8")).field_kinds;
 /* Each tap in words of its own, apart from its key and its label. */
 const TRIGGERS = [
   { key: "target", label: "Hit the profit target", tap: "on target" },
@@ -32,17 +35,17 @@ const TRIGGERS = [
 const ADHERENCE = [{ key: "yes", label: "yes" }, { key: "no", label: "no" }, { key: "na", label: "N/A" }];
 /* The write-up form as `journal_data` sends it. */
 const FIELDS = [
-  ["plan_target", "entry", "Exit plan — target", "text"],
-  ["plan_invalidation", "entry", "Exit plan — invalidation", "text"],
-  ["entry_note", "entry", "Why this trade", "text"],
-  ["followed_target", "close", "Followed the target plan?", "choice"],
-  ["why_not_target", "close", "If not, why", "text"],
-  ["followed_invalidation", "close", "Followed the invalidation plan?", "choice"],
-  ["why_not_invalidation", "close", "If not, why", "text"],
-  ["exit_trigger", "close", "What actually took it off", "trigger"],
-  ["exit_trigger_other", "close", "Other — what", "text"],
-  ["lessons", "close", "Key lessons", "text"],
-  ["close_note", "close", "Closing notes", "text"],
+  ["plan_target", "entry", "Exit plan — target", TEXT],
+  ["plan_invalidation", "entry", "Exit plan — invalidation", TEXT],
+  ["entry_note", "entry", "Why this trade", TEXT],
+  ["followed_target", "close", "Followed the target plan?", CHOICE],
+  ["why_not_target", "close", "If not, why", TEXT],
+  ["followed_invalidation", "close", "Followed the invalidation plan?", CHOICE],
+  ["why_not_invalidation", "close", "If not, why", TEXT],
+  ["exit_trigger", "close", "What actually took it off", TRIGGER],
+  ["exit_trigger_other", "close", "Other — what", TEXT],
+  ["lessons", "close", "Key lessons", TEXT],
+  ["close_note", "close", "Closing notes", TEXT],
 ].map(([name, at, label, kind]) => ({ name, at, label, kind, hint: "" }));
 const money = (base, native = null, ccy = null) => ({ base, native, ccy });
 

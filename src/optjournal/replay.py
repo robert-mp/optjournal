@@ -7,7 +7,7 @@ modelled, and a quarantine keeps them here: only this module and `demo`, which
 prices the demo's option bars, may import `blackscholes`.
 
 That quarantine is why this is a module apart from `bars.py`, whose job is
-storage: the allowlist names a module whose whole purpose is pricing, and
+storage: a module that prices is one whose whole purpose is pricing, and
 `bars.py` imports no pricing at all.
 
 WHAT IS SHARED, AND WHY IT IS ONE SOLVE. The band and the marks are two halves of
@@ -68,7 +68,8 @@ class Basis:
     """What a position held before its first fill on record and the price it was
     acquired at, and no entry instant: a snapshot's position and cost, or what the
     history walk says a card's held from before the archive
-    (`history.Episode.pre_archive_qty`, `pre_archive_cost`).
+    (`history.Episode.pre_archive_qty`, `pre_archive_cost`). A holding nothing
+    sized is held at 0 at no price (`history.Episode.held_cost_unknown`).
 
     Its leg is held from before the chart's first bar, so its strike runs from the
     left edge and every bar's P&L counts it. A snapshot's replay is windowed on the
@@ -209,8 +210,8 @@ def _vol_series(
     if not points or not legs or not underlying_conid:
         return {}
     low, high = points[0][0], points[-1][0]
-    path = _path(conn, str(underlying_conid), points, bar_size)
-    daily = dict(close_series(conn, str(underlying_conid), bar_size=VOL_GRID))
+    path = _path(conn, underlying_conid, points, bar_size)
+    daily = dict(close_series(conn, underlying_conid, bar_size=VOL_GRID))
     out: dict[str, list[tuple[int, float]]] = {}
     for leg in legs:
         expiry = expiry_epoch(leg.expiry)
@@ -684,7 +685,7 @@ def replay_bars(
     ``conids`` is `underlying_conids`, read once by the caller rather than once
     per card.
     """
-    conid = series_key(str(symbol or "").strip(), conids)
+    conid = series_key((symbol or "").strip(), conids)
     if not conid:
         return ReplaySeries(conid=None, bar_size=None)
     preferred = window(opened_at, closed_at, now)[0]
@@ -833,7 +834,7 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
     grouped: dict[int, dict[str, Any]] = {}
     for order in (order for event in card.events for order in event.orders):
         for leg in order.legs:
-            conid = str(leg.conid or "")
+            conid = leg.conid or ""
             if not conid or leg.strike is None or not leg.expiry:
                 continue
             holders = [(i, mine[(order.key, leg.conid)]) for i, mine in enumerate(took)
@@ -846,8 +847,8 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
                 entry = grouped.setdefault(i, {
                     "conid": conid,
                     "strike": float(leg.strike),
-                    "right": str(leg.put_call or ""),
-                    "expiry": str(leg.expiry),
+                    "right": leg.put_call or "",
+                    "expiry": leg.expiry,
                     "multiplier": float(leg.multiplier or 100.0),
                     "fills": [],
                 })
@@ -865,7 +866,8 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
             closed=epoch_et(episode.closed_at) if episode.is_closed else None,
             sold=episode.sold,
             basis=Basis(quantity, None if cost is None or cost.native is None
-                        else cost.native / (quantity * multiplier)) if quantity else None,
+                        else cost.native / (quantity * multiplier)) if quantity
+            else Basis(0.0, None) if episode.held_cost_unknown else None,
             multiplier=multiplier, fills=tuple(sorted(entry["fills"])),
         ))
     return out
@@ -885,8 +887,8 @@ def _snapshot_leg(snapshot: Snapshot) -> ReplayLeg:
     return ReplayLeg(
         conid=snapshot.conid,
         strike=float(snapshot.strike or 0.0),
-        right=str(snapshot.put_call or ""),
-        expiry=str(snapshot.expiry or ""),
+        right=snapshot.put_call or "",
+        expiry=snapshot.expiry or "",
         opened=None,
         closed=None,
         sold=snapshot.position < 0,
@@ -1005,7 +1007,7 @@ def _replay(
     first fill on record, and its open date, which a card held from before the
     archive does not have.
     """
-    bars = replay_bars(conn, str(underlying or ""), conids=underlyings,
+    bars = replay_bars(conn, underlying or "", conids=underlyings,
                        opened_at=start, closed_at=closed, now=now)
     band, marks = replay_model(conn, legs, bars.points, underlying_conid=bars.conid,
                                bar_size=bars.bar_size)

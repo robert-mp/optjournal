@@ -59,11 +59,14 @@ export const num = (value, digits = 2) => value == null ? "—" : signed(value, 
 
 const CURRENCIES = { EUR: "€", USD: "$", GBP: "£", JPY: "¥", KRW: "₩" };
 
+/** A currency's symbol, "€", or "" for a code that has none. */
+export const glyph = (currency) => CURRENCIES[String(currency || "").toUpperCase()] || "";
+
 /* A code with no symbol prints itself only when it is one word: callers write this
    into markup, and the code is whatever text the statement file held. */
-export function sym(currency) {
+function sym(currency) {
   const code = String(currency || "").toUpperCase();
-  return CURRENCIES[code] || (/^\w+$/.test(code) ? `${code} ` : "");
+  return glyph(code) || (/^\w+$/.test(code) ? `${code} ` : "");
 }
 
 export function dp(value) {

@@ -201,7 +201,7 @@ def portfolio_data(conn: sqlite3.Connection) -> Portfolio:
         if ibkr.cash_kind(moved.type) is not ibkr.CashKind.DEPOSIT:
             continue
         day = day_of(moved.date_time)
-        if day is not None and days[0] < day <= days[-1]:
+        if day is not None:
             flows[day] += moved.amount.base
 
     def moved_in(after: str, through: str) -> float:

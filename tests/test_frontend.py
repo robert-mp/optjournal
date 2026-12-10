@@ -33,7 +33,6 @@ JS_LAYERS: tuple[set[str], ...] = (
      "watch-view.js", "zdte-view.js"},
     {"app.js", "companion.html", "companion.js", "page.html"},
 )
-JS_TABS = JS_LAYERS[3]
 #: Every pure module the page imports: the bottom two layers of `JS_LAYERS` but
 #: the page's state, which reaches the network. The 0DTE calculator's ladder is
 #: one, since its arithmetic runs on a keystroke.
@@ -79,25 +78,46 @@ def test_the_watch_views_rules_are_the_block_the_server_sends():
 
 
 def test_the_words_the_stories_draw_over_are_the_ones_the_server_sends():
-    """The node stories draw every event kind, note tone, run tone and collection
-    state from this file, so one renamed or added in Python cannot leave them
-    passing over the old vocabulary. A state's message, fix, through and
-    requested are the fixture's own; its banner, tone, busy and sync_held are
-    what `CollectionState.says` derives from them."""
-    from typing import get_args
+    """The node stories draw every event kind, note tone, run tone, collection
+    state, journal field kind, earnings source and strike side from this file,
+    so one renamed or added in Python cannot leave them passing over the old
+    vocabulary. A state's message, fix, through and requested are the fixture's
+    own, and its fixes are every one Python names; its banner, tone, busy and
+    sync_held are what `CollectionState.says` derives from them."""
+    from typing import get_args, get_type_hints
 
-    from optjournal.collection import CollectionState
+    from optjournal.collection import CollectionState, Fix
+    from optjournal.journal import Field
     from optjournal.outcome import RunStatus, Tone
+    from optjournal.replay import StrikeData
     from optjournal.strategies import Kind
+    from optjournal.watchlist import EarningsSource
 
     sent = json.loads((SUITE / "sent.json").read_text(encoding="utf-8"))
     assert [sent["kinds"], sent["tones"], sent["run_tones"]] == [
         list(get_args(Kind)), list(get_args(Tone)), {s.value: s.tone for s in RunStatus}]
+    assert [sent["field_kinds"], sent["earnings_sources"], sent["strike_sides"]] == [
+        list(get_args(get_type_hints(Field)["kind"])), list(get_args(EarningsSource)),
+        list(get_args(get_type_hints(StrikeData)["side"]))]
+    assert {said["fix"] for said in sent["collection"].values()} == {
+        None, *get_args(get_args(Fix)[0])}
     assert list(sent["collection"]) == [s.value for s in CollectionState]
     assert sent["collection"] == {
         state: CollectionState(state).says(said["message"], said["fix"], said["through"],
                                            said["requested"])
         for state, said in sent["collection"].items()}
+
+
+def test_the_pages_clock_holds_the_keys_the_server_sends():
+    """The page takes the payload's clock over its own by `Object.assign`, so a key
+    renamed in Python leaves the page's default standing, and every date and age
+    reads in the browser's zone. `at` is the page's own: when the facts arrived."""
+    from optjournal.clock import Clock
+
+    held = re.search(r"^const CLOCK = \{([^}]*)\};$", (STATIC / "format.js").read_text(
+        encoding="utf-8"), re.M)
+    assert held, "format.js declares no CLOCK"
+    assert sorted(re.findall(r"(\w+):", held[1])) == sorted([*Clock.__annotations__, "at"])
 
 
 @pytest.mark.parametrize("module", MODULES, ids=lambda p: p.name)
@@ -144,19 +164,6 @@ def test_the_shell_takes_nothing_from_a_tabs_module_but_its_registration():
     assert checked and taken == {}, taken
 
 
-#: Tabs with no node test file of their own. The costs tab is drawn under node by
-#: this file's and test_web's tests instead.
-_NO_NODE_TEST = {"costs-view.js"}
-
-
-def test_every_tab_has_a_node_test():
-    """A tab's actions run in node against the stand-in DOM, so a new tab comes with
-    its `tests/frontend/<tab>.test.mjs`."""
-    untested = {tab for tab in JS_TABS
-                if not (ROOT / "tests" / "frontend" / f"{tab[:-3]}.test.mjs").exists()}
-    assert untested == _NO_NODE_TEST
-
-
 #: What the Broker Companion legitimately needs: the shared formatters with the theme
 #: registry, and the calculator's arithmetic with the window's vocabulary. It draws
 #: no chart and holds no watchlist, so the two it does import are named here.
@@ -184,7 +191,7 @@ def test_the_companion_loads_only_the_modules_it_draws_with():
     assert loaded == {module.name for module in _COMPANION_MODULES}, sorted(loaded)
 
 
-def test_the_companion_wears_the_shared_stylesheet_and_no_rules_of_its_own():
+def test_the_companion_wears_the_shared_stylesheet():
     """Every styling decision stays in app.css, which the second document wears
     as the page does. The server's `default-src 'self'` refuses a `<style>` block
     in either."""

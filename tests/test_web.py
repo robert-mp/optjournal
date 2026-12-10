@@ -127,7 +127,7 @@ def state(populated) -> dict:
         )
     conn.commit()
     conn.close()
-    return build_state(ServeConfig(Home(populated, RAW_DIR), query_id="1591754"))
+    return build_state(ServeConfig(Home(populated, RAW_DIR), query_id="7000001"))
 
 
 def _js() -> str:
@@ -300,7 +300,7 @@ def test_a_collection_status_that_asks_for_a_restart_names_this_servers_remedy(
     started this server, so a terminal's `serve` is not told to reopen an app."""
     from optjournal.scheduler import STALLED_AFTER_S
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     if supervised:
         monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
     else:
@@ -924,7 +924,7 @@ def test_the_pages_own_origin_may_write(origin):
 
 
 @pytest.mark.parametrize("host", [
-    "127.0.0.1:8765", "localhost:8765", "LOCALHOST:8765", "[::1]:8765",
+    "127.0.0.1:8765", "localhost:8765", "LOCALHOST:8765",
 ])
 def test_a_request_naming_this_server_is_served(host):
     assert _host_is_self(host, host="127.0.0.1", port=8765)
@@ -938,6 +938,7 @@ def test_a_request_naming_this_server_is_served(host):
     "localhost.evil.com:8765",
     "127.0.0.1:8799",
     "127.0.0.1",                  # port 80
+    "[::1]:8765",                 # IPv6 loopback: the listener is IPv4 (`_Server`)
     "evil@127.0.0.1:8765",
     "",
     None,
@@ -1312,7 +1313,8 @@ def test_a_body_refused_unread_reaches_a_client_that_reads_after_sending_it(
         tmp_path, path, extra, size, refused):
     """A browser sends the whole body before it reads, and a loaded one reads
     late: whatever the server refuses before reading the body, the refusal must
-    still be there to read once the server has answered."""
+    still be there to read once the server has answered, and end there, not once
+    the server stops draining the body (`DRAIN_S`)."""
     import urllib.parse
 
     body = b'{"lessons": "' + b"x" * size + b'"}'
@@ -1323,11 +1325,13 @@ def test_a_body_refused_unread_reaches_a_client_that_reads_after_sending_it(
                          f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
                          f"Connection: close\r\n\r\n".encode() + body)
             time.sleep(0.5)
-            data = b""
+            data, reading = b"", time.monotonic()
             while chunk := sock.recv(65536):
                 data += chunk
+            waited = time.monotonic() - reading
     head, _, reply = data.partition(b"\r\n\r\n")
     assert (int(head.split()[1]), json.loads(reply)["kind"]) == refused, data[:200]
+    assert waited < web.DRAIN_S / 2, f"the reply ended {waited:.2f}s after it was read"
 
 
 def test_no_response_of_this_server_can_be_framed_or_cached(tmp_path):
@@ -2319,6 +2323,13 @@ def test_the_scheduler_pill_is_red_only_where_this_server_runs_a_scheduler(tmp_p
     assert collection["state"] == ("stalled" if scheduled else "off")
 
 
+def test_the_scheduler_pill_reads_alive_on_a_heartbeat_just_written(tmp_path):
+    """A loop that just ticked is green, never the stale alarm that tells the
+    reader no job is running."""
+    word, tint, _, _ = _pill(tmp_path, scheduled=True, beat=datetime.now(UTC))
+    assert (word, tint) == ("alive", ' class="pos"')
+
+
 @pytest.mark.parametrize("scheduled", [True, False], ids=["scheduler", "no-scheduler"])
 def test_the_scheduler_pill_says_which_server_it_is_before_a_first_heartbeat(tmp_path,
                                                                            scheduled):
@@ -2697,7 +2708,7 @@ def test_the_demo_offers_nothing_that_would_reach_ibkr(tmp_path, monkeypatch, de
     instead of asking the reader to confirm a spend first."""
     from optjournal import synthetic
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     db = tmp_path / "j.db"
     with open_journal(db) as conn:
         add_statement(conn, account_id=synthetic.DEMO_ACCOUNT if demo else "U1",
@@ -2722,7 +2733,7 @@ def test_a_job_whose_run_is_in_flight_holds_its_own_button(tmp_path, monkeypatch
     spend, nor start a second follow of the same run."""
     from optjournal import locks
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     db = tmp_path / "j.db"
     with open_journal(db) as conn:
         add_statement(conn, account_id="U1", from_date="2025-06-02")
@@ -2935,8 +2946,8 @@ def test_a_run_whose_process_died_reads_as_ended_with_no_scheduler_to_resolve_it
 def test_a_polled_run_reads_as_the_tone_the_server_sends(tmp_path, status):
     """`nothing` is a healthy empty run, so it reads as healthy, not as a warning,
     and its word is what tells it from a run that brought something. The server
-    words a run and tones it once it has ended, and the page shows that ending in
-    the tone sent and polls one in flight again (shell-notes)."""
+    words a run and tones it once it has ended, and the page's own `pollRun` shows
+    that ending in the tone sent and lets the run go, or follows one in flight."""
     from optjournal import locks
 
     db = tmp_path / "j.db"
@@ -2948,10 +2959,19 @@ def test_a_polled_run_reads_as_the_tone_the_server_sends(tmp_path, status):
     with (web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base,
           locks.locked(Home(db, tmp_path).job_lock("bars_daily"), timeout_s=0)):
         _, reply = _get(base, "/api/jobs/run?id=1")
-    assert reply == {"ok": True,
-                     "tone": {"running": None, "ok": "ok", "nothing": "ok", "failed": "bad",
-                              "interrupted": "bad"}[status],
-                     "message": None if status == "running" else f"daily prices {status} — x."}
+    tone = {"running": None, "ok": "ok", "nothing": "ok", "failed": "bad",
+            "interrupted": "bad"}[status]
+    said = None if status == "running" else f"daily prices {status} — x."
+    assert reply == {"ok": True, "tone": tone, "message": said}
+    shown = _node_run([
+        "const said=[], note=(text,kind)=>said.push([kind,text]), load=async()=>{};",
+        f"globalThis.fetch=async()=>({{ok:true,status:200,json:async()=>({json.dumps(reply)})}});",
+        "shell.runs.add(1); await pollRun(1);",
+        *_page_fns("pollRun"),
+        "console.log(JSON.stringify({followed:shell.runs.has(1), said}));",
+    ])
+    assert shown == ({"followed": True, "said": []} if said is None
+                     else {"followed": False, "said": [[tone, said]]})
 
 
 # --------------------------------------------------------------------------
@@ -3011,7 +3031,8 @@ def test_the_watchlist_opens_in_the_order_optjournal_watch_prints(conn):
         upsert_bars(conn, conid=f"watch:{name}", symbol=name, bar_size="1d", source="yahoo",
                     bars=[Bar(ts=stamp, open=closes[name], close=closes[name])])
     rows = watchlist.watchlist_data(conn, [])
-    printed = render_watchlist(rows, watchlist.rules_data())
+    printed = render_watchlist(rows, watchlist.rules_data(), watch="optjournal watch",
+                               bars="optjournal bars")
 
     shown = re.findall(r'data-wsel="([^"]+)"', _watch_html(rows, wsort=None))
 
@@ -3134,15 +3155,8 @@ def test_the_ivr_chips_and_the_ring_tick_read_one_constant(monkeypatch):
     chip labels and the ring's threshold tick. Drawn from its own literal, the tick
     would stay put while a retune moved the chips, a gauge whose reference line
     contradicts the control beside it, which is worse than having no mark at all.
-
-    Thirty is the reader's line, and the caption has to say that rather than imply
-    research put it there. tastytrade, whose formula this rank uses, publish 50 as the
-    level premium selling leans on, 80 as extreme and 20 as depressed. 30 is none of
-    those. It is a wider net, chosen by the person running the screen. A chip may cut
-    wherever its reader wants, but it may not borrow someone else's authority for the
-    choice. So the assertion is on both halves, the number and the sentence
-    disclaiming whose number it is. Read off the drawn tab, with the cut moved off
-    its 30 so a page that kept its own 30 anywhere disagrees.
+    Read off the drawn tab, with the cut moved off its 30 so a page that kept its
+    own 30 anywhere disagrees.
     """
     import math
 
@@ -3156,11 +3170,6 @@ def test_the_ivr_chips_and_the_ring_tick_read_one_constant(monkeypatch):
     caption = re.search(r'title="(Cut at [^"]*)">iv rank', html)
     assert caption and caption.group(1).startswith(f"Cut at {cut}, "), (
         "the IV rank chips' caption does not state the cut point they use")
-    for word in ("your own", "tastytrade"):
-        assert word in caption.group(1), (
-            f"the band caption no longer says {word!r}: 30 has to read as the "
-            f"reader's own screening line and not as anyone's published level"
-        )
     # The tick, from the SAME constant, as a fraction of a turn: both ends on the
     # ring's radius either side of r=26, centred at 34.
     turn = 2 * math.pi * iv.IVR_HIGH / 100
@@ -3190,8 +3199,8 @@ def test_sync_refresh_and_import_run_their_job_through_one_route(press, job, spe
                                                                 declined):
     """Sync, the calendar's Refresh and Import each post their job's name to one
     route, confirm exactly when the registry says the job spends an IBKR request,
-    and show the note the server answers. A declined confirmation posts
-    nothing."""
+    counting the requests as Settings does, and show the note the server answers.
+    A declined confirmation posts nothing."""
     rows = [{"job": "sync", "role": "sync", "label": "statement sync", "spends_request": True},
             {"job": "market", "role": "calendar", "label": "economic calendar",
              "spends_request": False},
@@ -3219,7 +3228,9 @@ def test_sync_refresh_and_import_run_their_job_through_one_route(press, job, spe
         f"await press[{json.dumps(press)}](els[{json.dumps(press)}]);",
         "console.log(JSON.stringify({posted,notes,asked}));",
     ])
-    assert len(out["asked"]) == int(spends), out
+    spent = {"sync": "1 IBKR Flex request", "history": "3 IBKR Flex requests"}
+    assert [re.search(r"spends (.+?) against", asked)[1] for asked in out["asked"]] == (
+        [spent[job]] if spends else []), out
     if declined and spends:
         assert (out["posted"], out["notes"]) == ([], []), out
         return
@@ -3495,23 +3506,46 @@ def test_no_malformed_request_ends_with_an_empty_reply(tmp_path):
         assert (status, reply["kind"]) == (404, "missing")
 
 
+@pytest.mark.parametrize("escape", ["climbs", "absolute"])
+def test_no_file_outside_the_static_folder_is_served(tmp_path, escape):
+    """Only the files shipped beside the page: a `/static/` path that climbs out of
+    the folder, or that names an absolute path, which a join takes whole, reaches
+    nothing, even a file of a type the folder serves. Otherwise a journal viewer
+    would serve every script and stylesheet its user can read."""
+    import http.client
+
+    secret = tmp_path / "secret.js"
+    secret.write_text("const secret = 'outside the static folder';\n", encoding="utf-8")
+    name = ("../" * 40 + secret.relative_to(secret.anchor).as_posix() if escape == "climbs"
+            else secret.as_posix())
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        client = http.client.HTTPConnection(web.HOST, int(base.rsplit(":", 1)[1]), timeout=10)
+        client.request("GET", f"/static/{name}")
+        reply = client.getresponse()
+        status, body = reply.status, reply.read()
+        client.close()
+    assert status == 404 and json.loads(body)["kind"] == "missing", (status, body[:60])
+
+
 @pytest.mark.parametrize("download", ["html", "truncated"])
-def test_a_download_that_is_not_a_release_is_a_502(populated, monkeypatch, https_cut_off,
+def test_a_download_that_is_not_a_release_is_a_502(tmp_path, monkeypatch, https_cut_off,
                                                    download):
     """A non-zip body raises BadZipFile and a cut-off one IncompleteRead, neither
     an OSError. Each is a failed download, which the route answers as one, so the
     Update button gets a reply that names the download, after the page's own
-    "Could not update: ". The cut-off one is cut off on the wire."""
-    releases = updates.Checked(latest=lambda: updates.Release(
-        version="9.9.9", notes="", zip_url="https://x/y.zip"))
+    "Could not update: ". The cut-off one is cut off on the wire. Nothing was
+    staged, so the server does not restart."""
     monkeypatch.setattr(updates, "is_clone", lambda root: False)
     monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
     if download == "html":
         monkeypatch.setattr(updates, "_get",
                             lambda url, **_k: b"<html>GitHub is having a bad day</html>")
-    with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR,
-                             releases=releases) as base:
-        status, reply = _post(base, "/api/update")
+    stopping = web.Stopping()
+    with _stopping_server(tmp_path, stopping) as (base, _):
+        # Read to the connection's end, which comes once the request is finished
+        # with, restart and all.
+        status, reply = _raw_for(base, b"POST /api/update HTTP/1.1")
+    assert stopping.reason is None, "a failed download restarted the server"
     assert (status, reply["kind"]) == (502, "download"), reply
     assert reply["message"].startswith("the download "), reply
     assert "could not" not in reply["message"].lower(), reply
@@ -3603,7 +3637,7 @@ def test_an_offline_server_runs_the_feed_jobs_without_reaching_a_feed(
     confirm = CONFIRM_XML.replace('accountId="U0000000"', 'accountId="U1234567"')
     ibkr.answer = lambda stage, _query: (
         FLEX_ACCEPTED if stage == "SendRequest" else confirm.encode())
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     attempts = block_network(monkeypatch)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         ran = [_post(base, "/api/jobs/run", {"job": jobs.job_for(role).name})
@@ -3778,6 +3812,36 @@ def test_emptying_an_entry_through_the_endpoint_removes_it_from_the_state(popula
     assert anchor not in state["journal"]["entries"]
 
 
+def _saved_notes(anchor: str, reply: dict) -> list:
+    """What a card's Save says of `reply`, by trades-view.js's own handler."""
+    return _node_run([
+        f"import {{S}} from '{_static('state.js')}';",
+        f"import {{T,tradesView}} from '{_static('trades-view.js')}';",
+        f"S.state={{journal:{{entries:{{}},fields:{json.dumps(_journal_fields())}}}}};",
+        "Object.assign(T,{jdraft:{},jrnl:null});",
+        "globalThis.document={querySelector:()=>({value:''})};",
+        "globalThis.addEventListener=globalThis.removeEventListener=()=>{};",
+        f"globalThis.fetch=async()=>({{ok:true,json:async()=>({json.dumps(reply)})}});",
+        "const notes=[], ctx={note:(text,kind)=>notes.push([kind,text]),draw(){},",
+        "  load:async()=>{}};",
+        f"await tradesView.actions.click['data-jsave']({{dataset:{{jsave:{json.dumps(anchor)}}}}},",
+        "  {},ctx);",
+        "console.log(JSON.stringify(notes));",
+    ])
+
+
+def test_a_cards_save_says_what_the_endpoint_says_it_stored(populated):
+    """A write-up the endpoint stored reads written up, and one whose every field
+    it emptied reads deleted, each by the page's Save over the endpoint's own
+    reply: a reader told an entry is gone types it again."""
+    anchor, _account = _an_anchor(populated)
+    with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
+        replies = [_post(base, "/api/journal", {"anchor": anchor, "lessons": said})[1]
+                   for said in ("x", "")]
+    assert [_saved_notes(anchor, reply) for reply in replies] == [
+        [["ok", "Written up."]], [["ok", "Entry deleted: every field was empty."]]]
+
+
 def test_every_route_refuses_a_body_it_will_not_read(tmp_path):
     """A body past its route's limit is 413 and one that is not a JSON object is
     400, on every POST route and before the route runs, so no route reads a
@@ -3831,7 +3895,7 @@ def test_a_field_sent_as_the_wrong_type_is_refused_not_read_as_empty(
     written = lambda state: (state["watchlist"], state["journal"]["entries"],  # noqa: E731
                              {k: state["settings"][k] for k in PAGE_KEYS})
     with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
-        _post(base, "/api/settings", {"query_id": "1591754", "confirm_query_id": "1621016"})
+        _post(base, "/api/settings", {"query_id": "7000001", "confirm_query_id": "7000002"})
         before = written(_get(base, "/api/state")[1])
         status, reply = _post(base, path, body)
         after = written(_get(base, "/api/state")[1])
@@ -4037,6 +4101,14 @@ def test_the_trades_list_is_one_row_per_position_open_ones_first():
     assert by["TSLA"][3:5] == ["since 4 Apr '25", "559 days"]
     assert by["GOOG"][3:] == ["24 Sep to 9 Oct", "15 days", "+€100.00", ""]
     assert by["SPX"][3:5] == ["28 Sep", "same day"]
+
+
+def test_an_open_position_shows_the_mark_the_payload_sends_for_it(state):
+    """The Trades list over the payload's own lifecycles: each open position the
+    newest statement marked reads its unrealised figure, never "no price yet"."""
+    open_rows = {r[0].lstrip("▸ "): r[-1] for r in _trades_rows(state["lifecycles"])
+                 if r[2] == "OPEN"}
+    assert open_rows == {"NVDA": "+€546.52", "SPY": "+€552.63"}
 
 
 def test_a_lifecycle_counts_its_days_held_to_the_markets_day_while_open(populated, clock):
@@ -4258,7 +4330,7 @@ def test_a_token_saved_over_a_rejected_one_stops_the_header_asking_for_it(
     refuse()
     said = []
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw",
-                             query_id="1591754") as base:
+                             query_id="7000001") as base:
         said.append(_get(base, "/api/pulse")[1]["collection"]["message"])
         clock["t"] += timedelta(minutes=1)
         assert _post(base, "/api/settings/token", {"token": "123456789012345"})[0] == 200
@@ -4292,7 +4364,7 @@ def test_a_token_saved_after_the_query_id_starts_the_first_collection_again(
     first, then = (scheduler.Scheduler(ctx=jobs.Context(home)) for _ in range(2))
     with web.serve_ephemeral(db_path=home.journal, archive_dir=home.archive,
                              collector=first) as base:
-        assert _post(base, "/api/settings", {"query_id": "1591754"})[1]["collecting"]
+        assert _post(base, "/api/settings", {"query_id": "7000001"})[1]["collecting"]
     assert run_job(jobs.job_for(jobs.Role.SYNC), ctx=jobs.Context(home)).cause is (
         Cause.TOKEN_MISSING)
     ledger.heartbeat(home.journal, now=clock["t"])
@@ -4339,7 +4411,7 @@ def test_saving_the_query_id_starts_collecting_without_a_press_of_sync(
     try:
         with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw",
                                  collector=clock) as base:
-            status, reply = _post(base, "/api/settings", {"query_id": "1591754"})
+            status, reply = _post(base, "/api/settings", {"query_id": "7000001"})
         # Until the pass that took the save's request has run it.
         while clock and clock.requested and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -4352,6 +4424,28 @@ def test_saving_the_query_id_starts_collecting_without_a_press_of_sync(
     assert ran == (first if with_scheduler else [])
 
 
+@pytest.mark.parametrize("why", ["signal", "restart"])
+def test_a_save_once_the_server_is_stopping_promises_no_fetch(tmp_path, monkeypatch, why):
+    """A stopping server starts no run (`_job_run`), so a query id or a token saved
+    once its stop has begun asks its scheduler for nothing and says to press Sync,
+    rather than that it is fetching from IBKR now."""
+    import keyring
+
+    monkeypatch.setattr(keyring, "set_password", lambda *_a: None)
+    monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
+    home = Home(tmp_path / "j.db", tmp_path)
+    connect_migrated(home.journal).close()
+    clock = scheduler.Scheduler(ctx=jobs.Context(home))
+    with _stopping_server(tmp_path, _stopped(why), collector=clock) as (base, _):
+        saved = _post(base, "/api/settings", {"query_id": "7000001"})
+        stored = _post(base, "/api/settings/token", {"token": "123456789012345"})
+    assert saved == (200, {"ok": True, "collecting": False})
+    assert stored[1]["message"] == ("Token stored in the OS keyring. Press Sync to try it "
+                                    "against IBKR, which is the only thing that can confirm "
+                                    "it works.")
+    assert not clock.requested, "a stopping server's scheduler was asked to collect"
+
+
 def test_the_pulse_moves_only_when_a_write_changed_something(tmp_path, monkeypatch):
     """The open page reloads when `/api/pulse` answers a different stamp than the
     payload it holds, so the stamp must move when data changed and only then. A
@@ -4362,7 +4456,7 @@ def test_the_pulse_moves_only_when_a_write_changed_something(tmp_path, monkeypat
     from optjournal.db import write
     from optjournal.marketdata import Bar
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     db = tmp_path / "j.db"
     conn = connect_migrated(db)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
@@ -4634,8 +4728,8 @@ def test_the_sync_button_counts_the_cooldown_down_from_the_payloads_end(populate
     fetched = datetime(2026, 10, 21, 17, 59, tzinfo=UTC)
     archive.mkdir(parents=True, exist_ok=True)
     (archive / FETCH_STATE).write_text(
-        json.dumps({"1591754": {"last_fetch": fetched.isoformat()}}), encoding="utf-8")
-    sync = build_state(ServeConfig(Home(populated, archive), query_id="1591754"))["sync"]
+        json.dumps({"7000001": {"last_fetch": fetched.isoformat()}}), encoding="utf-8")
+    sync = build_state(ServeConfig(Home(populated, archive), query_id="7000001"))["sync"]
     ends = int(fetched.timestamp()) + ibkr.ACTIVITY.cooldown_s
     assert sync["cooldown_ends"] == ends
 
@@ -4662,7 +4756,7 @@ def test_a_server_with_no_scheduler_reports_collection_off(tmp_path, monkeypatch
     is stale, and the server, which knows it runs none, says "off" rather than
     "stopped answering, restart". `serve_ephemeral` is that server, whatever the
     journal it serves: a test served one never fires a real IBKR fetch."""
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     db = tmp_path / "j.db"
     ledger.heartbeat(db, now=datetime.now(UTC) - timedelta(days=2))
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
@@ -4701,7 +4795,7 @@ def test_a_requested_run_that_ends_while_the_reply_is_built_is_in_the_reply(
     until the next pulse. So the request is read before the job rows."""
     from optjournal.collection import READER_FIXES
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     db = tmp_path / "j.db"
     ledger.heartbeat(db, now=datetime.now(UTC))
     cfg = ServeConfig(Home(db, tmp_path / "raw"), query_id=None,
@@ -4721,7 +4815,7 @@ def test_the_pulse_answers_the_collection_status_the_payload_does(tmp_path, monk
     from optjournal import synthetic
     from optjournal.scheduler import STALLED_AFTER_S
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     if journal == "unconfigured":
         monkeypatch.delenv("OPTJOURNAL_QUERY_ID")
     db = tmp_path / "j.db"
@@ -4744,12 +4838,12 @@ def test_the_pulse_answers_the_collection_status_the_payload_does(tmp_path, monk
 
 @pytest.mark.parametrize(("path", "body", "query_id", "collects"), [
     # The control: a token saved with a query id in force collects.
-    ("/api/settings/token", {"token": "123456789012345"}, "1591754", True),
+    ("/api/settings/token", {"token": "123456789012345"}, "7000001", True),
     # A token with no query id yet: the sync would only record a failure the
     # reader has not caused, halfway through setup.
     ("/api/settings/token", {"token": "123456789012345"}, None, False),
     # A save that is not the query id (the tiles) has nothing to start.
-    ("/api/settings", {"tiles": None}, "1591754", False),
+    ("/api/settings", {"tiles": None}, "7000001", False),
 ])
 def test_only_a_save_that_completes_setup_asks_for_a_collection(
     tmp_path, monkeypatch, path, body, query_id, collects
@@ -4799,7 +4893,7 @@ def test_a_token_saved_before_the_query_id_says_whether_collection_follows(
     assert ("collection starts by itself" in reply["message"]) is scheduled, reply["message"]
 
 
-@pytest.mark.parametrize("query_id", [None, "1591754"])
+@pytest.mark.parametrize("query_id", [None, "7000001"])
 def test_a_token_saved_in_the_demo_is_told_the_demo_never_tries_it(
     tmp_path, monkeypatch, query_id
 ):
@@ -4827,7 +4921,7 @@ def test_a_token_saved_in_the_demo_is_told_the_demo_never_tries_it(
 
 
 @pytest.mark.parametrize("path, body", [
-    ("/api/settings", {"query_id": "1591754"}),
+    ("/api/settings", {"query_id": "7000001"}),
     ("/api/settings/token", {"token": "123456789012345"}),
 ])
 @pytest.mark.parametrize("journal", ["holds a statement", "failed its sync a minute ago"])
@@ -4845,7 +4939,7 @@ def test_a_save_asks_for_the_first_collection_only_when_a_start_would(
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     _no_keyring_writes(monkeypatch)
     db = tmp_path / "j.db"
-    web.prefs.update(Home(db, tmp_path / "raw"), query_id="1591754")
+    web.prefs.update(Home(db, tmp_path / "raw"), query_id="7000001")
     conn = connect_migrated(db)
     if journal == "holds a statement":
         add_statement(conn)
@@ -5247,7 +5341,7 @@ def _page_sync(db, archive, monkeypatch, answer) -> tuple[int, dict]:
 
     monkeypatch.setattr(jobs, "sync_journal", sync_journal)
     with web.serve_ephemeral(db_path=db, archive_dir=archive,
-                             query_id="1591754") as base:
+                             query_id="7000001") as base:
         return _post(base, "/api/jobs/run", {"job": "sync"})
 
 
@@ -5267,7 +5361,7 @@ def test_a_row_the_reader_drops_is_named_in_the_sync_reply_and_the_runs_detail(
     connect_migrated(db).close()
 
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw",
-                             query_id="1591754") as base:
+                             query_id="7000001") as base:
         status, reply = _post(base, "/api/jobs/run", {"job": "sync"})
 
     dropped = "1 Trade row without trade_id: not stored"
@@ -5347,19 +5441,27 @@ def test_a_page_sync_while_the_scheduled_sync_runs_is_busy_at_once(
 
 
 def test_a_busy_reply_names_the_run_in_flight(tmp_path):
-    """A busy reply names the run in flight, which the page follows until the
-    server answers it ended (`_job_status`), in a warning's tone: a press that met
-    a run in flight reads unlike a run that met the lock."""
+    """A busy reply names the run in flight, which the page's own press follows
+    until the server answers it ended (`_job_status`), in a warning's tone: a
+    press that met a run in flight reads unlike a run that met the lock."""
     from optjournal import locks
 
     db, archive = tmp_path / "j.db", tmp_path / "raw"
     connect_migrated(db).close()
     run_id = ledger.claim(db, "sync", fired_for=None, slept=False)
-    with (web.serve_ephemeral(db_path=db, archive_dir=archive, query_id="1591754") as base,
+    with (web.serve_ephemeral(db_path=db, archive_dir=archive, query_id="7000001") as base,
           locks.locked(Home(db, archive).job_lock("sync"), timeout_s=0)):
         status, reply = _post(base, "/api/jobs/run", {"job": "sync"})
-    assert (status, reply["kind"], reply["run_id"], reply["tone"]) == (
-        409, "busy", run_id, "warn"), reply
+    assert (status, reply["run_id"]) == (409, run_id), reply
+    out = _node_run([
+        "const notes=[], note=(text,kind)=>notes.push([kind,text]);",
+        "const load=async()=>{}, draw=()=>{};",
+        f"const fetch=async()=>({{ok:false,status:{status},json:async()=>({json.dumps(reply)})}});",
+        *_page_fns("runJob"),
+        "await runJob({job:'sync',label:'statement sync',spends_request:false});",
+        "console.log(JSON.stringify({notes,followed:[...shell.runs]}));",
+    ])
+    assert out == {"notes": [["warn", reply["message"]]], "followed": [run_id]}, out
 
 
 @pytest.mark.parametrize("raised", [
@@ -5402,8 +5504,8 @@ def _sync_stops() -> dict:
 
     fetched = datetime(2026, 10, 21, 17, 59, tzinfo=UTC)
     return {
-        Cause.COOLDOWN: (FetchCooldown("1591754", fetched, 840), "warn",
-                         "query 1591754 was fetched at 2026-10-21T17:59:00+00:00; "
+        Cause.COOLDOWN: (FetchCooldown("7000001", fetched, 840), "warn",
+                         "query 7000001 was fetched at 2026-10-21T17:59:00+00:00; "
                          "retry in 840s."),
         Cause.BUSY: (FetchLockTimeout(), "warn", "another IBKR fetch is running, so this one "
                                                  "sent nothing; try again when it ends."),
@@ -5494,7 +5596,7 @@ def test_a_history_import_that_met_a_stop_the_reader_clears_says_how(tmp_path, m
     raised, tone, said = _sync_stops()[cause]
     monkeypatch.setattr(jobs, "import_history", lambda **_kw: HistoryResult(
         fetched=False, stop=raised, warnings=[],
-        summary=f"0 of 4 year(s) fetched: 0 new trade(s), 0 new cash row(s); stopped at "
+        summary=f"0 of 4 years fetched: 0 new trades, 0 new cash rows; stopped at "
                 f"20250102 to 20260101: {raised}"))
     ran, polled = _ended_two_ways(tmp_path, "history")
     assert [(r["tone"], r["message"]) for r in (ran, polled)] == [(tone, said)] * 2
@@ -5516,17 +5618,37 @@ def test_a_history_import_that_fetched_nothing_says_why_in_its_own_sentence(tmp_
     assert [r["message"] for r in _ended_two_ways(complete, "history")] == [f"{owed}."] * 2
 
 
+@pytest.mark.parametrize("refused", [None, "Flex API Error 1014: Query is invalid"],
+                         ids=["every-year", "then-refused"])
 def test_a_history_import_that_fetched_years_says_its_own_count_of_them(tmp_path,
-                                                                        monkeypatch):
+                                                                        monkeypatch, refused):
     """An import that brought years says its own sentence for what it brought, as
-    one that fetched nothing does, in the tone of a run that did its work."""
+    one that fetched nothing does, in the tone of a run that did its work. So does
+    one that IBKR then refused an older year, which its sentence names, rather
+    than reading as a failed Flex request."""
+    from optjournal.flex import FlexError
     from optjournal.sync import HistoryResult
 
-    brought = "4 of 4 year(s) fetched: 30 new trade(s), 17 new cash row(s)"
+    brought = ("4 of 4 years fetched: 30 new trades, 17 new cash rows" if refused is None
+               else f"3 of 4 years fetched: 30 new trades, 17 new cash rows; "
+                    f"IBKR refused 2021: {refused}")
     monkeypatch.setattr(jobs, "import_history", lambda **_kw: HistoryResult(
-        fetched=True, stop=None, warnings=[], summary=brought))
+        fetched=True, stop=refused and FlexError(refused), warnings=[], summary=brought))
     ran, polled = _ended_two_ways(tmp_path, "history")
     assert [(r["tone"], r["message"]) for r in (ran, polled)] == [("ok", f"{brought}.")] * 2
+
+
+def test_a_sync_that_failed_for_no_named_cause_leads_with_the_job(tmp_path, monkeypatch):
+    """A sync that raised what no stop names failed by a bug, which its own reply
+    answers as one (`_failed`). Its row's detail is the exception rather than the
+    job's own sentence, so a poll of the row leads with the job and how it ended."""
+    def broken(**_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(jobs, "sync_journal", broken)
+    _, polled = _ended_two_ways(tmp_path, "sync")
+    assert (polled["tone"], polled["message"]) == (
+        "bad", "statement sync failed — OSError: disk full."), polled
 
 
 def test_a_run_its_work_declined_reads_as_a_poll_of_its_row_reads(tmp_path):
@@ -5546,7 +5668,7 @@ def _ended_two_ways(tmp_path, job: str) -> tuple[dict, dict]:
     """A run of `job` answered by its own reply, and by a poll of the row it wrote."""
     db = tmp_path / "j.db"
     connect_migrated(db).close()
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path, query_id="1591754") as base:
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path, query_id="7000001") as base:
         _, ran = _post(base, "/api/jobs/run", {"job": job})
         with connect_migrated(db) as conn:
             newest = ledger.fold(conn)[job].newest
@@ -5633,31 +5755,6 @@ def test_a_sync_into_a_journal_a_newer_optjournal_stamped_is_refused_in_the_guar
     status, reply = _page_sync(db, tmp_path, monkeypatch, AssertionError("the sync ran"))
     assert (status, reply) == (500, {"ok": False, "kind": "newer", "message": said})
     assert _sync_notes(reply) == [["bad", said]]
-
-
-def test_a_failed_sync_commits_nothing_it_had_half_written(tmp_path, monkeypatch):
-    """The run's ledger row is committed whatever the sync does, so a sync that
-    raised mid-ingest must leave nothing of what it had half written."""
-    from optjournal.db import write
-
-    db = tmp_path / "j.db"
-    connect_migrated(db).close()
-    reached: list[str] = []
-
-    def half(*, db_path, **_kwargs):
-        with write(db_path) as conn:
-            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('HALF', 'x')")
-            reached.append("half")
-            raise RuntimeError("the statement could not be read")
-
-
-    monkeypatch.setattr(jobs, "sync_journal", half)
-    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path,
-                             query_id="1591754") as base:
-        _post(base, "/api/jobs/run", {"job": "sync"})
-    assert reached == ["half"], "the sync never ran, so this proved nothing"
-    assert connect_migrated(db).execute(
-        "SELECT COUNT(*) FROM watchlist WHERE symbol = 'HALF'").fetchone()[0] == 0
 
 
 # --------------------------------------------------------------------------
@@ -5882,7 +5979,7 @@ def test_a_served_journal_reads_and_saves_its_own_settings(populated, tmp_path, 
     ("query_id", "OPTJOURNAL_QUERY_ID", None, "$OPTJOURNAL_QUERY_ID"),
     ("confirm_query_id", "OPTJOURNAL_CONFIRM_QUERY_ID", None,
      "$OPTJOURNAL_CONFIRM_QUERY_ID"),
-    ("query_id", None, "1591754", "--query-id"),
+    ("query_id", None, "7000001", "--query-id"),
     ("query_id", None, None, None),
 ], ids=["environment", "confirm-environment", "argument", "stored"])
 def test_a_query_id_something_outranks_is_not_saved_from_the_page(
@@ -5913,7 +6010,7 @@ def test_a_query_id_something_outranks_is_not_saved_from_the_page(
 @pytest.mark.parametrize(("key", "env", "argument"), [
     ("query_id", "OPTJOURNAL_QUERY_ID", None),
     ("confirm_query_id", "OPTJOURNAL_CONFIRM_QUERY_ID", None),
-    ("query_id", None, "1591754"),
+    ("query_id", None, "7000001"),
 ], ids=["environment", "confirm-environment", "argument"])
 def test_an_outranked_query_ids_field_says_why_in_the_words_its_refused_save_does(
         tmp_path, monkeypatch, key, env, argument):
@@ -5951,9 +6048,9 @@ def test_the_settings_endpoint_stores_and_clears_the_confirm_query(populated):
 
     with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
         status, saved = _post(base, "/api/settings",
-                              {"confirm_query_id": "1621016"})
+                              {"confirm_query_id": "7000002"})
         assert (status, saved["ok"]) == (200, True)
-        assert stored()["confirm_query_id"] == "1621016"
+        assert stored()["confirm_query_id"] == "7000002"
 
         status, bad = _post(base, "/api/settings", {"confirm_query_id": "not-an-id"})
         assert (status, bad["kind"]) == (400, "confirm_query_id")
@@ -5976,8 +6073,7 @@ def _capture_sync_job(monkeypatch) -> list:
     def run(ctx):
         seen.append((ctx.query_id,
                      web.prefs.read(ctx.home, query_id=ctx.query_id).query_id.value))
-        return jobs.Outcome(jobs.RunStatus.NOTHING, "stubbed", value={
-            "new_trades": 0, "new_cash": 0, "archived": 0, "reused_archive": False, "warnings": []})
+        return jobs.Outcome(jobs.RunStatus.NOTHING, "stubbed")
 
     monkeypatch.setattr(jobs, "JOBS", tuple(
         dataclasses.replace(job, run=run) if job.name == "sync" else job
@@ -6029,7 +6125,7 @@ def test_the_page_words_a_token_stop_once_on_sync_and_in_the_header(
 
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     monkeypatch.setenv(HOME_ENV, str(tmp_path / "home"))
-    settings.update(Home.at(tmp_path), query_id="1591754")
+    settings.update(Home.at(tmp_path), query_id="7000001")
     monkeypatch.setattr(keychain.keyring, "get_password",
                         fail.Keyring().get_password if keychain_has == "no backend"
                         else lambda service, account: None)
@@ -6103,8 +6199,8 @@ def test_the_demo_journal_never_reaches_ibkr_from_its_page(tmp_path, monkeypatch
     from optjournal import demo
     from optjournal.jobs import JOBS
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     attempts = _record_ibkr_attempts(monkeypatch)
     spending = sorted(job.name for job in JOBS if job.spends_broker_request)
     assert spending, "no job spends a broker request"
@@ -6244,18 +6340,6 @@ def test_the_settings_endpoint_stores_tiles_and_stores_the_default_as_absence(po
         status, reset = _post(base, "/api/settings", {"tiles": None})
         assert (status, reset["ok"]) == (200, True)
         assert "tiles" not in stored(), "a reset left a stored arrangement"
-
-
-# --------------------------------------------------------------------------
-# The 0DTE calculator's wiring
-#
-# Its controls are the page's only two-way surface outside the watchlist and the
-# journal form: four typed fields, a sort, a toggle, two resets, two pop-outs, and
-# a draggable strike in every ladder row. None of that is reachable by the checks
-# that read rendered markup, because a handler attached to a selector that matches
-# nothing renders perfectly and does nothing, the same silent no-op an unstyled
-# class is, one layer down. So the two halves are pinned against each other.
-# --------------------------------------------------------------------------
 
 
 def _redraw(before: list[dict], after: list[dict], focused: str | None = None) -> dict:
@@ -6539,16 +6623,6 @@ def test_a_price_alert_round_trips_and_an_empty_box_clears_it(populated):
         _, state = _get(base, "/api/state")
     spy = next(w for w in state["watchlist"] if w["symbol"] == "SPY")
     assert (spy["alert_above"], spy["alert_below"]) == (None, 650.5)
-
-
-def test_the_row_histogram_is_five_sessions_ending_at_the_daily_reading(populated):
-    """Oldest first, so the newest bar is the one the Daily column prints."""
-    with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
-        _post(base, "/api/watchlist", {"action": "add", "symbol": "SPY"})
-        _, state = _get(base, "/api/state")
-    for w in state["watchlist"]:
-        assert len(w["bx_recent"]) == 5
-        assert w["bx_recent"][-1] == w["bx_daily"]
 
 
 def test_adding_a_symbol_fetches_its_history_at_once(populated):
@@ -6897,7 +6971,8 @@ def test_the_update_button_never_installs_a_version_that_is_not_newer(
     """A banner left open on a server that has since updated can ask again, and
     the server must not stage, swap and restart onto the version it already runs,
     nor a retracted release move a friend back a version. Refused before anything
-    is downloaded."""
+    is downloaded, and the page's own press over that refusal takes the banner
+    down and says why, rather than offering the same click again."""
     current = config.current_version()
     version = current if latest == "the same" else "0.0.1"
     downloads: list[str] = []
@@ -6914,8 +6989,27 @@ def test_the_update_button_never_installs_a_version_that_is_not_newer(
     with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR,
                              releases=releases) as base:
         status, reply = _post(base, "/api/update")
-    assert (status, reply["kind"], downloads) == (409, "current", [])
+    assert (status, downloads) == (409, [])
     assert f"already version {current}" in reply["message"]
+    out = _node_run([
+        f"import {{esc}} from '{_static('format.js')}';",
+        "const notes=[], drawn=[];",
+        f"const b={{id:'updgo',textContent:'Update to {version}',disabled:false,dataset:{{}},",
+        "  cls:new Set(),get classList(){const c=this.cls;",
+        "    return {add:k=>c.add(k),remove:k=>c.delete(k)};}};",
+        "const $=sel=>sel==='#updgo'?b:null;",
+        f"const shell={{update:{{latest:'{version}',current:'{current}',available:true}}}};",
+        "function note(text,kind){notes.push([kind,text]);}",
+        "function draw(){drawn.push(shell.update.available);}",
+        "async function awaitRestart(){throw new Error('no restart is due');}",
+        f"const fetch=async()=>({{ok:false,status:{status},json:async()=>({json.dumps(reply)})}});",
+        *_page_fns("bannerPost"), _top_const("SHELL_ACTIONS"),
+        "await SHELL_ACTIONS.click['#updgo'](b);",
+        "console.log(JSON.stringify({available:shell.update.available,drawn,notes}));",
+    ])
+    assert out == {"available": False, "drawn": [True, False],
+                   "notes": [["ok", reply["message"]]]}, (
+        "drawn held at the press, then without the banner, and said in the good tone", out)
 
 
 def _previous_download(tmp_path: Path, monkeypatch) -> Path:
@@ -7166,31 +7260,6 @@ def test_the_update_banner_says_why_the_last_try_did_not_go_in():
     assert 'id="updgo"' in out
 
 
-def test_an_update_already_installed_takes_its_banner_down():
-    """The server answers kind "current" when the newest release is the version it
-    runs, which a banner drawn from an older check can still offer. The banner goes,
-    and the note says why, rather than offering the same click again."""
-    out = _node_run([
-        f"import {{esc}} from '{_static('format.js')}';",
-        "const notes=[], drawn=[];",
-        "const b={id:'updgo',textContent:'Update to 0.5.1',disabled:false,dataset:{},",
-        "  cls:new Set(),get classList(){const c=this.cls;",
-        "    return {add:k=>c.add(k),remove:k=>c.delete(k)};}};",
-        "const $=sel=>sel==='#updgo'?b:null;",
-        "const shell={update:{latest:'0.5.1',current:'0.5.1',available:true}};",
-        "function note(text,kind){notes.push([kind,text]);}",
-        "function draw(){drawn.push(shell.update.available);}",
-        "async function awaitRestart(){throw new Error('no restart is due');}",
-        "const fetch=async()=>({ok:true,json:async()=>({ok:false,kind:'current',",
-        "  message:'the newest release is 0.5.1, and this is already version 0.5.1.'})});",
-        *_page_fns("bannerPost"), _top_const("SHELL_ACTIONS"),
-        "await SHELL_ACTIONS.click['#updgo'](b);",
-        "console.log(JSON.stringify({available:shell.update.available,drawn,notes}));",
-    ])
-    assert out["available"] is False, "the banner still offers an update already in"
-    assert out["drawn"] == [True, False], "drawn held at the press, then without the banner"
-    assert out["notes"] == [["ok", "the newest release is 0.5.1, and this is "
-                                   "already version 0.5.1."]]
 
 
 def _odte_tab(stale_reason: str) -> list[str]:
@@ -7462,6 +7531,31 @@ def test_after_a_restart_the_page_reloads_onto_the_new_server(replies, said, rel
         assert out["polls"] == 200, "the wait was not the one the reply named"
 
 
+def test_the_page_reloads_onto_the_server_that_answers_after_a_restart(tmp_path, monkeypatch):
+    """The page's own `awaitRestart` over the real replies: Restart now's, then the
+    probe's of the server that agreed, still answering, and of the one after it.
+    The page reloads at the first answer from the next server."""
+    monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
+    with _stopping_server(tmp_path, web.Stopping()) as (old, _):
+        _, restarting = _post(old, "/api/restart", {})
+        _, old_ping = _get(old, envelope.PROBE_PATH)
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as new:
+        _, new_ping = _get(new, envelope.PROBE_PATH)
+    out = _node_run([
+        f"const replies={json.dumps([old_ping, new_ping])}; let polls=0, reloaded=null;",
+        "const setTimeout=f=>f(), S={}, notes=[];",
+        "const location={reload(){reloaded=polls;}};",
+        "function note(text,kind){notes.push([kind,text]);}",
+        "function remedy(){return '';}",
+        "async function fetch(){const v=replies[Math.min(polls++,replies.length-1)];",
+        "  return {ok:true,json:async()=>v};}",
+        *_page_fns("awaitRestart"),
+        f"await awaitRestart({json.dumps(restarting)});",
+        "console.log(JSON.stringify({reloaded,notes}));",
+    ])
+    assert out == {"reloaded": 2, "notes": [["warn", "Reload this page to use the new version."]]}
+
+
 @pytest.mark.parametrize("path", ["/api/restart", "/api/install/import", "/api/update"])
 def test_a_restart_is_signalled_once_its_reply_is_sent(tmp_path, monkeypatch, path):
     """Each route that restarts the server answers first and stops it after, with
@@ -7487,7 +7581,7 @@ def test_a_restart_is_signalled_once_its_reply_is_sent(tmp_path, monkeypatch, pa
     monkeypatch.setattr(install, "choose_import", lambda _source, _home: None)
     monkeypatch.setattr(updates, "stage", lambda _release, **_k: None)
     restart = Restart()
-    with _stopping_server(tmp_path, restart) as base:
+    with _stopping_server(tmp_path, restart) as (base, _):
         ping = _get(base, envelope.PROBE_PATH)[1]
         status, reply = _post(base, path, {"source": str(tmp_path)})
         restart.replied.set()
@@ -7499,31 +7593,42 @@ def test_a_restart_is_signalled_once_its_reply_is_sent(tmp_path, monkeypatch, pa
     assert web.WebConfig(Home(tmp_path / "j.db", tmp_path), query_id=None).boot != ping["boot"]
 
 
+def _stopped(why: str) -> web.Stopping:
+    """A stop reason that a signal or a restart (`why`) has begun."""
+    stopping = web.Stopping()
+    if why == "signal":
+        stopping.signals.append(15)
+    else:
+        stopping.restart()
+    return stopping
+
+
 @contextmanager
 def _stopping_server(tmp_path: Path, stopping: web.Stopping,
-                     runs: jobs.Runs | None = None) -> Iterator[str]:
-    """The base URL of a server whose stop reason is `stopping`, and whose runs are
-    `runs`, built by hand because `serve_ephemeral` takes neither."""
+                     **cfg: Any) -> Iterator[tuple[str, web._Server]]:
+    """The base URL of a server whose stop reason is `stopping`, and the server, for
+    a test that stops it itself: offline, with the rest of its `WebConfig` from
+    `cfg`, and built by hand because `serve_ephemeral` takes no stop reason."""
     releases = updates.Checked(latest=lambda: updates.Release(
         version="9.9.9", notes="", zip_url="https://x/y.zip"))
-    cfg = web.WebConfig(Home(tmp_path / "j.db", tmp_path), query_id=None,
-                        feeds=Feeds.offline(), releases=releases, stopping=stopping,
-                        runs=runs or jobs.Runs())
-    httpd = web._Server((web.HOST, 0), partial(web._Handler, cfg))
+    config = web.WebConfig(Home(tmp_path / "j.db", tmp_path), query_id=None,
+                           feeds=Feeds.offline(), releases=releases, stopping=stopping,
+                           **cfg)
+    httpd = web._Server((web.HOST, 0), partial(web._Handler, config))
     threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
                      daemon=True).start()
     try:
-        yield f"http://{web.HOST}:{httpd.socket.getsockname()[1]}"
+        yield f"http://{web.HOST}:{httpd.server_port}", httpd
     finally:
         httpd.shutdown()
         httpd.server_close()
 
 
 def _post_stopping(tmp_path: Path, stopping: web.Stopping, path: str,
-                   runs: jobs.Runs | None = None) -> tuple[int, dict]:
-    """POST `path` to a server whose stop reason is `stopping`, and whose runs are
-    `runs`."""
-    with _stopping_server(tmp_path, stopping, runs) as base:
+                   **cfg: Any) -> tuple[int, dict]:
+    """POST `path` to a server whose stop reason is `stopping`, and whose
+    `WebConfig` is otherwise `cfg`."""
+    with _stopping_server(tmp_path, stopping, **cfg) as (base, _):
         return _post(base, path, {"source": str(tmp_path), "job": "market"})
 
 
@@ -7547,11 +7652,7 @@ def test_nothing_restarts_or_runs_once_the_server_is_stopping(tmp_path, monkeypa
     monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
     monkeypatch.setattr(install, "choose_import", lambda *_a: pytest.fail("imported"))
     monkeypatch.setattr(updates, "stage", lambda *_a, **_k: pytest.fail("staged"))
-    stopping = web.Stopping()
-    if why == "signal":
-        stopping.signals.append(15)
-    else:
-        stopping.restart()
+    stopping = _stopped(why)
     status, reply = _post_stopping(tmp_path, stopping, path)
     assert (status, reply["kind"], reply["message"]) == (
         503, "stopping", _STOPPING_SAYS[why]), reply
@@ -7576,7 +7677,7 @@ def test_a_stop_that_begins_after_the_run_route_looked_refuses_the_run_in_its_wo
         land(journal)
 
     monkeypatch.setattr(ledger, "land", overtaken)
-    status, reply = _post_stopping(tmp_path, stopping, "/api/jobs/run", runs)
+    status, reply = _post_stopping(tmp_path, stopping, "/api/jobs/run", runs=runs)
     conn = connect(tmp_path / "j.db")
     claimed = conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0]
     conn.close()

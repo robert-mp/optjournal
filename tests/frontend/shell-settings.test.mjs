@@ -1,6 +1,6 @@
-/* The collection banner sends the reader to Settings, where they save a query id and
- * go on typing into its field: what they typed while the save was out is what the
- * field holds once the save and its reload land. A save that lands shows the value
+/* In Settings the reader saves a query id or the token and goes on typing into its
+ * field: what they typed while the save was out is what the field holds once the
+ * save and its reload land. A save that lands shows the value
  * stored and says so across its reload, one the server refuses keeps the text to
  * correct, and one that started collecting says so in the server's words. */
 import assert from "node:assert/strict";
@@ -13,9 +13,8 @@ import { $, PAYLOAD, advance, boot, count, press, serve, text } from "./shell.mj
 let saved, answer = null;
 const stored = {};
 serve((method, path, body) => {
-  if (path === "/api/state") return { ...PAYLOAD, settings: { ...PAYLOAD.settings, ...stored },
-    collection: { banner: true, fix: "settings", message: "Add your IBKR Flex query id in Settings." } };
-  if (path !== "/api/settings") return undefined;
+  if (path === "/api/state") return { ...PAYLOAD, settings: { ...PAYLOAD.settings, ...stored } };
+  if (path !== "/api/settings" && path !== "/api/settings/token") return undefined;
   if (!answer) return new Promise((done) => { saved = done; });
   if (answer.ok) Object.assign(stored, body);
   return answer;
@@ -23,23 +22,19 @@ serve((method, path, body) => {
 await boot();
 const type = (sel, value) => { $(sel).value = value; return $(sel).fire("input"); };
 
-test("the banner's Open Settings opens the panel, and is not offered over it", async () => {
-  await press("#collectfix");
-  assert.ok($("#qid"), "the panel is drawn");
-  assert.equal($("#collectfix"), null);
-});
-
-for (const [field, save] of [["#qid", "#qidsave"], ["#cqid", "#cqidsave"]]) {
+for (const [field, save, posts, reply] of [["#qid", "#qidsave", 1, { ok: true }],
+  ["#cqid", "#cqidsave", 2, { ok: true }],
+  ["#tok", "#toksave", 3, { ok: true, present: true, account: "reader", message: "Token stored." }]]) {
   test(`${field} keeps what was typed while its save was out`, async () => {
     if (!$(field)) await press("#cog");
-    await type(field, " 1591754 ");
+    await type(field, " 7000001 ");
     const saving = press(save);
     await advance(100);
-    await type(field, "15917540");
-    saved({ ok: true });
+    await type(field, "70000010");
+    saved(reply);
     await saving;
-    assert.equal(count("POST /api/settings"), field === "#qid" ? 1 : 2);
-    assert.equal($(field).value, "15917540");
+    assert.equal(count("POST /api/settings") + count("POST /api/settings/token"), posts);
+    assert.equal($(field).value, "70000010");
   });
 }
 

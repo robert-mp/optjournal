@@ -19,7 +19,7 @@ Three consequences worth stating because they are easy to "fix" wrongly:
   span gives, so its underlying is planned over that span: a roll's holds are
   each short, and planned one by one they would pad a daily chart too little
   and ask for an hourly series it never draws. A contract's own closes are its
-  episode's. An episode on no card, a contract the archive holds no fills for
+  episode's. An option on no card, a contract the archive holds no fills for
   (``Verdict.SNAPSHOT_ONLY``), is planned over its own window, as Holdings
   replays it.
 
@@ -58,7 +58,6 @@ from optjournal.bars import (
 )
 from optjournal.cards import Books
 from optjournal.db import open_journal, write
-from optjournal.fills import underlying
 from optjournal.marketdata import (
     SOURCE,
     VOL_GRID,
@@ -182,19 +181,16 @@ def bars_manifest(
             keep_underlying((opening.underlying or "").strip() if stated else "",
                             opening.first_fill_at, card.closed_at)
     # Each option's own closes, which the vol solve reads, across its own hold; and
-    # a holding on no card (held from before the archive, no fill), replayed alone.
-    for episode in (e for category in ibkr.POSITION_CATEGORIES
-                    for e in books[category].report.episodes):
+    # an option on no card (held from before the archive, no fill), replayed alone.
+    for episode in books[ibkr.OPT].report.episodes:
         _grid, start, end = window(episode.opened_at, episode.closed_at, moment)
-        if episode.asset_category == ibkr.OPT and end > start:
+        if end > start:
             keep(BarRequest(conid=episode.conid, symbol=episode.symbol,
                             bar_size=VOL_GRID, start=start, end=end, kind="option",
                             may_vanish=True))
         if id(episode) not in on_card:
-            keep_underlying(
-                (episode.underlying_symbol or "").strip() if episode.asset_category == ibkr.OPT
-                else underlying(episode.underlying_symbol, episode.symbol).strip(),
-                episode.opened_at, episode.closed_at)
+            keep_underlying((episode.underlying_symbol or "").strip(),
+                            episode.opened_at, episode.closed_at)
 
     # Watched symbols: one merely watched is in no position, so only this asks
     # for its bars.

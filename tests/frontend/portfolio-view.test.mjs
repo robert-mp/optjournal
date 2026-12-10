@@ -127,11 +127,9 @@ test("a row's value, cost basis and unrealised print as charged, through the one
 });
 
 test("the record is the row's own, as the server words it for optjournal history too", () => {
-  /* `d` is a row the snapshot still holds whose episode fills have closed since. */
-  hold([pos("a"), pos("b", { record: "entry missing" }), pos("c", { record: "snapshot only" }),
-    pos("d", { record: "entry missing" })]);
+  hold([pos("a"), pos("b", { record: "entry missing" }), pos("c", { record: "snapshot only" })]);
   assert.deepEqual($$("tbody tr[data-replay]").map((tr) => cells(tr).at(-1)),
-    ["complete", "entry missing", "snapshot only", "entry missing"]);
+    ["complete", "entry missing", "snapshot only"]);
 });
 
 test("each record short of complete that a row shows is explained once, in the server's words", () => {

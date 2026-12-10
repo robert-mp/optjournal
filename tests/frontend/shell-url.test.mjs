@@ -64,6 +64,12 @@ test("beside the stepper is the month's net P&L as charged, in the currency on s
   assert.deepEqual([text("#period .ppl"), $("#period .ppl").classList.contains("pos")], ["+$123.45", true]);
 });
 
+test("a currency with no symbol is named once, on its button and on the options button", async () => {
+  await reread((st) => ({ ...st, fx: { base: "CHF", quotes: [{ ...USD, code: "CAD" }] } }));
+  assert.deepEqual([$("#vpop").querySelectorAll("[data-ccy]").map((b) => b.textContent), text("#vbtn")],
+    [["CHF", "CAD"], "0DTE · CHF ▾"]);
+});
+
 test("the view options' account line counts the accounts the statements name", async () => {
   const said = [];
   for (const n of [0, 1, 2]) {

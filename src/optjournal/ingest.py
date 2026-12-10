@@ -42,9 +42,8 @@ from optjournal.statement import (
 from optjournal.stored import UNPRICED_CLOSE, FxRate, original
 
 #: How much to trust each Flex query, when both describe the same fill: the
-#: kinds' own ranks, by the `source_kind` their rows store. An unknown value ranks
-#: 0 so a source added later cannot silently outrank either of these by accident --
-#: it has to be given a rank, deliberately.
+#: kinds' own ranks, by the `source_kind` their rows store. A source added later
+#: has no rank until it is given one here, deliberately.
 SOURCE_RANK: dict[str, int] = {kind.source_kind: kind.rank
                                for kind in (ibkr.ACTIVITY, ibkr.CONFIRM)}
 
@@ -404,7 +403,7 @@ def _stored_rank(conn, trade_id: Any) -> int | None:
     ).fetchone()
     if row is None:
         return None
-    return SOURCE_RANK.get(row["source_kind"], 0)
+    return SOURCE_RANK[row["source_kind"]]
 
 
 def _ingest_trades(conn, fills, source_file: str, result: IngestResult,
@@ -426,7 +425,7 @@ def _ingest_trades(conn, fills, source_file: str, result: IngestResult,
     rate of exactly 1.0 and nothing about it is estimated. A fill with no rate at
     all (`FxRate.MISSING`) is stored at 1.0.
     """
-    incoming_rank = SOURCE_RANK.get(source_kind, 0)
+    incoming_rank = SOURCE_RANK[source_kind]
     unconverted: Counter[str] = Counter()
     for fill in fills:
         stored_rank = _stored_rank(conn, fill.trade_id)

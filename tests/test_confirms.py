@@ -619,7 +619,7 @@ def test_a_confirm_archive_is_named_for_the_session_it_holds(tmp_path, monkeypat
                                   'fromDate="20260928" toDate="20260928"').encode()
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", lambda *_a: payload)
-    result = flex.fetch_confirms("1621016", archive_dir=tmp_path,
+    result = flex.fetch_confirms("7000002", archive_dir=tmp_path,
                                  from_date=None, to_date=None, force=True, interactive=False)
     assert result.raw_path.name == "confirm-20260928.xml"
     assert result.raw_path.read_bytes() == payload

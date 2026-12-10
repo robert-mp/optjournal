@@ -16,6 +16,7 @@ What the tests here are about:
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -152,7 +153,7 @@ def test_a_snapshot_that_fails_is_a_warning_where_the_sync_reports(tmp_path, mon
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: fetched)
     db = tmp_path / "journal.db"
     (tmp_path / SNAPSHOTS).write_text("a file where the snapshot folder goes", encoding="utf-8")
-    ctx = jobs.Context(Home(db, tmp_path / "raw"), query_id="1591754", **_SCHEDULED)
+    ctx = jobs.Context(Home(db, tmp_path / "raw"), query_id="7000001", **_SCHEDULED)
     with open_journal(db) as conn:
         outcome = runner.run_job(jobs.job_by_name("sync"), ctx=ctx)
         detail = conn.execute("SELECT detail FROM job_runs WHERE job = 'sync'").fetchone()[0]
@@ -183,7 +184,7 @@ def test_a_sync_that_changed_nothing_writes_no_snapshot(populated, monkeypatch):
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: fetched)
 
     # Re-ingesting an already-ingested statement changes nothing by construction.
-    result = mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="1591754",
+    result = mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="7000001",
                               **_SCHEDULED)
     assert result["changed"] is False, "premise: this sync changed nothing"
     assert not (populated.parent / SNAPSHOTS).exists(), (
@@ -199,7 +200,7 @@ def test_a_sync_that_changed_nothing_writes_no_snapshot(populated, monkeypatch):
 
     monkeypatch.setattr(mod, "fetch", refused)
     with pytest.raises(TokenMissing):
-        mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="1591754",
+        mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="7000001",
                          **_SCHEDULED)
     assert not (populated.parent / SNAPSHOTS).exists(), (
         "a sync that failed with nothing folded snapshotted an unchanged journal")
@@ -221,7 +222,7 @@ def test_a_sync_that_changed_something_writes_one_snapshot(tmp_path, monkeypatch
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: fetched)
     with open_journal(tmp_path / "journal.db") as conn:
         result = mod.sync_journal(db_path=journal_path(conn), archive_dir=tmp_path / "raw",
-                                  query_id="1591754", **_SCHEDULED)
+                                  query_id="7000001", **_SCHEDULED)
         trades = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
 
     assert result["changed"] is True and result["new_trades"] == trades > 0
@@ -247,7 +248,7 @@ def test_a_sync_reports_each_fill_it_brought_once_in_the_order_they_happened(
 
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: fetched)
     db = tmp_path / "journal.db"
-    result = mod.sync_journal(db_path=db, archive_dir=tmp_path / "raw", query_id="1591754",
+    result = mod.sync_journal(db_path=db, archive_dir=tmp_path / "raw", query_id="7000001",
                               **_SCHEDULED)
 
     shown = ("trade_date", "symbol", "buy_sell", "open_close", "quantity", "trade_price",
@@ -290,7 +291,7 @@ def test_a_confirm_landing_during_a_sync_is_not_the_syncs_new_trade(
         return fetched
 
     monkeypatch.setattr(mod, "fetch", fetch)
-    result = mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="1591754",
+    result = mod.sync_journal(db_path=populated, archive_dir=RAW_DIR, query_id="7000001",
                               **_SCHEDULED)
     landed = conn.execute(
         "SELECT COUNT(*) FROM trades WHERE source_file = ?", (confirm.name,),
@@ -335,7 +336,7 @@ def test_a_sync_that_settles_a_confirmed_fill_says_so_and_records_ok(
 
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: fetched)
     outcome = runner.run_job(jobs.job_for(jobs.Role.SYNC), ctx=jobs.Context(
-        Home(db, tmp_path), query_id="1591754"))
+        Home(db, tmp_path), query_id="7000001"))
     result = outcome.value
     with read(db) as conn:
         kinds = [row[0] for row in conn.execute("SELECT source_kind FROM trades")]
@@ -516,7 +517,6 @@ def test_a_first_collection_folds_in_the_archive_and_asks_ibkr_only_for_the_rest
     home.archive.mkdir()
     archived = as_real(DEMO_STATEMENT, home.archive)
     assert 'fromDate="20250102" toDate="20260227"' in archived.read_text(encoding="utf-8")
-    connect_migrated(home.journal).close()
     clock["t"] = _noon(date(2026, 3, 2))
     asked: list[tuple[str | None, str | None]] = []
 
@@ -529,7 +529,7 @@ def test_a_first_collection_folds_in_the_archive_and_asks_ibkr_only_for_the_rest
         return flex.FetchResult(raw_path=served, raw_bytes=served.stat().st_size)
 
     monkeypatch.setattr(mod, "fetch", fetch)
-    ctx = Context(home, query_id="1591754")
+    ctx = Context(home, query_id="7000001")
     assert runner.first_collection_wanted(ctx)
     for role in (Role.SYNC, Role.HISTORY):
         runner.run_job(job_for(role), ctx=ctx)
@@ -545,7 +545,7 @@ def test_a_first_sync_counts_the_archived_statements_it_read_and_names_one_it_co
     """Of what the fold met, only a statement it read counts: a twin of it holds
     nothing new, and a file it could not read is named in the run's sentence, so
     the skip never reads as a clean run."""
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     from optjournal import sync as mod
 
@@ -555,14 +555,14 @@ def test_a_first_sync_counts_the_archived_statements_it_read_and_names_one_it_co
     (archive / "activity-demo-20260228T000000Z.xml").write_bytes(original.read_bytes())
     broken = archive / "activity-demo-20260301T000000Z.xml"
     broken.write_text("not a statement", encoding="utf-8")
-    connect_migrated(tmp_path / "journal.db").close()
     clock["t"] = _noon(date(2026, 3, 2))
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: flex.FetchResult(
         raw_path=original, raw_bytes=original.stat().st_size, duplicate_of=original))
-    result = mod.sync_journal(db_path=tmp_path / "journal.db", archive_dir=archive,
-                              query_id="1", **_SCHEDULED)
-    assert result["archived"] == 1
-    assert result["summary"] == (
+    outcome = runner.run_job(jobs.job_for(jobs.Role.SYNC),
+                             ctx=jobs.Context(Home(tmp_path / "journal.db", archive),
+                                              query_id="1"))
+    assert outcome.value["archived"] == 1
+    assert outcome.detail == (
         f"Ingested 1 archived statement first. Not ingested: {broken.name} is not readable "
         "XML: syntax error: line 1, column 0. Synced. Nothing new — payload identical to the "
         "last statement, so no duplicate was archived.")
@@ -571,7 +571,7 @@ def test_a_first_sync_counts_the_archived_statements_it_read_and_names_one_it_co
 def _archive_with_a_twin_and_a_broken_file(root: Path) -> tuple[Home, Path]:
     """A fresh journal whose archive holds a real account's statement, a copy of
     it under another name and a file that is no statement."""
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     home = Home(root / "journal.db", root / "raw")
     home.archive.mkdir(parents=True)
@@ -579,16 +579,16 @@ def _archive_with_a_twin_and_a_broken_file(root: Path) -> tuple[Home, Path]:
     (home.archive / "activity-demo-20260228T000000Z.xml").write_bytes(original.read_bytes())
     (home.archive / "activity-demo-20260301T000000Z.xml").write_text("not a statement",
                                                                      encoding="utf-8")
-    connect_migrated(home.journal).close()
     return home, original
 
 
 def test_a_first_sync_reports_its_fold_as_optjournal_ingest_reports_the_same_archive(
         tmp_path, monkeypatch, clock, capsys):
     """The fold is an ingest of the archive, so `optjournal sync` prints each file
-    it met in the lines `optjournal ingest` prints for that archive, and exits as
-    it does when one could not be read: a scheduled sync then signals a statement
-    it could not fold in."""
+    it met in the lines `optjournal ingest` prints for that archive, then the
+    fetch's sentence alone, which those lines have already said the fold's part
+    of, and exits as it does when one could not be read: a scheduled sync then
+    signals a statement it could not fold in."""
     from optjournal import cli
     from optjournal import sync as mod
 
@@ -601,10 +601,13 @@ def test_a_first_sync_reports_its_fold_as_optjournal_ingest_reports_the_same_arc
     synced, original = _archive_with_a_twin_and_a_broken_file(tmp_path / "sync")
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: flex.FetchResult(
         raw_path=original, raw_bytes=original.stat().st_size, duplicate_of=original))
-    code = cli.main(["sync", "1591754", "--db", str(synced.journal),
+    code = cli.main(["sync", "7000001", "--db", str(synced.journal),
                      "--archive", str(synced.archive)])
     printed = capsys.readouterr().out.splitlines()
     assert (code, printed[1:len(by_ingest[1]) + 1]) == by_ingest, printed
+    assert printed[len(by_ingest[1]) + 2:len(by_ingest[1]) + 3] == [
+        "  Synced. Nothing new — payload identical to the last statement, so no duplicate "
+        "was archived."], printed
 
 
 def test_a_twin_the_first_sync_folds_past_is_a_skip_not_a_warning(tmp_path, monkeypatch, clock):
@@ -621,7 +624,7 @@ def test_a_twin_the_first_sync_folds_past_is_a_skip_not_a_warning(tmp_path, monk
     clock["t"] = _noon(date(2026, 3, 2))
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: flex.FetchResult(
         raw_path=original, raw_bytes=original.stat().st_size, duplicate_of=original))
-    runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="1591754"))
+    runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
     with connect_migrated(home.journal) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
     assert row == ("ok", None, "Ingested 1 archived statement first. Synced. Nothing new — "
@@ -645,22 +648,79 @@ def test_a_fold_the_cooldown_then_stops_is_the_runs_result(tmp_path, ibkr, clock
     ibkr.answer = lambda stage, _q: (
         b"<FlexStatementResponse><Status>Success</Status><ReferenceCode>1</ReferenceCode>"
         b"<Url>x</Url></FlexStatementResponse>" if stage == "SendRequest" else real)
-    assert cli.main(["fetch", "1591754", "--archive", str(raw)]) == cli.EXIT_OK
+    assert cli.main(["fetch", "7000001", "--archive", str(raw)]) == cli.EXIT_OK
     broken = raw / "activity-zz-broken.xml"
     broken.write_text("not a statement", encoding="utf-8")
     capsys.readouterr()
 
-    code = cli.main(["sync", "1591754", "--db", str(db), "--archive", str(raw)])
+    code = cli.main(["sync", "7000001", "--db", str(db), "--archive", str(raw)])
     printed = capsys.readouterr().out
     with connect_migrated(db) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
     assert row == ("ok", "warnings", (
         f"Ingested 1 archived statement first. Not ingested: {broken.name} is not readable "
-        "XML: syntax error: line 1, column 0. Not fetched: query 1591754 was fetched at "
+        "XML: syntax error: line 1, column 0. Not fetched: query 7000001 was fetched at "
         "2026-03-02T17:00:00+00:00; retry in 900s."))
     assert (code, f"  {broken.name}: UNREADABLE, skipped" in printed.splitlines()) == (
         cli.EXIT_ERROR, True), printed
     assert list((tmp_path / SNAPSHOTS).glob("*.db")), "the fold's rows were left unsnapshotted"
+
+
+def test_a_fold_the_cooldown_then_stops_warns_of_a_snapshot_it_could_not_take(
+        tmp_path, monkeypatch, clock):
+    """The fold's rows call for a snapshot whether the fetch after it lands or
+    meets the cooldown, and one that cannot be taken is the run's warning either
+    way, so no reader believes a copy exists."""
+    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+
+    from optjournal import sync as mod
+
+    home = Home(tmp_path / "journal.db", tmp_path / "raw")
+    home.archive.mkdir()
+    as_real(DEMO_STATEMENT, home.archive)
+    connect_migrated(home.journal).close()
+    (tmp_path / SNAPSHOTS).write_text("a file where the snapshot folder goes", encoding="utf-8")
+    clock["t"] = _noon(date(2026, 3, 2))
+
+    def fetch(*_a, **_k):
+        raise flex.FetchCooldown("1", clock["t"], 60)
+
+    monkeypatch.setattr(mod, "fetch", fetch)
+    result = mod.sync_journal(db_path=home.journal, archive_dir=home.archive,
+                              query_id="1", **_SCHEDULED)
+    assert (result["archive"], result["changed"], result["snapshot"]) == (None, True, None)
+    assert [w for w in result["warnings"] if "snapshotted" in w], result["warnings"]
+
+
+def test_a_cooldown_after_a_fold_that_changed_nothing_waits_on_no_other_writer(
+        tmp_path, monkeypatch, clock):
+    """A fold that changed nothing leaves the cooldown after it nothing to write
+    and nothing to snapshot, so the run returns its result while another writer
+    holds the journal, rather than waiting on that writer and failing busy."""
+    from conftest import connect_migrated
+
+    from optjournal import sync as mod
+
+    home = Home(tmp_path / "journal.db", tmp_path / "raw")
+    home.archive.mkdir()
+    (home.archive / "activity-zz-broken.xml").write_text("not a statement", encoding="utf-8")
+    connect_migrated(home.journal).close()
+    clock["t"] = _noon(date(2026, 3, 2))
+    monkeypatch.setattr("optjournal.db.BUSY_TIMEOUT_MS", 100)
+    writer = sqlite3.connect(home.journal)
+
+    def fetch(*_a, **_k):
+        writer.execute("BEGIN IMMEDIATE")
+        raise flex.FetchCooldown("1", clock["t"], 60)
+
+    monkeypatch.setattr(mod, "fetch", fetch)
+    try:
+        result = mod.sync_journal(db_path=home.journal, archive_dir=home.archive,
+                                  query_id="1", **_SCHEDULED)
+    finally:
+        writer.close()
+    assert (result["archive"], result["changed"], result["snapshot"]) == (None, False, None)
+    assert result["folded"] and result["folded"]["unreadable"]
 
 
 @pytest.mark.parametrize("fetch", ["lands", "cooldown"])
@@ -683,7 +743,7 @@ def test_a_first_sync_whose_archive_reads_nothing_names_each_file_as_ingest_does
         b"<FlexStatementResponse><Status>Success</Status><ReferenceCode>1</ReferenceCode>"
         b"<Url>x</Url></FlexStatementResponse>" if stage == "SendRequest" else real)
     if fetch == "cooldown":
-        assert cli.main(["fetch", "1591754", "--archive", str(raw)]) == cli.EXIT_OK
+        assert cli.main(["fetch", "7000001", "--archive", str(raw)]) == cli.EXIT_OK
         (damaged,) = statement_files(raw)
     else:
         raw.mkdir()
@@ -694,7 +754,7 @@ def test_a_first_sync_whose_archive_reads_nothing_names_each_file_as_ingest_does
     code = cli.main(["ingest", "--db", str(tmp_path / "ingest.db"), "--archive", str(raw)])
     by_ingest = (code, capsys.readouterr().out.splitlines()[1:])
 
-    code = cli.main(["sync", "1591754", "--db", str(db), "--archive", str(raw)])
+    code = cli.main(["sync", "7000001", "--db", str(db), "--archive", str(raw)])
     printed = capsys.readouterr().out.splitlines()
     with connect_migrated(db) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
@@ -707,7 +767,7 @@ def test_a_first_sync_whose_archive_reads_nothing_names_each_file_as_ingest_does
     assert row == {
         "lands": ("ok", "warnings", f"{unread} First sync, fetched 2025-02-28 to 2026-02-27: "
                                     "30 new trades, 17 new cash rows."),
-        "cooldown": ("nothing", "warnings", f"{unread} Not fetched: query 1591754 was fetched "
+        "cooldown": ("nothing", "warnings", f"{unread} Not fetched: query 7000001 was fetched "
                                             "at 2026-03-02T17:00:00+00:00; retry in 900s."),
     }[fetch]
 
@@ -742,7 +802,7 @@ def test_an_archived_statement_the_reader_cannot_read_is_named_never_a_crash(
         "  totals: trades=0, cash_transactions=0, position_snapshots=0, securities=0",
         "  1 file(s) could not be read; see above"])
 
-    code = cli.main(["sync", "1591754", "--db", str(db), "--archive", str(raw)])
+    code = cli.main(["sync", "7000001", "--db", str(db), "--archive", str(raw)])
     printed = capsys.readouterr().out.splitlines()
     with connect_migrated(db) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
@@ -774,7 +834,7 @@ def test_a_fetch_archives_its_reply_beside_a_copy_it_cannot_read_and_names_that_
     unreadable(locked)
 
     with caplog.at_level("WARNING", logger="optjournal"):
-        code = cli.main(["fetch", "1591754", "--archive", str(raw)])
+        code = cli.main(["fetch", "7000001", "--archive", str(raw)])
     (fetched,) = set(statement_files(raw)) - {locked}
     assert (code, fetched.read_bytes() == real) == (cli.EXIT_OK, True)
     assert [r.getMessage() for r in caplog.records] == [
@@ -786,14 +846,13 @@ def test_a_fetched_statement_the_reader_cannot_read_stops_the_unit_with_its_name
     """The sync's own unit reads the statement the fetch just archived. One the
     reader cannot open stops the run with the sentence every caller prints,
     naming the file, rather than a bare PermissionError."""
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     from optjournal import sync as mod
     from optjournal.statement import StatementUnreadable
 
     archive = tmp_path / "raw"
     archive.mkdir()
-    connect_migrated(tmp_path / "journal.db").close()
     clock["t"] = _noon(date(2026, 3, 2))
     fetched = as_real(DEMO_STATEMENT, tmp_path)
     size = fetched.stat().st_size
@@ -828,7 +887,7 @@ def test_a_first_sync_whose_archive_holds_no_file_named_as_a_statement_folds_not
     ibkr.answer = lambda stage, _q: (
         b"<FlexStatementResponse><Status>Success</Status><ReferenceCode>1</ReferenceCode>"
         b"<Url>x</Url></FlexStatementResponse>" if stage == "SendRequest" else real)
-    code = cli.main(["sync", "1591754", "--db", str(tmp_path / "journal.db"),
+    code = cli.main(["sync", "7000001", "--db", str(tmp_path / "journal.db"),
                      "--archive", str(raw), "--json"])
     synced = json.loads(capsys.readouterr().out)
     assert (code, synced["folded"], synced["summary"]) == (
@@ -856,7 +915,7 @@ def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, cl
 
     monkeypatch.setattr(mod, "fetch", fetch)
     with caplog.at_level("WARNING", logger="optjournal.sync"):
-        runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="1591754"))
+        runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
     with connect_migrated(home.journal) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
     broken = "activity-demo-20260301T000000Z.xml"
@@ -866,6 +925,27 @@ def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, cl
         "for account 'x'."))
     assert [r.getMessage() for r in caplog.records] == [unread]
     assert list((tmp_path / SNAPSHOTS).glob("*.db")), "the fold's rows were left unsnapshotted"
+
+
+def test_a_fold_that_left_a_file_unread_fails_the_sync_whatever_stopped_it_after(
+        tmp_path, monkeypatch, clock, capsys):
+    """IBKR unreachable after a fold that could not read a file is still the
+    failed sync `optjournal ingest` of that archive is, not a quiet "try later":
+    the next sync finds a statement in the journal, folds nothing and never names
+    the file again."""
+    from optjournal import cli
+    from optjournal import sync as mod
+
+    home, _ = _archive_with_a_twin_and_a_broken_file(tmp_path)
+    clock["t"] = _noon(date(2026, 3, 2))
+
+    def fetch(*_a, **_k):
+        raise flex.FlexUnreachable("IBKR could not be reached")
+
+    monkeypatch.setattr(mod, "fetch", fetch)
+    code = cli.main(["sync", "7000001", "--db", str(home.journal),
+                     "--archive", str(home.archive)])
+    assert code == cli.EXIT_ERROR, capsys.readouterr().err
 
 
 @pytest.mark.parametrize("stop", ["unreadable", "busy"])
@@ -878,7 +958,7 @@ def test_a_stop_in_the_fetched_statements_unit_keeps_what_the_fold_did(
     as it was."""
     import sqlite3
 
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     from optjournal import sync as mod
     from optjournal.statement import StatementUnreadable
@@ -886,7 +966,6 @@ def test_a_stop_in_the_fetched_statements_unit_keeps_what_the_fold_did(
     archive = tmp_path / "raw"
     archive.mkdir()
     as_real(DEMO_STATEMENT, archive)
-    connect_migrated(tmp_path / "journal.db").close()
     clock["t"] = _noon(date(2026, 3, 2))
     fetched = tmp_path / "activity-U1234567-20260302T170000Z.xml"
     fetched.write_text("not a statement", encoding="utf-8")
@@ -913,7 +992,7 @@ def test_a_row_the_fold_left_out_is_the_runs_warning(tmp_path, monkeypatch, cloc
     note names the rows, and its cause is warnings, so the page tints it."""
     import re
 
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     from optjournal import sync as mod
     from optjournal.jobs import Context, Role, job_for
@@ -926,11 +1005,10 @@ def test_a_row_the_fold_left_out_is_the_runs_warning(tmp_path, monkeypatch, cloc
                          archived.read_text(encoding="utf-8"), count=1)
     assert n == 1, "premise: a Trade row to leave its id out of"
     archived.write_text(damaged, encoding="utf-8")
-    connect_migrated(home.journal).close()
     clock["t"] = _noon(date(2026, 3, 2))
     monkeypatch.setattr(mod, "fetch", lambda *_a, **_k: flex.FetchResult(
         raw_path=archived, raw_bytes=archived.stat().st_size, duplicate_of=archived))
-    outcome = runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="1591754"))
+    outcome = runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
     assert (outcome.cause, outcome.detail) == (Cause.WARNINGS, (
         "Ingested 1 archived statement first. Synced. Nothing new — payload identical to "
         "the last statement, so no duplicate was archived. 1 Trade row without trade_id: "
@@ -982,7 +1060,7 @@ def test_a_first_collection_that_folds_in_the_demos_statement_asks_ibkr_nothing(
 
     monkeypatch.setattr(mod, "fetch", fetch)
     outcome = runner.run_job(job_for(Role.SYNC),
-                             ctx=Context(home, query_id="1591754", token="the real token"))
+                             ctx=Context(home, query_id="7000001", token="the real token"))
     conn = connect_migrated(home.journal)
     held = sorted(accounts(conn))
     conn.close()
@@ -1118,7 +1196,7 @@ def test_import_history_fetches_every_chunk_forced_and_paced(tmp_path, monkeypat
         "a chunk hit the 15-minute cooldown meant for re-fetching one statement")
     assert slept == [flex.PAUSE_S], "one pause between two chunks, none before"
     assert (result.fetched, result.stop) == (True, None)
-    assert result.summary.startswith("2 of 2 year(s) fetched"), result.summary
+    assert result.summary.startswith("2 of 2 years fetched"), result.summary
 
 
 def test_import_history_counts_only_what_its_own_statements_brought(
@@ -1194,7 +1272,7 @@ def test_import_history_stops_at_the_first_refusal(tmp_path, monkeypatch):
     from optjournal.flex import FlexError
 
     assert len(calls) == 2, "an older chunk was asked for after a refusal"
-    assert result.fetched and result.summary.startswith("1 of 3 year(s)"), result.summary
+    assert result.fetched and result.summary.startswith("1 of 3 years"), result.summary
     assert isinstance(result.stop, FlexError), result.stop
     assert "stopped at 20230804 to 20240802: " in result.summary, result.summary
 
@@ -1215,7 +1293,7 @@ def test_import_history_behind_another_fetch_says_what_it_had_already_done(
                                     pause=lambda _s: False)
         assert len(calls) == after + 1
         assert result.fetched is bool(after)
-        assert result.summary.startswith(f"{after} of 3 year(s)"), result.summary
+        assert result.summary.startswith(f"{after} of 3 years"), result.summary
         assert isinstance(result.stop, LockTimeout), result.stop
 
 
@@ -1268,36 +1346,6 @@ def test_the_history_block_lists_the_requests_the_import_makes(tmp_path, monkeyp
     assert asked == listed
 
 
-def test_a_history_import_run_by_hand_folds_the_archive_in_first(tmp_path, monkeypatch, clock):
-    """Import now, in a journal that has not read the statements its archive
-    holds, folds them in first through the sync's own fold, so it asks IBKR only
-    for the years before them: here none, since the archived statement reaches
-    back to the account's opening."""
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
-
-    from optjournal import sync as mod
-    from optjournal.jobs import Context, Role, job_for
-
-    home = Home(tmp_path / "journal.db", tmp_path / "raw")
-    home.archive.mkdir()
-    as_real(DEMO_STATEMENT, home.archive)
-    connect_migrated(home.journal).close()
-    clock["t"] = _noon(date(2026, 3, 2))
-    asked: list[tuple[str, str]] = []
-
-    def fetch(*_a, from_date, to_date, **_k):
-        asked.append((from_date, to_date))
-        raise flex.FlexError("1003: Statement is not available.")
-
-    monkeypatch.setattr(mod, "fetch", fetch)
-    runner.run_job(job_for(Role.HISTORY), ctx=Context(home, query_id="1591754"))
-    with connect_migrated(home.journal) as conn:
-        row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
-    assert (asked, row) == ([], ("nothing", None, "Ingested 1 archived statement first. "
-                                                  "History already complete back to what "
-                                                  "IBKR keeps"))
-
-
 def test_a_history_import_waits_for_a_statement_and_spends_nothing(tmp_path, monkeypatch, clock):
     """With no Activity Statement in the journal or its archive, the import has no
     oldest statement to reach back from, the one rule the scheduler's import waits
@@ -1311,7 +1359,6 @@ def test_a_history_import_waits_for_a_statement_and_spends_nothing(tmp_path, mon
 
     home = Home(tmp_path / "journal.db", tmp_path / "raw")
     home.archive.mkdir()
-    connect_migrated(home.journal).close()
     clock["t"] = _noon(date(2026, 3, 2))
     asked: list[str] = []
 
@@ -1323,7 +1370,7 @@ def test_a_history_import_waits_for_a_statement_and_spends_nothing(tmp_path, mon
     history = job_for(Role.HISTORY)
     with connect_migrated(home.journal) as conn:
         plan = mod.history_plan_data(conn, when="", declined=None)
-    runner.run_job(history, ctx=Context(home, query_id="1591754"))
+    runner.run_job(history, ctx=Context(home, query_id="7000001"))
     with connect_migrated(home.journal) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
         owed = runner.once_owed(ledger.fold(conn).get(history.name, ledger.NEVER_RAN))

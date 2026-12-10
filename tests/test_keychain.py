@@ -207,17 +207,17 @@ def test_a_token_stored_behind_a_stuck_call_is_read_at_once(monkeypatch):
     not wait out the stuck call's deadlines. Otherwise the page's Save says
     "press Sync" while no read can see the token it just stored."""
     release, calls = threading.Event(), []
-    store: dict[str, str] = {}
+    store: dict[tuple[str, str], str] = {}
 
     def get_password(service, account):
         calls.append(1)
         if len(calls) == 1:
             release.wait(30)
-        return store.get(account)
+        return store.get((service, account))
 
     monkeypatch.setattr(keychain.keyring, "get_password", get_password)
     monkeypatch.setattr(keychain.keyring, "set_password",
-                        lambda service, account, token: store.__setitem__(account, token))
+                        lambda s, a, t: store.__setitem__((s, a), t))
     monkeypatch.setattr(keychain, "KEYRING_TIMEOUT_S", 0.1)
     try:
         with pytest.raises(keychain.TokenUnreadable):
@@ -237,17 +237,17 @@ def test_a_token_saved_with_every_call_stuck_is_still_read(monkeypatch):
     import time
 
     release, calls = threading.Event(), []
-    store: dict[str, str] = {}
+    store: dict[tuple[str, str], str] = {}
 
     def get_password(service, account):
         calls.append(1)
         if len(calls) <= keychain.KEYRING_MAX_PENDING:
             release.wait(30)                 # stuck until the test ends
-        return store.get(account)
+        return store.get((service, account))
 
     monkeypatch.setattr(keychain.keyring, "get_password", get_password)
     monkeypatch.setattr(keychain.keyring, "set_password",
-                        lambda service, account, token: store.__setitem__(account, token))
+                        lambda s, a, t: store.__setitem__((s, a), t))
     monkeypatch.setattr(keychain, "KEYRING_TIMEOUT_S", 0.05)
     try:
         for _ in range(100):
@@ -297,11 +297,12 @@ def test_a_read_never_returns_an_answer_asked_for_before_it_began(monkeypatch, c
     request on it. So a read waits for such a call to finish and asks itself."""
     import time
 
-    store = {keychain.keyring_account(): "OLD-TOKEN-1111"}
+    entry = (keychain.KEYRING_SERVICE, keychain.keyring_account())
+    store = {entry: "OLD-TOKEN-1111"}
     looked_up = threading.Event()
 
     def slow(service, account):
-        value = store[account]                # looked up at once...
+        value = store[service, account]       # looked up at once...
         looked_up.set()
         time.sleep(0.3)                       # ...answered 0.3s later
         return value
@@ -320,7 +321,7 @@ def test_a_read_never_returns_an_answer_asked_for_before_it_began(monkeypatch, c
     # On the event, not a sleep, because a Windows runner can take over 50ms to
     # start the thread, and then the "earlier" read looks up the NEW token.
     assert looked_up.wait(5), "premise: the earlier read reached the keyring"
-    store[keychain.keyring_account()] = "NEW-TOKEN-2222"       # written by another process
+    store[entry] = "NEW-TOKEN-2222"                            # written by another process
     try:
         assert keychain.read_token() == "NEW-TOKEN-2222"
     finally:
@@ -328,7 +329,8 @@ def test_a_read_never_returns_an_answer_asked_for_before_it_began(monkeypatch, c
     assert first["token"] == "OLD-TOKEN-1111"
 
 
-def _slow(seconds: float, store: dict[str, str], asked: threading.Event | None = None):
+def _slow(seconds: float, store: dict[tuple[str, str], str],
+          asked: threading.Event | None = None):
     """A `get_password` that answers every call, `seconds` after it is asked, and
     sets `asked` when a call arrives."""
     import time
@@ -337,7 +339,7 @@ def _slow(seconds: float, store: dict[str, str], asked: threading.Event | None =
         if asked is not None:
             asked.set()
         time.sleep(seconds)
-        return store.get(account)
+        return store.get((service, account))
 
     return get_password
 
@@ -350,7 +352,8 @@ def test_a_read_behind_a_slow_answer_says_the_keychain_is_slow(monkeypatch):
 
     asked = threading.Event()
     monkeypatch.setattr(keychain.keyring, "get_password",
-                        _slow(0.3, {keychain.keyring_account(): "tok"}, asked))
+                        _slow(0.3, {(keychain.KEYRING_SERVICE, keychain.keyring_account()):
+                                    "tok"}, asked))
     first = threading.Thread(target=lambda: keychain.read_token(timeout_s=2.0))
     first.start()
     assert asked.wait(5), "premise: the first read is in the keyring"
@@ -373,10 +376,10 @@ def test_a_burst_of_saves_against_a_working_keychain_is_never_refused(monkeypatc
     merely pending, and only calls stuck for good refuse it."""
     import time
 
-    store: dict[str, str] = {}
+    store: dict[tuple[str, str], str] = {}
     monkeypatch.setattr(keychain.keyring, "get_password", _slow(0.3, store))
     monkeypatch.setattr(keychain.keyring, "set_password",
-                        lambda service, account, token: store.__setitem__(account, token))
+                        lambda s, a, t: store.__setitem__((s, a), t))
     readers = []
     try:
         for i in range(4):
@@ -490,7 +493,7 @@ def _the_pages_save(tmp_path, monkeypatch, capsys) -> str:
 def _a_job(tmp_path, monkeypatch, capsys) -> str:
 
 
-    ctx = jobs.Context(Home(tmp_path / "j.db", tmp_path), query_id="1591754")
+    ctx = jobs.Context(Home(tmp_path / "j.db", tmp_path), query_id="7000001")
     return runner.run_job(jobs.job_by_name("sync"), ctx=ctx).detail
 
 

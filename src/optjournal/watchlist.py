@@ -39,6 +39,7 @@ from optjournal.feeds import Feeds
 from optjournal.iv import IvRank
 from optjournal.iv import band as iv_band
 from optjournal.net import FetchError
+from optjournal.outcome import plural
 from optjournal.trend import bucket, bxtrender_short
 from optjournal.vol import (
     WEEK_SESSIONS,
@@ -218,8 +219,7 @@ IV_RANK_MAX_AGE_S = 15 * 60
 QUOTE_WORKERS = 8
 
 
-def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds, *,
-                     force: bool = False) -> int:
+def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     """Fetch the next earnings date for symbols whose stored one is stale.
 
     Returns how many it stored, so the page knows whether its payload is now
@@ -244,8 +244,8 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds, *,
             if row is None:
                 continue
             checked = row["earnings_checked_at"]
-            if (not force and checked and (now - clock.read_stamp(checked)
-                                           ).total_seconds() < EARNINGS_MAX_AGE_S):
+            if checked and (now - clock.read_stamp(checked)
+                            ).total_seconds() < EARNINGS_MAX_AGE_S:
                 continue
             due.append(name)
     if not due:
@@ -611,7 +611,7 @@ def rules_data() -> WatchRules:
         "rank_midpoint": vol.RANK_MIDPOINT,
         "params": trend.PARAMS_CAPTION,
         "bands": trend.BANDS_SOURCE,
-        "rank_bands": vol.RANK_BANDS_SOURCE,
+        "rank_bands": vol.RANK_BANDS_SOURCE.format(ivr_high=iv.IVR_HIGH),
         "ivr_bands": iv.IVR_BANDS_SOURCE,
         "ivr_source": iv.IVR_SOURCE,
         "ivr_cost": f"{_said(iv.REQUESTS)} requests per symbol",
@@ -759,7 +759,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
             #: One close more than `vol.MIN_RETURNS`, the fewest returns a vol is
             #: stated over, is the fewest closes it is stated from.
             "realised_vol_why": None if realised is not None else _REALISED_VOL_WHY.format(
-                sessions=f"{len(series)} session{'' if len(series) == 1 else 's'}",
+                sessions=plural(len(series), "session"),
                 fewest=f"{_said(vol.MIN_RETURNS + 1)} closes"),
             "expected_move_5d": session_move(last, realised, WEEK_SESSIONS),
             #: B-Xtrender's short arm over daily closes, and its one-session

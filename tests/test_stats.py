@@ -1,10 +1,12 @@
-"""`stats.py` at its own interface, for the rules the payload does not pin.
+"""The P&L figures and what they are read beside, for the rules the payload does
+not pin: the scoreboard, the cohorts and the ranking (`stats`), the FX quotes
+(`stored.fx_quotes`), and the cards, events and calendar days a reversal or a split
+order is drawn in (`strategies`), each at its own interface or through
+`build_state`.
 
-The scoreboard, the cohorts and the FX quotes run on every `build_state`, so the
-payload suite exercises them. The cases here are the ones it cannot see, mostly a
-`None` against a zero or a filter boundary: the shapes that survive a refactor
-because a payload still parses and a page still renders, while the number quietly
-stops meaning what it says.
+The cases are mostly a `None` against a zero or a filter boundary: the shapes that
+survive a refactor because a payload still parses and a page still renders, while
+the number quietly stops meaning what it says.
 """
 
 from __future__ import annotations
@@ -17,9 +19,11 @@ from conftest import add_statement, connect_migrated, journal_of, journal_path
 
 from optjournal.cards import Books
 from optjournal.cli import main
+from optjournal.costs import build_costs
 from optjournal.history import build_history
 from optjournal.money import Money
 from optjournal.scope import EVERYTHING, FillScope
+from optjournal.scope import costs as costs_scope
 from optjournal.stats import month_stats, odte_cohorts, open_book, stats_data
 from optjournal.stored import fx_quotes
 
@@ -239,9 +243,7 @@ def test_the_history_scoreboard_is_the_dashboards(book, tmp_path, capsys):
 
 
 def test_a_period_with_no_wins_reports_no_average_win_not_a_zero(conn):
-    """The same rule one level up, in `stats_data`.
-
-    `avg_win` and `avg_loss` are None until a period has a win or a loss to
+    """`avg_win` and `avg_loss` are None until a period has a win or a loss to
     average, and a month with no closed round trip is ordinary in this journal.
     A zero payload there reads as "the average win was $0.00", which invites the
     conclusion that trades closed flat rather than that none closed at all.
@@ -596,6 +598,23 @@ def test_0dte_counts_the_half_of_a_reversal_its_position_holds(conn, tmp_path):
             odte["rest"]["net_pnl"]["base"], odte["rest"]["closes"]) == (-50.0, 1, 300.0, 1)
 
 
+def test_a_reversal_s_half_carries_its_share_of_the_taxes_as_of_the_commission(conn):
+    """The sale through zero above, taxed 2.00: the half 0DTE keeps is 1 of its 2
+    contracts, so it carries half the sale's taxes, as it carries half its
+    commission."""
+    _leg(conn, conid="1", order_id="10", at="2026-09-14 10:00:00", qty=1, proceeds=-200.0,
+         pnl=None, expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="11", at="2026-09-18 10:00:00", qty=-2, proceeds=1000.0,
+         pnl=300.0, open_close="C;O", expiry="2026-09-18")
+    _leg(conn, conid="1", order_id="12", at="2026-09-18 15:00:00", qty=1, proceeds=-550.0,
+         pnl=-50.0, expiry="2026-09-18")
+    conn.execute("UPDATE trades SET taxes = -2.0 WHERE ib_order_id = '11'")
+    conn.commit()
+
+    [options] = build_costs(conn, scope=costs_scope(["0DTE"], Books(conn).report)).by_category
+    assert (options.fills, options.commission.base, options.taxes.base) == (2, 1.5, 1.0)
+
+
 def test_0dte_keeps_the_whole_of_a_reversal_both_of_whose_positions_it_holds(conn, tmp_path):
     """A short put sold on expiry day is bought through zero that morning (`C;O`)
     for +300, and the long it opens is sold that afternoon for -50. Both positions
@@ -674,9 +693,9 @@ def test_a_reversal_through_zero_scores_the_long_and_the_short_apart(conn):
 
 
 def test_a_spreads_legs_expiring_together_stay_one_event(conn):
-    """The other half: a vertical opened as one decision expires as two IBKR
-    orders at 16:20:00, and those ARE one event (one campaign), so the day
-    detail still names the spread rather than two single legs."""
+    """A vertical opened as one decision expires as two IBKR orders at 16:20:00,
+    and those ARE one event (one campaign), so the day detail still names the
+    spread rather than two single legs."""
     _leg(conn, conid="1", order_id="1001", at="2026-09-01 10:00:00", qty=-1,
          proceeds=200.0, pnl=None, put_call="P")
     _leg(conn, conid="2", order_id="1002", at="2026-09-01 10:00:01", qty=1,
@@ -1320,18 +1339,18 @@ def test_net_liquidation_is_every_accounts_newest_summary_summed(conn):
     assert month_stats(conn, "2026-08").net_liq_base is None
 
 
-def _billed(conn: sqlite3.Connection, trade_id: str, *, category: str, symbol: str,
-            currency: str, commission: float, billed_in: str, base: float) -> None:
-    """One fill whose commission IBKR billed in `billed_in`, `base` in the base."""
+def _billed(conn: sqlite3.Connection, trade_id: str, *, symbol: str, commission: float,
+            base: float) -> None:
+    """One USD option fill whose commission IBKR billed in USD, `base` in the base."""
     conn.execute(
         "INSERT INTO trades (trade_id, ib_exec_id, transaction_id, ib_order_id,"
         " account_id, trade_date, date_time, asset_category, symbol, conid, quantity,"
         " trade_price, currency, fx_rate_to_base, proceeds, proceeds_base,"
         " ib_commission, ib_commission_base, ib_commission_currency, raw, source_file,"
-        " first_seen_at) VALUES (?,?,?,?,'U1','2026-03-02','2026-03-02 10:00:00',?,?,?,"
-        " 1,1.0,?,1.0,-100.0,-100.0,?,?,?,'{}','t.xml','now')",
-        (trade_id, trade_id, trade_id, f"o{trade_id}", category, symbol, f"c{trade_id}",
-         currency, commission, base, billed_in),
+        " first_seen_at) VALUES (?,?,?,?,'U1','2026-03-02','2026-03-02 10:00:00','OPT',?,?,"
+        " 1,1.0,'USD',1.0,-100.0,-100.0,?,?,'USD','{}','t.xml','now')",
+        (trade_id, trade_id, trade_id, f"o{trade_id}", symbol, f"c{trade_id}", commission,
+         base),
     )
 
 
@@ -1339,12 +1358,8 @@ def test_commission_is_a_cost_with_one_sign_wherever_it_is_reported(conn):
     """A charge is a positive cost and a credit a negative one, on the scoreboard,
     on an episode and on an order's leg as on the Costs tab. IBKR states a charge
     negative and a credit, its adjustment of a per-order minimum, positive."""
-    from optjournal.costs import build_costs
-
-    _billed(conn, "charge", category="OPT", symbol="SPY P500", currency="USD",
-            commission=-1.0, billed_in="USD", base=-0.9)
-    _billed(conn, "credit", category="OPT", symbol="SPY P510", currency="USD",
-            commission=0.25, billed_in="USD", base=0.225)
+    _billed(conn, "charge", symbol="SPY P500", commission=-1.0, base=-0.9)
+    _billed(conn, "credit", symbol="SPY P510", commission=0.25, base=0.225)
     assert build_costs(conn, scope=FillScope()).by_category[0].commission.base == pytest.approx(
         0.675)
     assert month_stats(conn, None).commissions == Money(

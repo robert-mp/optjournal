@@ -22,9 +22,9 @@ number under a label that does not describe it.
 WHY THIS IS NOT A MODELLED NUMBER. `stdev(log returns) * sqrt(252)` is arithmetic
 over broker-stated prices -- no option model, no assumption about a distribution's
 tails, nothing solved. So the watchlist stays OUTSIDE the modelled-number
-quarantine, and the modules that may import `blackscholes` stay at two. That list
-IS the quarantine; growing it for a convenience column would be the expensive kind
-of small decision.
+quarantine, and the modules that import `blackscholes` stay at two, `replay` and
+`demo`. Those two ARE the quarantine; growing it for a convenience column would be
+the expensive kind of small decision.
 
 The watchlist's expected move follows from the same input and inherits the same
 character: one standard deviation of what the stock has ALREADY been doing,
@@ -97,7 +97,7 @@ RANK_MIN_WINDOWS = 120
 #: range, so it needs no external calibration and no import. Above it means nearer
 #: this year's high than its low, which is a statement the arithmetic supports.
 #:
-#: The IV rank chips' 30 (`iv.IVR_HIGH`) is deliberately NOT carried over, and
+#: The IV rank chips' cut (`iv.IVR_HIGH`) is deliberately NOT carried over, and
 #: this is not the median either, which is the thing a reader is most likely to
 #: assume it is. MEASURED over 253 trailing 21-session windows of real fetched
 #: closes, the share of windows sitting above this midpoint is 8.3% (PLTR), 15.4%
@@ -109,10 +109,12 @@ RANK_MIN_WINDOWS = 120
 RANK_MIDPOINT = 50.0
 
 #: Where the cut point came from and what it does not claim, as one string, which
-#: `optjournal watch`'s footer prints after the midpoint.
+#: `optjournal watch`'s footer prints after the midpoint. `{ivr_high}` is the IV
+#: rank chips' cut, which `watchlist.rules_data` fills in from `iv.IVR_HIGH`: `iv`
+#: imports this module.
 RANK_BANDS_SOURCE = (
-    "the middle of this symbol's own year of realised vol; IV rank's 30 is your "
-    "own screening line on implied vol, a different measure, and is deliberately "
+    "the middle of this symbol's own year of realised vol; IV rank's {ivr_high:.0f} is "
+    "your own screening line on implied vol, a different measure, and is deliberately "
     "not carried over"
 )
 

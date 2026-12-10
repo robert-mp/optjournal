@@ -48,7 +48,7 @@ from optjournal.config import (
     holds_journal,
     swap_state,
 )
-from optjournal.db import probe_accounts
+from optjournal.db import check_opens, probe_accounts
 from optjournal.envelope import UPDATE_FAILED_ENV
 
 log = logging.getLogger(__name__)
@@ -125,21 +125,35 @@ def _remove(folder: Path) -> None:
         shutil.rmtree(folder, onexc=writable)
 
 
-def _holds_statements(home: Home) -> bool:
+def _holds_statements(home: Home, *, immutable: bool = False) -> bool:
     """Whether `home` holds the reader's statements: its journal names an account,
     or its archive holds a file named as an Activity Statement. By the name, read
-    or not: a file that does not read may still be the reader's only copy."""
-    return bool(probe_accounts(home.journal)) or any(
+    or not: a file that does not read may still be the reader's only copy.
+    `immutable` as `probe_accounts` takes it."""
+    return bool(probe_accounts(home.journal, immutable=immutable)) or any(
         home.archive.glob(f"{ibkr.ACTIVITY.prefix}*.xml"))
+
+
+def _opens(home: Home) -> bool:
+    """Whether this release opens the journal in `home`, someone else's folder
+    (`check_opens`, immutable), or there is none to open."""
+    if not home.journal.exists():
+        return True
+    try:
+        check_opens(home.journal, immutable=True)
+    except (Refused, sqlite3.Error):
+        return False
+    return True
 
 
 def relocate(source: Path, home: Path) -> list[str]:
     """Move a journal's data from `source` into `home`. Returns what moved.
 
     Refuses (`Refused`) when `home` already holds statements, when either
-    journal is in use or unreadable, or when the move fails partway. An empty
-    journal in `home` is moved aside to `home/replaced-<stamp>/`, with its
-    `-wal` and `-shm`: left beside the new database, SQLite would apply that
+    journal is in use, when the source journal is unreadable or one this release
+    cannot open (`check_opens`), or when the move fails partway. An empty or
+    unreadable journal in `home` is moved aside to `home/replaced-<stamp>/`, with
+    its `-wal` and `-shm`: left beside the new database, SQLite would apply that
     WAL to it and report the import as malformed.
 
     ALL OR NOTHING, because half a move splits the journal: `journal.db` in the
@@ -161,6 +175,8 @@ def relocate(source: Path, home: Path) -> list[str]:
                 "relocate", f"an earlier move left part of the journal in {hidden}: move "
                             f"what it holds back into {source}, then start again")
     _release(source)
+    if Home.at(source).journal.exists():
+        check_opens(Home.at(source).journal)
     # An unreadable journal in the home has no statements to protect, and is set
     # aside as it is, with its `-wal` and `-shm`. One in use is refused.
     with contextlib.suppress(_Unreadable):
@@ -228,7 +244,9 @@ def _is_optjournal(directory: Path) -> bool:
 
 
 def previous_journals(home: Home, *, search_root: Path | None = None) -> list[Path]:
-    """Other optjournal downloads holding a journal with statements, newest first.
+    """Other optjournal downloads holding the reader's statements (`_holds_statements`,
+    the rule `relocate` keeps a home by), newest first. Never one whose journal this
+    release would not open (`_opens`), which moved home would leave it unopenable.
 
     Empty unless `home` holds no statements (`_holds_statements`): a reader with
     data of their own is not offered someone else's. Never lists this install's own folder, which
@@ -254,12 +272,20 @@ def previous_journals(home: Home, *, search_root: Path | None = None) -> list[Pa
                 continue
             # Immutable: a read-only open of a WAL journal still creates its
             # `-wal` and `-shm`, and a scan leaves someone else's folder as it was.
-            if (_is_optjournal(child)
-                    and probe_accounts(Home.at(child).journal, immutable=True)):
+            if (_is_optjournal(child) and _holds_statements(Home.at(child), immutable=True)
+                    and _opens(Home.at(child))):
                 found.append(child)
             elif depth > 1:
                 frontier.append((child, depth - 1))
-    return sorted(found, key=lambda p: Home.at(p).journal.stat().st_mtime, reverse=True)
+    return sorted(found, key=_dated, reverse=True)
+
+
+def _dated(download: Path) -> float:
+    """When a download was last used: its journal's last write, or for one holding
+    only `raw/`, its folder's time, which moves when a file in it is made or removed
+    and not when rows are written."""
+    journal = Home.at(download).journal
+    return (journal if journal.exists() else download).stat().st_mtime
 
 
 class LastStart(TypedDict, total=False):

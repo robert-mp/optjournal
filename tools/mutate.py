@@ -56,10 +56,6 @@ assert sys.platform != "win32", "tools/mutate.py runs on macOS and Linux only"
 #: The checkout this file sits in, which the clones copy.
 ROOT = Path(__file__).resolve().parents[1]
 
-#: The variable naming the mutant a clone's suite runs under, so the test that
-#: places every mutant in the code does not count the one applied as gone.
-MUTANT_ENV = "OPTJOURNAL_MUTANT"
-
 #: The folder in the surveyed checkout holding its map and verdicts. It ignores
 #: itself, as pytest's and ruff's caches do, and no clone carries it.
 CACHE = ".mutate-cache"
@@ -330,7 +326,6 @@ def _pytest(source: Path, clone: Path, *args: str, timeout_s: float,
     # A clone measures one mutant after another, and a module's bytecode cached
     # under one of them must never be the code the next one runs.
     environ["PYTHONDONTWRITEBYTECODE"] = "1"
-    environ[MUTANT_ENV] = mutant.key if mutant else ""
     environ |= env or {}
     report = clone.parent / f"{clone.name}.xml"
     report.unlink(missing_ok=True)
@@ -465,7 +460,7 @@ def _git(source: Path, clone: Path) -> None:
             shutil.copy2(there, own / here)
 
 
-def _changed(folder: Path, since_ns: int, mutated: Path | None = None) -> bool:
+def _changed(folder: Path, since_ns: int, mutated: Path | None) -> bool:
     """Whether anything in `folder` was made, written, moved, removed or given another
     mode since `since_ns`, a `time.time_ns()`: each moves an entry's change time,
     which no program can set back. Not `mutated`, the module the survey wrote a
@@ -815,8 +810,8 @@ class _Cache:
                 staged.replace(self.folder / name)
 
 
-def run_all(mutants: Sequence[Mutant], *, source: Path, jobs: int = 1,
-            count: bool = False, remap: bool = False) -> Survey:
+def run_all(mutants: Sequence[Mutant], *, source: Path, jobs: int, count: bool,
+            remap: bool) -> Survey:
     """Every mutant in `mutants`, in clones of `source`.
 
     Each of `jobs` workers reuses one clone, taking each mutant out again before

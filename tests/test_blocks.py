@@ -770,7 +770,15 @@ def test_allocation_folds_a_stock_and_its_options_into_one_holding(conn):
     assert by["MRVL"]["share"] == pytest.approx(-20 / 510)
     assert sum(r["net"] for r in al["rows"]) + al["cash"] == pytest.approx(al["nav"])
     assert (al["other"], al["other_share"]) == (None, None), "nothing beyond them"
-    assert [r["holding"] for r in al["rows"]] == ["TSLA", "MRVL"]
+
+
+def test_allocation_ranks_a_holding_by_its_size_whatever_its_sign(conn):
+    """A large short option is the account's biggest exposure, so it leads the
+    Portfolio tab's list above a smaller long rather than sinking below it."""
+    snap = _alloc_fixture(conn)
+    snap("2026-09-24", "5", "NVDA  260918C00200000", "NVDA", "OPT", -2000.0, 0.5)
+    conn.commit()
+    assert [r["holding"] for r in allocation_data(conn)["rows"]] == ["NVDA", "TSLA", "MRVL"]
 
 
 def test_allocation_names_what_the_nav_counts_beyond_the_book_and_cash(conn):

@@ -22,7 +22,7 @@ from optjournal.costs import (
     categorise_fee,
 )
 from optjournal.history import build_history
-from optjournal.scope import FillScope
+from optjournal.scope import FillScope, Scope
 from optjournal.scope import costs as costs_scope
 
 # `currency` and `ib_commission_currency` are separate columns on purpose: IBKR
@@ -144,7 +144,7 @@ def test_fees_are_never_narrowed_by_the_scope(conn):
     add_fill(conn, "1", asset="OPT", commission=-2.00)
     add_cash(conn, "f1", amount=-1.30)
     scopes = [FillScope.of(c) for c in (None, ["OPT"], ["STK"], ["OPT", "STK", "CASH"])]
-    for scope in [*scopes, FillScope.of(["OPT"], fill_ids={"1"})]:
+    for scope in [*scopes, FillScope.of(["OPT"], kept=Scope(fill_ids=frozenset({"1"})))]:
         r = build_costs(conn, scope=scope)
         assert r.unattributable.base == pytest.approx(1.30), scope
 
@@ -378,7 +378,7 @@ def test_a_fill_subset_narrows_within_the_categories(conn):
     add_fill(conn, "a", asset="OPT", commission=-2.00)
     add_fill(conn, "b", asset="OPT", commission=-3.00)
     add_fill(conn, "c", asset="STK", commission=-9.00)
-    scope = FillScope.of(["OPT"], fill_ids={"a"}, subset="0DTE")
+    scope = FillScope.of(["OPT"], kept=Scope(fill_ids=frozenset({"a"})), subset="0DTE")
     r = build_costs(conn, scope=scope)
     assert r.attributable.base == pytest.approx(2.00)
     assert r.fills == 1
@@ -386,15 +386,12 @@ def test_a_fill_subset_narrows_within_the_categories(conn):
 
 
 def test_a_subset_matching_nothing_reports_zeros_not_everything(conn):
-    """The failure mode a dropped clause produces.
-
-    An empty fill set is a subset that matched nothing (an account with no 0DTE
-    trades), and is different from None. Its clause is `IN ()`, which matches no
-    row; dropping the clause instead would widen the report back to the whole
-    scope.
+    """An empty fill set is a subset that matched nothing (an account with no 0DTE
+    trades), and is different from None, which is no subset: read as None, it
+    would widen the report back to the whole scope.
     """
     add_fill(conn, "a", asset="OPT", commission=-2.00)
-    r = build_costs(conn, scope=FillScope.of(["OPT"], fill_ids=frozenset()))
+    r = build_costs(conn, scope=FillScope.of(["OPT"], kept=Scope(fill_ids=frozenset())))
     assert r.attributable.base == 0.0
     assert r.fills == 0
     assert r.by_category == []
@@ -403,7 +400,7 @@ def test_a_subset_matching_nothing_reports_zeros_not_everything(conn):
 def test_no_fill_subset_is_distinct_from_an_empty_one(conn):
     add_fill(conn, "a", asset="OPT", commission=-2.00)
     assert not FillScope.of(["OPT"]).is_subset
-    assert FillScope.of(["OPT"], fill_ids=frozenset()).is_subset
+    assert FillScope.of(["OPT"], kept=Scope(fill_ids=frozenset())).is_subset
     assert build_costs(
         conn, scope=FillScope.of(["OPT"])
     ).attributable.base == pytest.approx(2.00)
@@ -415,8 +412,8 @@ def test_the_odte_subset_narrows_a_journal_that_has_some(tmp_path):
     the expiry-day close of a position held for a month.
 
     The demo statement carries a purpose-built 0DTE trade (opened and closed on
-    expiry day), so the subset is a PROPER narrowing, with fewer fills than the
-    category and a cost above zero: a filter that always returns nothing fails.
+    expiry day), so the subset is a PROPER narrowing: that round trip's two fills,
+    of the five whose trade date is their expiry, and a cost above zero.
     """
     from optjournal.ingest import ingest_file
     from optjournal.synthetic import build_demo_statement
@@ -429,7 +426,7 @@ def test_the_odte_subset_narrows_a_journal_that_has_some(tmp_path):
     options = build_costs(conn, scope=FillScope.of(["OPT"]))
     odte = build_costs(conn, scope=costs_scope(
         ["0DTE"], lambda category: build_history(conn, asset_category=category)))
-    assert 0 < odte.fills < options.fills
+    assert odte.fills == 2 < options.fills, "the 0DTE round trip's fills alone"
     assert 0 < odte.attributable.base < options.attributable.base
 
 
@@ -567,7 +564,8 @@ def test_the_report_leads_with_the_midpoint_only_while_part_of_it_is_estimated(c
     for asked, headline in (("OPT", 2.00), ("CASH", 3.10)):
         data = broker_costs_data(build_costs(conn, scope=FillScope.of([asked])))
         assert data["totals"]["friction"]["headline_base"] == pytest.approx(headline)
-        total = next(line for line in render_friction(data, remedy=None).splitlines()
+        total = next(line for line in render_friction(
+            data, remedy=None, again="optjournal friction").splitlines()
                      if line.startswith("  total"))
         assert total.split()[1] == f"{headline:,.2f}", asked
 
@@ -601,7 +599,7 @@ def test_the_notes_under_the_tables_are_the_blocks_words_which_friction_prints(c
         "fees_refunded": None,
         "withholding_refunded": None,
     }
-    text = render_friction(data, remedy=None)
+    text = render_friction(data, remedy=None, again="optjournal friction")
     assert [note in text for note in data["notes"].values() if note] == [True] * 5, text
     assert broker_costs_data(build_costs(conn, scope=FillScope.of(["CASH"])))["notes"][
         "credit"] is None
@@ -648,7 +646,8 @@ def test_friction_counts_a_line_that_nets_to_zero_under_its_section_instead(conn
     add_cash(conn, "f3", amount=-0.02, description="EUR CUSTODY FEE FOR FEB 2026")
     add_cash(conn, "w1", kind="Withholding Tax", symbol="KO", amount=-3.00)
     add_cash(conn, "w2", kind="Withholding Tax", symbol="KO", amount=3.00)
-    text = render_friction(broker_costs_data(build_costs(conn, scope=FillScope())), remedy=None)
+    text = render_friction(broker_costs_data(build_costs(conn, scope=FillScope())), remedy=None,
+                           again="optjournal friction")
     rows = [line.split()[0] for line in text.splitlines() if line.strip()]
     assert ("Custody" in rows, "Market" in rows, "KO" in rows) == (True, False, False), text
     unlisted = ('  not listed: {} refunded in full (marked "refunded" under'
@@ -666,7 +665,8 @@ def test_a_ledger_is_sent_largest_charge_first_and_printed_as_sent(conn):
     add_cash(conn, "f2", amount=-5.00, currency="USD", rate=0.9, date="2026-03-02")
     data = broker_costs_data(build_costs(conn, scope=FillScope()))
     assert list(data["totals"]["friction"]["stated"]["charged"]) == ["USD", "EUR"]
-    assert "as billed: USD 5.00, EUR 1.00" in render_friction(data, remedy=None)
+    assert "as billed: USD 5.00, EUR 1.00" in render_friction(data, remedy=None,
+                                                              again="optjournal friction")
 
 
 def test_a_selection_no_fill_dates_says_so_and_lists_only_what_was_withheld(conn):
@@ -682,7 +682,7 @@ def test_a_selection_no_fill_dates_says_so_and_lists_only_what_was_withheld(conn
     data = broker_costs_data(build_costs(conn, scope=FillScope()))
     assert (data["span_note"], data["empty"]) == (NO_TRADES, False)
     assert [line["symbol"] for line in data["withholding"]] == ["KO"]
-    text = render_friction(data, remedy=None)
+    text = render_friction(data, remedy=None, again="optjournal friction")
     assert text.startswith(f"Broker cost  {NO_TRADES}  (everything, base ")
     assert "KO" in text and "PEP" not in text
     add_fill(conn, "1", date="2026-03-04")
@@ -703,7 +703,8 @@ def test_every_friction_table_keeps_its_columns_whatever_a_figure_s_width(conn):
     add_cash(conn, "f1", amount=-1.30 * big)
     add_cash(conn, "d1", kind="Dividends", symbol="X", amount=10.0 * big)
     add_cash(conn, "w1", kind="Withholding Tax", symbol="X", amount=-1.5 * big)
-    text = render_friction(broker_costs_data(build_costs(conn, scope=FillScope())), remedy=None)
+    text = render_friction(broker_costs_data(build_costs(conn, scope=FillScope())), remedy=None,
+                           again="optjournal friction")
     # The tables are the indented runs of lines between the headings; the notes
     # under some of them are prose and wrap as they will.
     tables = [[line for line in block.splitlines()[1:] if not line.startswith("  note:")]
@@ -722,7 +723,7 @@ def test_the_payload_echoes_the_scope_it_measured(conn):
     from optjournal.costs import broker_costs_data
 
     add_fill(conn, "a", asset="OPT", commission=-2.00)
-    scope = FillScope.of(["OPT"], fill_ids={"a"}, subset="0DTE")
+    scope = FillScope.of(["OPT"], kept=Scope(fill_ids=frozenset({"a"})), subset="0DTE")
     sent = broker_costs_data(build_costs(conn, scope=scope))["scope"]
     assert sent == {"categories": ["OPT"], "is_everything": False,
                     "subset": "0DTE", "is_subset": True, "label": "Options, 0DTE only"}
@@ -749,7 +750,7 @@ def test_friction_says_what_the_markup_column_is_in_the_blocks_one_sentence(conn
     add_fill(conn, "1", asset="CASH", symbol="EUR.USD", notional=10_000,
              commission=0.0 if flag == "AFx" else -2.00, commission_ccy="EUR", notes=flag)
     data = broker_costs_data(build_costs(conn, scope=FillScope()))
-    text = render_friction(data, remedy=None)
+    text = render_friction(data, remedy=None, again="optjournal friction")
     assert f"  note: {says}" in text, text
     assert data["notes"]["markup"] == says
 
@@ -781,7 +782,7 @@ def test_friction_draws_no_fee_table_when_every_fee_was_refunded(conn):
     add_cash(conn, "w1", kind="Withholding Tax", symbol="KO", amount=-3.00)
     add_cash(conn, "w2", kind="Withholding Tax", symbol="KO", amount=3.00)
     lines = render_friction(broker_costs_data(build_costs(conn, scope=FillScope())),
-                            remedy=None).splitlines()
+                            remedy=None, again="optjournal friction").splitlines()
     fees, withheld = (lines.index(heading) for heading in (
         "Account-level -- attributable to nothing", "Dividend withholding"))
     unlisted = ('  not listed: {} refunded in full (marked "refunded" under'

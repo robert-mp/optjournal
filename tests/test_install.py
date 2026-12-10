@@ -20,7 +20,7 @@ import pytest
 
 from optjournal import config, install
 from optjournal.config import Home, Refused
-from optjournal.db import connect, probe_accounts
+from optjournal.db import SCHEMA_VERSION, connect, probe_accounts
 
 
 def _journal(directory: Path, statements: int = 1) -> Path:
@@ -146,6 +146,41 @@ def test_previous_journals_finds_other_downloads_but_not_empty_ones(tmp_path):
 
     offered = install.previous_journals(config.Home.at(tmp_path / "home"), search_root=tmp_path)
     assert offered == [found]
+
+
+@pytest.mark.parametrize("journal", [False, True], ids=["no-journal", "empty-journal"])
+def test_a_download_holding_statements_only_in_its_archive_is_offered(tmp_path, journal):
+    """A download is offered by the rule a home is kept by: `raw/` alone rebuilds
+    a journal, so one whose journal was deleted to rebuild from `raw/`, or never
+    built, still holds the reader's statements. Newest first."""
+    old = tmp_path / "Downloads" / "optjournal-old"
+    (old / "raw").mkdir(parents=True)
+    (old / "raw" / "activity-x.xml").write_text("<x/>", encoding="utf-8")
+    (old / "pyproject.toml").write_text('[project]\nname = "optjournal"\n', encoding="utf-8")
+    if journal:
+        _journal(old, statements=0)
+    newer = _download(tmp_path / "Desktop" / "optjournal-new")
+    for download, when in ((old, 1e9), (newer, 2e9)):
+        for path in (download, download / "journal.db"):
+            if path.exists():
+                os.utime(path, (when, when))
+
+    offered = install.previous_journals(config.Home.at(tmp_path / "home"), search_root=tmp_path)
+    assert offered == [newer, old]
+
+
+def test_downloads_holding_a_journal_are_offered_newest_journal_first(tmp_path):
+    """A download with a journal is dated by the journal's last write. Its folder's
+    time moves when a file in it is made or removed, a `-wal` or an unzip, and not
+    when rows are written."""
+    a = _download(tmp_path / "Downloads" / "optjournal-a")
+    b = _download(tmp_path / "Desktop" / "optjournal-b")
+    for path, when in ((a / "journal.db", 2e9), (a, 1e9), (b / "journal.db", 1.5e9),
+                       (b, 1.9e9)):
+        os.utime(path, (when, when))
+
+    assert install.previous_journals(
+        config.Home.at(tmp_path / "home"), search_root=tmp_path) == [a, b]
 
 
 def test_a_download_left_while_the_server_runs_is_offered_the_next_time_it_asks(tmp_path):
@@ -490,6 +525,39 @@ def test_a_corrupt_journal_to_import_is_reported_once_not_on_every_start(tmp_pat
     assert done[0].startswith("import not done") and "not a readable journal" in done[0]
     assert not config.Home.at(home).pending_import.exists()
     assert (source / "journal.db").exists(), "an unreadable journal must not be moved"
+
+
+@pytest.mark.parametrize("stamp", [15, SCHEMA_VERSION + 1], ids=["older", "newer"])
+def test_a_download_whose_journal_this_release_refuses_is_neither_offered_nor_moved(
+        tmp_path, stamp):
+    """Offered and moved only if this release opens it: moved, a journal it refuses
+    would leave the home unopenable and the download, where a release that opens
+    it would look, empty."""
+    source = _download(tmp_path / "Downloads" / "optjournal-old")
+    conn = sqlite3.connect(source / "journal.db")
+    conn.execute("CREATE TABLE schema_version (version INTEGER, applied_at TEXT)")
+    conn.execute("INSERT INTO schema_version VALUES (?, '')", (stamp,))
+    conn.commit()
+    conn.close()
+    home = config.Home.at(tmp_path / "home")
+
+    assert install.previous_journals(home, search_root=tmp_path) == []
+    home.root.mkdir()
+    home.pending_import.write_text(json.dumps({"source": str(source)}), encoding="utf-8")
+    done = install.prepare(home, code_dir=tmp_path / "code")
+
+    assert done[0].startswith("import not done"), done
+    assert (source / "journal.db").exists() and not home.journal.exists()
+
+
+def test_a_download_whose_journal_does_not_read_is_not_offered(tmp_path):
+    """`relocate` refuses to move a journal SQLite cannot read, so the offer leaves
+    it out, whatever its `raw/` holds."""
+    source = _download(tmp_path / "Downloads" / "optjournal-old")
+    (source / "journal.db").write_bytes(b"garbage" * 1000)
+
+    assert install.previous_journals(
+        config.Home.at(tmp_path / "home"), search_root=tmp_path) == []
 
 
 def test_an_import_prepare_could_not_do_is_explained_by_the_next_server(tmp_path):

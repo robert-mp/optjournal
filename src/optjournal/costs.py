@@ -53,6 +53,7 @@ from optjournal import ibkr
 from optjournal.fills import OrderId, order_of
 from optjournal.history import HistoryReport
 from optjournal.money import Charge, ChargeData
+from optjournal.outcome import plural
 from optjournal.scope import COST_OPTIONS, CostOptions, FillScope, View, cost_options_data
 from optjournal.stored import cash_transactions, category_counts, fills, journal_base_currency
 
@@ -228,8 +229,8 @@ class WithholdingLine:
 
     symbol: str
     currency: str
-    gross: Charge = field(default_factory=Charge)
-    withheld: Charge = field(default_factory=Charge)
+    gross: Charge
+    withheld: Charge
 
     @property
     def effective_rate(self) -> float | None:
@@ -258,11 +259,11 @@ class Friction:
     `estimated` is a bare range in base currency (no currency was ever charged).
     """
 
-    stated: Charge = field(default_factory=Charge)
+    stated: Charge
     #: Low and high ends of the rate-markup estimate, from the published and the
     #: measured bps.
-    estimated_low: float = 0.0
-    estimated_high: float = 0.0
+    estimated_low: float
+    estimated_high: float
 
     @property
     def estimated_mid(self) -> float:
@@ -387,8 +388,8 @@ def build_costs(
     pairs: dict[str, FxPair] = {}
     orders_by_category: dict[str, set[OrderId]] = {}
 
-    rows = [scope.halves.get(row.trade_id, row) for row in fills(
-        conn, categories=scope.categories, ids=scope.fill_ids, period=period, by="day")]
+    rows = scope.kept.read(fills(conn, categories=scope.categories, ids=scope.kept.fill_ids,
+                                 period=period, by="day"))
 
     for row in rows:
         category = row.asset_category
@@ -470,13 +471,13 @@ def _read_cash(
             group.count += 1
             group.total += charge
             if len(group.examples) < 3 and row.description:
-                group.examples.append(str(row.description))
+                group.examples.append(row.description)
         elif kind is ibkr.CashKind.WITHHOLDING:
-            key = str(row.symbol or "") or "(non-dividend)"
+            key = row.symbol or "(non-dividend)"
             withheld[key] = withheld.get(key, Charge()) + charge
             ccy_of.setdefault(key, currency)
         elif kind is ibkr.CashKind.DIVIDEND:
-            key = str(row.symbol or "") or "(unknown)"
+            key = row.symbol or "(unknown)"
             # Income, so read as stated rather than flipped: the gross figure the
             # withholding is a fraction of.
             dividends[key] = dividends.get(key, Charge()) + stated
@@ -518,7 +519,7 @@ FEES_UNNARROWED = "These do not narrow with the selection."
 
 def _refunded_says(lines: int, what: str) -> str | None:
     """What a section says of its `lines` refunded in full, which it lists apart."""
-    return f"{lines} {what}{'' if lines == 1 else 's'} refunded in full" if lines else None
+    return f"{plural(lines, what)} refunded in full" if lines else None
 
 
 def _scope_label(scope: FillScope) -> str:
@@ -668,7 +669,7 @@ def broker_costs_data(report: CostReport) -> BrokerCosts:
         "empty": report.is_empty,
         # The words under the tables, which the tab and `friction` both print.
         "notes": {
-            "credit": f"{credits} fill{'' if credits == 1 else 's'} carried a commission"
+            "credit": f"{plural(credits, 'fill')} carried a commission"
                       " CREDIT, netted off rather than added. IBKR issues one when it"
                       " adjusts a per-order minimum across a split order."
                       if credits else None,

@@ -881,7 +881,7 @@ input.tin{background:var(--panel);border:1px solid var(--line);border-radius:var
 /* `.pill b` is the default weight and colour for an emphasised figure in a pill,
    so it must not outrank the sign tint: `.pill b` is specificity (0,1,1) and
    `.pos`/`.neg` are (0,1,0), so the tints are restated at its rank
-   (`test_a_sign_tint_outranks_the_default_colour_of_the_element_it_lands_on`).
+   (test_rendered's `test_a_signed_figure_wears_its_signs_hue_wherever_it_lands`).
    Only the colour is qualified; the weight stays unconditional, since a tint
    should not also change the weight. */
 .pill b{color:var(--fg);font-weight:var(--w-label)}
@@ -1075,7 +1075,7 @@ td.n,th.n{text-align:right}
    rules). */
 @media(max-width:760px){
   .cal{grid-template-columns:repeat(7,minmax(0,1fr))}
-  .cal>.day{min-width:0;overflow:hidden}}
+  .cal>.day{overflow:hidden}}
 /* Market strip. Its days are drawn like the Calendar tab's, so the two calendars
    read as one idea; the difference is what a cell holds, a P&L figure there and
    event titles here, and each has rules of its own, so a change to one moves only
@@ -1097,7 +1097,7 @@ td.n,th.n{text-align:right}
    minimum too, so the strip is drawn alike there. On a phone a day clips, and its
    padding and gap shrink with the Calendar's. */
 @supports not ((container-type:inline-size) and selector(:has(*))){.mkday{min-width:0}}
-@media(max-width:760px){.mkday{min-width:0;overflow:hidden}}
+@media(max-width:760px){.mkday{overflow:hidden}}
 @media(max-width:700px){
   .mkweek{gap:var(--s1)}
   .mkday{padding:var(--s1)}
@@ -1132,7 +1132,7 @@ td.n,th.n{text-align:right}
 /* ---- collection details (the Jobs strip, in Settings → Advanced) ----
    One row per registered job. A grid, not flex, and the columns are fixed rather
    than content-sized on purpose: a job whose detail is "3 windows" and one whose
-   detail is "0 bar(s), 4 empty" must put their status in the same place, or the
+   detail is "0 bars, 4 empty" must put their status in the same place, or the
    eye cannot scan the column that matters. `1fr` on the detail is what absorbs
    the difference.
    `overflow:hidden` on the detail cell lets it shrink below its content and
@@ -1790,7 +1790,7 @@ div.jsec h3{margin:0;font-size:var(--t3)}
 /* The two figures. Its own class rather than `.zmove b`, because that selector
    would also catch every `<b>` inside the hover's paragraph, and because a rule
    setting colour on a `b` is one a `.pos`/`.neg` sign tint would lose the cascade
-   to, which tests/test_css.py checks for across the whole stylesheet. */
+   to. */
 .zfig{font-size:var(--t5);color:var(--fg)}
 /* ---- the scratch pads ---- */
 .zpads{display:grid;grid-template-columns:1fr 1fr;gap:var(--s6);margin-top:var(--s6)}

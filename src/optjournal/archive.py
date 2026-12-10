@@ -148,19 +148,19 @@ class DuplicateGroup:
     #: row for, or the oldest filename when it holds none (or there is no
     #: journal). Deterministic either way.
     keep: Path
-    redundant: list[Path] = field(default_factory=list)
+    redundant: list[Path]
     #: Captured at construction. Reading sizes lazily would report zero once
     #: the files have been unlinked, making the applied run look like a no-op.
-    bytes_reclaimed: int = 0
+    bytes_reclaimed: int
 
 
 @dataclass(slots=True)
 class PruneResult:
     applied: bool
     groups: list[DuplicateGroup]
+    subsumed: list[tuple[str, str]]
     rows_repointed: dict[str, int] = field(default_factory=dict)
     statement_rows_removed: int = 0
-    subsumed: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def files_removed(self) -> int:
@@ -178,9 +178,6 @@ def duplicate_groups(
 
     With a journal, each group keeps a copy the journal ingested (see `keep`).
     """
-    if not archive_dir.is_dir():
-        return []
-
     # Hash only within same-size cohorts; distinct sizes cannot collide.
     by_size: dict[int, list[Path]] = defaultdict(list)
     for path in statement_files(archive_dir):

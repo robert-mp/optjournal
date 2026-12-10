@@ -127,5 +127,19 @@
    "sync_held": null,
    "requested": false
   }
- }
+ },
+ "field_kinds": [
+  "text",
+  "choice",
+  "trigger"
+ ],
+ "earnings_sources": [
+  "typed",
+  "confirmed",
+  "estimated"
+ ],
+ "strike_sides": [
+  "short",
+  "long"
+ ]
 }

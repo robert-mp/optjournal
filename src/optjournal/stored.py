@@ -1068,7 +1068,7 @@ def book_data(conn: sqlite3.Connection) -> BookData:
 
 def position_marks(conn: sqlite3.Connection, asset_category: str) -> dict[Position, Snapshot]:
     """Each position on the category's current book to its row: what a Trades card
-    marks the positions it still holds from (`strategies._unrealized`, `_value`).
+    marks the positions it still holds from (`strategies._unrealized`).
     By category because the cards are, so a stock position under Equities is
     marked from the stock book."""
     return {position_of(p): p for p in book(conn, asset_category)}

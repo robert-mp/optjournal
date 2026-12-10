@@ -545,8 +545,7 @@ def due_jobs(
     out: list[Due] = []
     names = {job.role: job.name for job in jobs.JOBS}
     for job in in_order(jobs.JOBS):
-        followed = [ledger.get(names[role], NEVER_RAN).newest
-                    for role in job.after if role in names]
+        followed = [ledger.get(names[role], NEVER_RAN).newest for role in job.after]
         if any(run is not None and run.in_flight for run in followed):
             continue
         history = ledger.get(job.name, NEVER_RAN)

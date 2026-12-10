@@ -41,6 +41,10 @@ function row(symbol, over = {}) {
 /* The rules block as `watchlist.rules_data` sends it, which test_frontend holds
    this file to. */
 const RULES = JSON.parse(readFileSync(new URL("./watch-rules.json", import.meta.url), "utf8"));
+/* Whose an earnings date is, in the words the server sends, which test_frontend
+   holds to Python. */
+const [TYPED, CONFIRMED, ESTIMATED] = JSON.parse(readFileSync(new URL("./sent.json",
+  import.meta.url), "utf8")).earnings_sources;
 
 /* The prices job's row as the jobs block sends it. */
 const PRICES = { job: "bars_daily", role: "prices", label: "daily prices",
@@ -212,27 +216,52 @@ test("a watched symbol empties the box and its filter before the reload", async 
   assert.deepEqual([box.disabled, box.value, doc.activeElement === box], [false, "", true]);
 });
 
+test("a redraw while a watch is being added keeps the box held, and a second press sends nothing", async () => {
+  show([row("SPY")]);
+  let release;
+  const gate = new Promise((done) => { release = done; }), answered = globalThis.fetch;
+  globalThis.fetch = async (...asked) => { await gate; return answered(...asked); };
+  one("#wsearch").value = "AMD";
+  const adding = one("#waddf").fire("submit");
+  draw();
+  const held = one("#wsearch").disabled;
+  await one("#waddf").fire("submit");
+  reply = { ok: false, kind: "symbol", message: "not a symbol: AMD" };
+  release();
+  await adding;
+  assert.deepEqual([held, posts.length, one("#wsearch").disabled, one("#wsearch").value],
+    [true, 1, false, "AMD"]);
+});
+
 test("the countdown is the row's own words, in the cell and with a preposition in the drawer", () => {
   show([row("A", { earnings_date: "2026-11-04", earnings_in_days: 14, earnings_when: "14d",
-    earnings_source: "estimated" }), row("D", { earnings_date: "2026-10-20",
-    earnings_in_days: -1, earnings_when: "past", earnings_source: "typed" })], { wsym: "A" });
+    earnings_source: ESTIMATED }), row("D", { earnings_date: "2026-10-20",
+    earnings_in_days: -1, earnings_when: "past", earnings_source: TYPED })], { wsym: "A" });
   const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].textContent.trim());
   assert.deepEqual(cells, ["~14d", "past"]);
   assert.match(watchlist(), /<span class="dim">in 14d<\/span>/);
 });
 
+test("the countdown is printed as text in the cell, as the drawer prints it", () => {
+  show([row("A", { earnings_date: "2026-11-04", earnings_in_days: 14, earnings_when: "<i>14d</i>",
+    earnings_source: TYPED })]);
+  const cell = $$("tr[data-wsel]")[0].children[4];
+  assert.deepEqual([cell.textContent.trim(), cell.querySelector("i")], ["<i>14d</i>", null]);
+});
+
 test("an earnings date says whose it is, and marks an estimate, in the server's words", () => {
-  const said = { typed: "typed words", confirmed: "confirmed words", estimated: "estimated words" };
+  const said = Object.fromEntries([TYPED, CONFIRMED, ESTIMATED]
+    .map((source) => [source, `${source} words`]));
   const dated = (symbol, source, over = {}) => row(symbol, { earnings_date: "2026-11-04",
     earnings_in_days: 14, earnings_when: "14d", earnings_source: source, ...over });
-  show([dated("A", "estimated"), dated("B", "confirmed", { earnings_timing: "after close" }),
-    dated("C", "typed")]);
+  show([dated("A", ESTIMATED), dated("B", CONFIRMED, { earnings_timing: "after close" }),
+    dated("C", TYPED)]);
   S.state.watch_rules = { ...RULES, earnings_mark: "≈", earnings_said: said };
   draw();
   const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].children[0]);
   assert.deepEqual(cells.map((c) => [c.textContent, c.getAttribute("title")]), [
-    ["≈14d", "4 Nov, estimated words"], ["14d", "4 Nov after close, confirmed words"],
-    ["14d", "4 Nov, typed words"]]);
+    ["≈14d", `4 Nov, ${said[ESTIMATED]}`], ["14d", `4 Nov after close, ${said[CONFIRMED]}`],
+    ["14d", `4 Nov, ${said[TYPED]}`]]);
   const drawer = (symbol) => {
     W.wsym = symbol;
     draw();
@@ -240,8 +269,8 @@ test("an earnings date says whose it is, and marks an estimate, in the server's 
     return [earnings.querySelector(".wkf").textContent.replace(/\s+/g, " "),
       ...$$(".wkf").filter((f) => f.textContent.endsWith(" words")).map((f) => f.textContent)];
   };
-  assert.deepEqual(drawer("A"), ["≈4 Nov in 14d", "estimated words"]);
-  assert.deepEqual(drawer("B"), ["4 Nov after close in 14d", "confirmed words"],
+  assert.deepEqual(drawer("A"), ["≈4 Nov in 14d", said[ESTIMATED]]);
+  assert.deepEqual(drawer("B"), ["4 Nov after close in 14d", said[CONFIRMED]],
     "the timing says when on its day the company reports, not whose the date is");
 });
 
@@ -256,12 +285,12 @@ test("each BX toggle wears the arm it filters for, whichever order the bar draws
 test("the earnings filter hides only the symbols reporting within 28 days", () => {
   const rows = [
     row("A", { earnings_date: "2026-11-04", earnings_in_days: 14, earnings_when: "14d",
-      earnings_source: "typed" }),
+      earnings_source: TYPED }),
     row("B", { earnings_date: "2027-01-09", earnings_in_days: 80, earnings_when: "80d",
-      earnings_source: "typed" }),
+      earnings_source: TYPED }),
     row("C"),
     row("D", { earnings_date: "2026-10-20", earnings_in_days: -1, earnings_when: "past",
-      earnings_source: "typed" }),
+      earnings_source: TYPED }),
   ];
   show(rows, { wearn: "out" });
   assert.deepEqual(shown(), ["B", "C", "D"], "an unknown date is not a known-clear one");
@@ -377,7 +406,7 @@ test("the footer contrasts the two volatilities and says why each row has no rea
 
 test("the earnings prose says the date is the one you recorded, else Nasdaq's, as the filter counts it", () => {
   show([row("A", { earnings_date: "2026-11-04", earnings_in_days: 14, earnings_when: "14d",
-    earnings_source: "confirmed" }), row("B")], { wearn: "in" });
+    earnings_source: CONFIRMED }), row("B")], { wearn: "in" });
   assert.deepEqual(shown(), ["A"], "a fetched date is one the filter counts");
   const column = one("[data-wsort=earn]").getAttribute("title");
   const filter = one("[data-wearn=out]").parentElement.parentElement.children[0].getAttribute("title");

@@ -27,7 +27,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,15 +40,15 @@ _VIRTUAL_TIME_BUDGET_MS = 8000
 _ATTEMPT_TIMEOUT_S = 12
 
 
-def _windows_install_paths(environ: Mapping[str, str]) -> list[Path]:
+def _windows_install_paths() -> list[Path]:
     """Conventional Chromium locations supplied by a Windows environment."""
     roots = [
-        (environ.get("PROGRAMFILES"), Path("Google/Chrome/Application/chrome.exe")),
-        (environ.get("PROGRAMFILES(X86)"), Path("Google/Chrome/Application/chrome.exe")),
-        (environ.get("LOCALAPPDATA"), Path("Google/Chrome/Application/chrome.exe")),
-        (environ.get("PROGRAMFILES"), Path("Microsoft/Edge/Application/msedge.exe")),
-        (environ.get("PROGRAMFILES(X86)"), Path("Microsoft/Edge/Application/msedge.exe")),
-        (environ.get("LOCALAPPDATA"), Path("Chromium/Application/chrome.exe")),
+        (os.environ.get("PROGRAMFILES"), Path("Google/Chrome/Application/chrome.exe")),
+        (os.environ.get("PROGRAMFILES(X86)"), Path("Google/Chrome/Application/chrome.exe")),
+        (os.environ.get("LOCALAPPDATA"), Path("Google/Chrome/Application/chrome.exe")),
+        (os.environ.get("PROGRAMFILES"), Path("Microsoft/Edge/Application/msedge.exe")),
+        (os.environ.get("PROGRAMFILES(X86)"), Path("Microsoft/Edge/Application/msedge.exe")),
+        (os.environ.get("LOCALAPPDATA"), Path("Chromium/Application/chrome.exe")),
     ]
     return [Path(root) / tail for root, tail in roots if root]
 
@@ -92,7 +91,7 @@ def browsers() -> list[str]:
         if hits:
             out.append(str(hits[-1]))
     installed = (
-        _windows_install_paths(os.environ)
+        _windows_install_paths()
         if sys.platform == "win32"
         else [
             Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),

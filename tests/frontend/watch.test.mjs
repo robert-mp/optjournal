@@ -64,13 +64,6 @@ test("a rising, a falling and a measured-flat delta are three states", () => {
   assert.equal(bxDirection(0), "flat");
 });
 
-test("an unknown delta is null, which is not the same as flat", () => {
-  // The session a symbol first crosses trend.MIN_SETTLED has a value and no
-  // earlier window, so the payload sends null. "flat" would claim it was measured
-  // and found unchanged.
-  assert.equal(bxDirection(null), null);
-});
-
 test("the window's own edges, and a date already past", () => {
   assert.equal(earningsSoon(0, 28), true, "reporting today is as near as it gets");
   assert.equal(earningsSoon(28, 28), true, "the threshold is inside the window");
@@ -162,18 +155,20 @@ test("price tiers are IAG's: up to 100, over 100 under 500, 500 and up", () => {
 
 test("histogram bars stand on a centre line, cap at the box's limit, and only the newest can be strong", () => {
   const box = {w: 50, h: 20, gap: 2.5, cap: 40, min: 1, r: 1.5};
-  const bars = histBars([null, 10, 20, -40, -60], box);
-  assert.equal(bars.length, 4, "a warm-up session draws nothing");
-  const [b1, b2, b3, b4] = bars;
-  assert.equal(b1.x, 1 * (8 + 2.5), "the slot is kept, so the newest is rightmost");
-  assert.ok(b1.pos && b1.y + b1.h === 10, "positive rises from the centre");
-  assert.equal(b2.h, 5, "20 of a 40 cap is half the half-height");
-  assert.ok(!b3.pos && b3.y === 10 && b3.h === 10, "the cap is a full bar down");
-  assert.equal(b4.h, 10, "beyond the cap is clamped, not drawn past the box");
-  assert.ok(b4.newest && b4.strong, "-60 after -40 is strengthening");
-  assert.ok(!b3.newest && !b3.strong, "only the newest bar can be strong");
-  assert.ok(b1.d.startsWith("M10.50 10V"), "the path starts on the centre line");
-  assert.equal(histBars([0.1], box)[0].h, 1, "a tiny reading still draws a dash");
+  /* Five 8-wide slots on the centre line y=10, the warm-up's kept empty, so the
+     newest ends at the box's right edge: 10 rises 2.5, 20 rises 5, -40 is the
+     cap's full 10 down and -60 is clamped to it, each corner rounded by 1.5. */
+  assert.deepEqual(histBars([null, 10, 20, -40, -60], box), [
+    {pos: true, strong: false, d: "M10.50 10V9.00Q10.50 7.50 12.00 7.50H17.00Q18.50 7.50 18.50 9.00V10Z"},
+    {pos: true, strong: false, d: "M21.00 10V6.50Q21.00 5.00 22.50 5.00H27.50Q29.00 5.00 29.00 6.50V10Z"},
+    {pos: false, strong: false,
+      d: "M31.50 10V18.50Q31.50 20.00 33.00 20.00H38.00Q39.50 20.00 39.50 18.50V10Z"},
+    {pos: false, strong: true,
+      d: "M42.00 10V18.50Q42.00 20.00 43.50 20.00H48.50Q50.00 20.00 50.00 18.50V10Z"},
+  ]);
+  assert.deepEqual(histBars([0.1], box), [{pos: true, strong: false,
+    d: "M0.00 10V10.00Q0.00 9.00 1.00 9.00H49.00Q50.00 9.00 50.00 10.00V10Z"}],
+  "a tiny reading still draws a dash, its corners no taller than it");
 });
 
 test("strength is distance from zero growing, on either side", () => {

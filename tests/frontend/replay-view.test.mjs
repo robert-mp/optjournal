@@ -10,14 +10,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { beforeEach, test } from "node:test";
 
-import { render } from "./dom.mjs";
+import { declared, render } from "./dom.mjs";
 import { setClock } from "../../src/optjournal/static/format.js";
 import { S } from "../../src/optjournal/static/state.js";
 import { R, REPLAY_ACTIONS, bindReplayControls, replayPanel } from "../../src/optjournal/static/replay-view.js";
 
-/* The event kinds the server sends (test_frontend holds the file to Python). */
+/* The event kinds and strike sides the server sends (test_frontend holds the file
+   to Python). */
 const SENT = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url), "utf8"));
-const CSS = readFileSync(new URL("../../src/optjournal/static/app.css", import.meta.url), "utf8");
+const [SOLD, BOUGHT] = SENT.strike_sides;
 
 const T0 = Date.parse("2026-10-14T13:30:00Z") / 1000;
 const LEG = { buy_sell: "SELL", action: "open", quantity: -1, strike: 140, put_call: "P",
@@ -31,7 +32,7 @@ function event(bar, over = {}) {
 function replay(bars, events = []) {
   return { key: "lc:a", underlying: "NVDA", currency: "USD", bars: "hourly", intraday: true,
     points: Array.from({ length: bars }, (_, i) => [T0 + i * 3600, 100 + i]),
-    strikes: [{ strike: 140, put_call: "P", side: "short", frm: null, to: null }],
+    strikes: [{ strike: 140, put_call: "P", side: SOLD, frm: null, to: null }],
     opened_ts: T0, closed_ts: null,
     fills: [], marks: [], band: [], events };
 }
@@ -93,6 +94,17 @@ test("each legend key is a run of the line it names, wearing that line's classes
   assert.deepEqual(keys, ["sk put", "pxline"]);
   const drawn = one(".rwrap svg").querySelectorAll("line,polyline").map((line) => line.getAttribute("class"));
   for (const key of keys) assert.ok(drawn.includes(key), `no ${key} line on the chart`);
+});
+
+test("a bought strike is drawn dashed and the legend says so; a sold one is solid", () => {
+  open({ ...replay(3), strikes: [{ strike: 140, put_call: "P", side: SOLD, frm: null, to: null },
+    { strike: 130, put_call: "P", side: BOUGHT, frm: null, to: null }] });
+  assert.deepEqual(one(".rwrap svg").querySelectorAll("line").map((line) => line.getAttribute("class"))
+    .filter((cls) => cls.startsWith("sk ")), ["sk put", "sk put long"]);
+  assert.ok(declared(".replay .sk.long")["stroke-dasharray"], "a bought strike is not dashed");
+  assert.match(one(".rkey").textContent, /dashed = bought/);
+  open(replay(3));
+  assert.doesNotMatch(one(".rkey").textContent, /dashed/, "a legend for a line not drawn");
 });
 
 test("a replay with no bars says the prices job collects them by itself only on a server that runs a scheduler", () => {
@@ -170,7 +182,7 @@ test("no text a replay sends makes an element, in the notes, the chart, the stri
       { ...LEG, buy_sell: bad("buySell"), action: bad("action") }] });
   const made = [0, 1, 3].flatMap((bars) => {
     const r = { ...replay(bars, [e]), key: bad("key"), underlying: bad("underlying"),
-      bars: bad("bars"), strikes: [{ strike: 140, put_call: bad("strikeRight"), side: "short",
+      bars: bad("bars"), strikes: [{ strike: 140, put_call: bad("strikeRight"), side: SOLD,
         frm: null, to: null }] };
     doc = draw(replayPanel(r, bad("panelLabel"), "€1.00"));
     bindReplayControls();
@@ -290,7 +302,7 @@ test("an event card answers Enter and Space pressed on itself, as a button does"
 test("every kind of event the server sends wears a badge of its own the stylesheet paints", () => {
   const hues = SENT.kinds.map((kind) => {
     open(replay(6, [event(2, { kind })]));
-    const painted = one(".evc .evk").className.split(/\s+/).filter((c) => CSS.includes(`.evk.${c}{`));
+    const painted = one(".evc .evk").className.split(/\s+/).filter((c) => declared(`.evk.${c}`).background);
     assert.equal(painted.length, 1, `${kind} wears ${painted.length} painted badge classes`);
     return painted[0];
   });

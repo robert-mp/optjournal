@@ -106,9 +106,9 @@ def test_none_deletes_a_preference_rather_than_storing_a_null(tmp_path):
     "never chosen", a distinction no caller wants: `tiles=None` means the page
     is back on the default, which is exactly the state a fresh install is in.
     """
-    settings.update(Home.at(tmp_path), query_id="1591754", tiles=FOUR)
+    settings.update(Home.at(tmp_path), query_id="7000001", tiles=FOUR)
     settings.update(Home.at(tmp_path), tiles=None)
-    assert settings.read(Home.at(tmp_path)).stored == {"query_id": "1591754"}
+    assert settings.read(Home.at(tmp_path)).stored == {"query_id": "7000001"}
     assert "tiles" not in Home.at(tmp_path).settings.read_text(encoding="utf-8")
 
 
@@ -120,7 +120,7 @@ def test_an_unknown_key_is_refused_at_the_call_site(tmp_path):
     nothing to notice.
     """
     with pytest.raises(ValueError, match="not settings this journal stores"):
-        settings.update(Home.at(tmp_path), qurey_id="1591754")
+        settings.update(Home.at(tmp_path), qurey_id="7000001")
     assert settings.read(Home.at(tmp_path)).stored == {}, "a refused write must store nothing"
 
 
@@ -207,8 +207,8 @@ def test_stored_values_are_stripped_so_a_pasted_id_still_works(tmp_path):
     Whitespace surviving into the URL is a 400 from IBKR describing a query that
     looks correct in every log line that reports it.
     """
-    settings.update(Home.at(tmp_path), query_id=" 1591754\n")
-    assert _stored(tmp_path).query_id.value == "1591754"
+    settings.update(Home.at(tmp_path), query_id=" 7000001\n")
+    assert _stored(tmp_path).query_id.value == "7000001"
 
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on", True])
@@ -252,8 +252,8 @@ def test_the_first_save_on_a_fresh_machine_creates_the_folder(tmp_path):
     the per-user folder does not exist yet. The save must create it rather than
     fail on the staging file inside a directory nobody made."""
     home = tmp_path / "Library" / "Application Support" / "optjournal"
-    settings.update(Home.at(home), query_id="1591754")
-    assert settings.read(Home.at(home)).query_id.value == "1591754"
+    settings.update(Home.at(home), query_id="7000001")
+    assert settings.read(Home.at(home)).query_id.value == "7000001"
 
 
 def test_concurrent_saves_keep_every_value(tmp_path):
@@ -290,20 +290,20 @@ def test_a_save_waits_for_another_process_holding_the_settings_lock(tmp_path):
     a thread stand in for the other process here."""
     with locked(Home.at(tmp_path).settings_lock):
         writer = threading.Thread(
-            target=lambda: settings.update(Home.at(tmp_path), query_id="1591754"))
+            target=lambda: settings.update(Home.at(tmp_path), query_id="7000001"))
         writer.start()
         writer.join(0.3)
         assert writer.is_alive(), "the save did not wait for the lock holder"
         assert settings.read(Home.at(tmp_path)).stored == {}
     writer.join(5)
-    assert settings.read(Home.at(tmp_path)).stored == {"query_id": "1591754"}
+    assert settings.read(Home.at(tmp_path)).stored == {"query_id": "7000001"}
 
 
 def test_a_byte_order_mark_does_not_hide_the_settings(tmp_path):
     """Windows Notepad can save UTF-8 with a byte order mark. Reading that as
     damage would show every setting as unset and refuse every save."""
     Home.at(tmp_path).settings.write_text(
-        '﻿{"query_id": "1591754", "confirm_query_id": "1621016"}', encoding="utf-8")
-    assert _stored(tmp_path).stored == {"query_id": "1591754", "confirm_query_id": "1621016"}
+        '﻿{"query_id": "7000001", "confirm_query_id": "7000002"}', encoding="utf-8")
+    assert _stored(tmp_path).stored == {"query_id": "7000001", "confirm_query_id": "7000002"}
     settings.update(Home.at(tmp_path), tiles=FOUR)
-    assert settings.read(Home.at(tmp_path)).stored["query_id"] == "1591754"
+    assert settings.read(Home.at(tmp_path)).stored["query_id"] == "7000001"
