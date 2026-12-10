@@ -54,6 +54,21 @@ function heldFor(lc){
   return days==null?'':days===0?'same day':plural(days,'day');
 }
 
+/* How many times a position was rolled, beside its name, so a rolled position is
+   told from a plain one without opening its card. Nothing on a position never
+   rolled, which is most of them. The sentence is the tooltip and the accessible
+   name; the figure alone is what the row shows. */
+const ROLL_ICON='M20 12a8 8 0 1 1-2.34-5.66L20 8.7 M20 4v4.7h-4.7';
+function rollMark(lc){
+  const n=lc.rolls;
+  if(!n) return '';
+  const why=`Rolled ${n===1?'once':n===2?'twice':n+' times'}${
+    lc.status==='open'?' so far':''}`;
+  return ` <span class="rolls" role="img" aria-label="${why}" title="${why}"
+    ><svg class="rollico" viewBox="0 0 24 24" aria-hidden="true"><path d="${
+    ROLL_ICON}"/></svg>${n}</span>`;
+}
+
 export function trades(){
   /* One row per position, a campaign (campaigns.py): an opening trade and every
      roll of it, or a spread's legs placed together. So a short put opened in July
@@ -88,7 +103,8 @@ export function trades(){
     const real=signedMo(lc.realized_pnl), un=signedMo(uz);
     return `<tr class="lrow${open?' open':''}" data-topen="${esc(lc.anchor)}" tabindex="0"
         aria-expanded="${open}">
-      <td><span class="caret${open?' open':''}">▸</span> <b data-symbol>${esc(lc.underlying||'?')}</b></td>
+      <td><span class="caret${open?' open':''}">▸</span> <b data-symbol>${esc(lc.underlying||'?')}</b>${
+        rollMark(lc)}</td>
       <td class="dim">${esc(lc.label)}</td>
       <td>${openLc?'<span class="pill">OPEN</span>':'<span class="pill dim2">CLOSED</span>'}</td>
       <td>${esc(tradeDates(lc))}</td>

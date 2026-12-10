@@ -491,6 +491,26 @@ def test_a_roll_chains_its_episodes_into_one_card(conn):
     assert [event.label for event in card.events] == ["Short put", "Roll"]
 
 
+def test_a_card_counts_the_times_it_was_rolled(conn):
+    """The Trades row says how often a position was rolled, so the count is the
+    card's: one per roll event, and none for a position opened and closed."""
+    _fill(conn, "t1", "10", "2026-07-24 10:00:00")
+    _fill(conn, "t2", "11", "2026-08-20 10:00:00", qty=1, open_close="C", pnl=100.0)
+    _fill(conn, "t3", "11", "2026-08-20 10:00:00", conid="P2", expiry="2026-10-16")
+    _fill(conn, "t4", "12", "2026-10-09 10:00:00", conid="P2", expiry="2026-10-16",
+          qty=1, open_close="C", pnl=50.0)
+    _fill(conn, "t5", "12", "2026-10-09 10:00:00", conid="P3", expiry="2026-11-20")
+    _fill(conn, "t6", "13", "2026-11-10 10:00:00", conid="P3", expiry="2026-11-20",
+          qty=1, open_close="C", pnl=20.0)
+    _fill(conn, "t7", "20", "2026-07-24 10:35:01", underlying="TSLA", conid="T1")
+    _fill(conn, "t8", "21", "2026-08-03 09:55:23", underlying="TSLA", conid="T1",
+          qty=1, open_close="C", pnl=30.0)
+    rolled = {card.opening.underlying: card for card in _cards(conn)}
+    assert [event.kind for event in rolled["META"].events] == [
+        "open", "roll", "roll", "close"]
+    assert (rolled["META"].rolls, rolled["TSLA"].rolls) == (2, 0)
+
+
 def test_a_card_holds_only_its_own_positions_expiry(conn):
     """Two positions expiring together: IBKR's expirations share a timestamp, so
     the window groups them, while the campaigns keep the positions apart. Drawn on

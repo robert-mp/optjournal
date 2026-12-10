@@ -1551,6 +1551,13 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
 .tlist{margin-top:var(--s5)}
 .tlist td{white-space:nowrap}
 .tlist tbody tr.lrow.open:hover{background:var(--bg2)}
+/* The roll count beside a position's name. `stroke:currentColor`, as on the rail
+   glyphs, so the arrow takes the count's colour and names none of its own. */
+.rolls{display:inline-flex;align-items:center;gap:.2em;margin-left:var(--s2);
+  color:var(--dim);font-size:var(--t2);font-variant-numeric:tabular-nums;
+  vertical-align:baseline;cursor:help}
+.rollico{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round}
 .tlist tbody tr.ldrawer>td{white-space:normal;padding:0 var(--s5) var(--s6)}
 /* On a phone a row is the position, its strategy and its two figures, which is
    what fits 390px: status, dates and time held go (the switch above sorts open
