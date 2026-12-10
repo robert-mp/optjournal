@@ -115,7 +115,11 @@ tracked files stop it before it touches the network (untracked files, such as th
 then migrates the journal with the new code, or, while optjournal is running,
 leaves the migration to the restart it asks for.
 
-Restart a running `serve` afterwards; the command says so.
+Restart a running `serve` afterwards; the command says so, and so does the page,
+in a banner with a **Restart now** button. Opened with its Start file, the
+launcher starts optjournal again; a `serve` run from a shell or under launchd
+starts itself again in place, as the same process (macOS and Linux; run by hand on
+Windows it has to be stopped and started).
 
 ## Commands
 

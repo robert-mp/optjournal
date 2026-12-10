@@ -57,7 +57,14 @@ from optjournal import cards, clock, config, install, journal, updates, watchlis
 from optjournal import settings as prefs
 from optjournal.barplan import fetch_requests, fetch_watch_bars
 from optjournal.collection import reader_fix, set_up_then
-from optjournal.config import QUERY_ID_ENV, Home, RefusalKind, Refused, cannot_restart
+from optjournal.config import (
+    QUERY_ID_ENV,
+    Home,
+    RefusalKind,
+    Refused,
+    cannot_relaunch,
+    cannot_restart,
+)
 from optjournal.db import is_busy, open_journal, probe_accounts, write
 from optjournal.envelope import APP, HOST, PROBE_PATH, READY_LINE
 from optjournal.feeds import Feeds
@@ -382,6 +389,9 @@ class Route[B]:
     #: Whether an answer `ok` restarts this server once it is sent. Refused before
     #: the handler runs where nothing would start it again (`cannot_restart`).
     restarts: bool = False
+    #: Whether that restart has to be the launcher's, which swaps files in between
+    #: two runs: an update and a journal import (`cannot_relaunch`).
+    relaunches: bool = False
 
 
 class BadBody(Exception):
@@ -1110,8 +1120,8 @@ POST_ROUTES: dict[str, Route[Any]] = {
     "/api/odte/refresh": Route(_odte_refresh, _nothing),
     "/api/settings": Route(_settings_write, _settings),
     "/api/settings/token": Route(_token_write, _token),
-    "/api/update": Route(_update_apply, _nothing, restarts=True),
-    "/api/install/import": Route(_import_journal, _source, restarts=True),
+    "/api/update": Route(_update_apply, _nothing, restarts=True, relaunches=True),
+    "/api/install/import": Route(_import_journal, _source, restarts=True, relaunches=True),
     "/api/restart": Route(_restarting, _nothing, restarts=True),
 }
 
@@ -1264,7 +1274,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json(*body)
             return
         try:
-            if route.restarts and (why := cannot_restart()) is not None:
+            if route.restarts and (why := (cannot_relaunch() if route.relaunches
+                                           else cannot_restart())) is not None:
                 raise Refused("refused", why)
             if route.restarts and (stop := self.cfg.stopping.reason) is not None:
                 raise Refused("stopping", _REFUSED_WHILE[stop])

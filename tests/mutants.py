@@ -290,7 +290,7 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="a server asking to be started again would exit with a code the "
                   "previous release's launcher does not read as a restart, leaving the "
                   "app stopped after an update"),
-    Mutant(key="cannot-restart", module="config.py", scope="cannot_restart",
+    Mutant(key="cannot-restart", module="config.py", scope="cannot_relaunch",
            find="supervised()",
            replace="False",
            breaks="a server the launcher started would refuse every restart and "

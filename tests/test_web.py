@@ -266,16 +266,26 @@ def test_the_previous_releases_page_says_to_restart_in_front_of_this_server(stat
     assert "Start optjournal" in out[0]["text"]
 
 
-@pytest.mark.parametrize("supervised", [True, False])
-def test_restartable_follows_the_launchers_variable(populated, monkeypatch, supervised):
+@pytest.mark.parametrize(("supervised", "system", "restartable", "itself"), [
+    (True, "posix", True, False), (True, "nt", True, False),
+    (False, "posix", True, True), (False, "nt", False, False),
+])
+def test_what_restarts_serve_is_the_launcher_or_serve_itself(
+        populated, monkeypatch, supervised, system, restartable, itself):
     """The page offers Restart now on `restartable`, so it must be true exactly
-    where `/api/restart` restarts rather than refuses."""
+    where `/api/restart` restarts rather than refuses: under the launcher, and
+    for a `serve` run by hand on POSIX, which starts itself again. Windows cannot
+    replace a process under a console, so by hand there nothing would."""
     if supervised:
         monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
     else:
         monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    monkeypatch.setattr(config, "REPLACES_ITSELF", system == "posix")
+    assert (config.cannot_restart() is None, config.restarts_itself()) == (
+        restartable, itself)
+    assert (config.cannot_relaunch() is None) is supervised
     install = build_state(ServeConfig(Home(populated, RAW_DIR), query_id=None))["install"]
-    assert install["restartable"] is supervised
+    assert (install["restartable"], install["supervised"]) == (restartable, supervised)
 
 
 @pytest.mark.parametrize("supervised", [True, False])
@@ -7738,10 +7748,12 @@ def test_the_page_waits_out_a_restart_behind_a_fetch_in_flight(tmp_path, monkeyp
 def test_nothing_restarts_where_nothing_would_start_it_again(tmp_path, monkeypatch, path):
     """One check owns whether a restart can happen and says why not. Every route
     that restarts refuses with its sentence, before it does anything, and the
-    update banner's reason and the payload's `restartable` are the same answer."""
+    update banner's reason and the payload's `restartable` are the same answer.
+    On Windows, where a `serve` run by hand cannot start itself again."""
     from optjournal import install
 
     monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    monkeypatch.setattr(config, "REPLACES_ITSELF", False)
     monkeypatch.setattr(install, "choose_import", lambda *_a: pytest.fail("imported"))
     with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
         status, reply = _post(base, path, {"source": str(tmp_path)})
@@ -7749,6 +7761,25 @@ def test_nothing_restarts_where_nothing_would_start_it_again(tmp_path, monkeypat
     why = config.cannot_restart()
     assert why and (status, reply["kind"], reply["message"]) == (409, "refused", why)
     assert updates.cannot_apply(tmp_path) == why and restartable is False
+
+
+@pytest.mark.parametrize("path", ["/api/install/import", "/api/update"])
+def test_an_update_and_an_import_still_need_the_launcher(tmp_path, monkeypatch, path):
+    """A `serve` that starts itself again loads the code on disk and nothing
+    more. The launcher is what swaps a staged release or a found journal in
+    between two runs, so without it those two are refused, while Restart now is
+    not."""
+    from optjournal import install
+
+    monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    monkeypatch.setattr(config, "REPLACES_ITSELF", True)
+    monkeypatch.setattr(install, "choose_import", lambda *_a: pytest.fail("imported"))
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _post(base, path, {"source": str(tmp_path)})
+        restartable = _get(base, "/api/state")[1]["install"]["restartable"]
+    why = config.cannot_relaunch()
+    assert why and (status, reply["kind"], reply["message"]) == (409, "refused", why)
+    assert updates.cannot_apply(tmp_path) == why and restartable is True
 
 
 @pytest.mark.parametrize("first", ["state", "update"])

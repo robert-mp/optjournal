@@ -877,12 +877,17 @@ function remedy(state){
    their own journal) and not a thrown error: one fixed sentence saying the figures
    may be from the old version and how to restart, over the figures the page can
    draw from the payload, or over none where it cannot draw it (`load`). Checked on
-   every payload, so a payload of this page's release takes the banner down. */
+   every payload, so a payload of this page's release takes the banner down.
+
+   Where the server can restart, the button beside the sentence is the whole
+   instruction: the remedy would ask for by hand what the button does. */
 function staleServerCheck(state){
   const stale=!!state.code_changed||state.version!==PAGE_VERSION;
-  shell.stale=!stale?null:{restartable:state.install.restartable,
+  const restartable=state.install.restartable;
+  shell.stale=!stale?null:{restartable,
     says:'Bitácora was updated while it was running, so the figures on '
-      +'this page may be from the old version. '+remedy(state)};
+      +'this page may be from the old version. '
+      +(restartable?'Restart it to load the new one.':remedy(state))};
   return stale;
 }
 

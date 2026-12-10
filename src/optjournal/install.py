@@ -410,10 +410,10 @@ def install_data(home: Home) -> InstallData:
     return {
         "home": str(home.root),
         "supervised": supervised,
-        # The same answer under a key only a server with `/api/restart` sends,
-        # so a page in front of an older one shows the restart banner's text
-        # alone.
-        "restartable": supervised,
+        # Whether `/api/restart` restarts rather than refuses, under a key only a
+        # server with that route sends, so a page in front of an older one shows
+        # the restart banner's text alone.
+        "restartable": config.cannot_restart() is None,
         "remedy": remedy(),
         # What the last start could not do, so the banner that asked for it can
         # say why the click did not take.
