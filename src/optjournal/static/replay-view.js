@@ -103,9 +103,10 @@ function replayChart(rp){
     +`<line class="zero" x1="${L}" y1="${y2(0).toFixed(1)}" x2="${L+iw}" y2="${
       y2(0).toFixed(1)}"/>`;
   /* Expected move, one standard deviation to the position's expiry, from the
-     implied vol backed out of the option's OWN closes. Spot and time-to-expiry
-     are per bar so the envelope moves and tapers hourly; the vol input steps
-     daily, because the source serves no intraday option history at all. */
+     implied vol at the money (`rp.band_from` says where it was not). Spot and
+     time-to-expiry are per bar so the envelope moves and tapers hourly; the vol
+     input steps daily, because the source serves no intraday option history at
+     all. */
   const edges=bandEdges(rp.band,geo);
   const fmt=xy=>xy.map(q=>`${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ');
   const band=!edges.upper.length?'':
@@ -139,7 +140,7 @@ function replayChart(rp){
     sks.some(sk=>sk.side==='long')?'<span class="dim2">dashed = bought</span>':'',
     `${legendKey('pxline')} ${sks.length?'underlying':'price'}`,
     dd?`${legendKey('dline')} eff Δ (right)`:'',
-    edges.upper.length?`${legendKey('emedge','emband')} expected move (1 SD)`:'',
+    edges.upper.length?`${legendKey('emedge','emband')} expected move (${BAND_KEY[rp.band_from]})`:'',
   ].filter(Boolean).join('<span class="dim2"> · </span>');
   return `<div class="rkey">${key}</div>
   <div class="rwrap">
@@ -506,15 +507,36 @@ export function replayPanel(rp,label,valueHtml){
   <div class="note">${replayNote(rp)}</div></div>`;
 }
 
+/* Where a band read its vol (`replay.BandFrom`), as the legend says it and as the
+   note explains it. The vol at the money is the underlying's expected move; a
+   strike's own carries its skew, so a band read from the strikes held is said to
+   be, on the chart and not only behind a tip. */
+const BAND_KEY={money:'1 SD',strikes:'1 SD, from your strikes',
+  both:'1 SD, partly from your strikes'};
+const FROM_STRIKES=`the vol implied by the strikes you held, which away from the money
+  carries their skew: below the market it draws the band wider than the
+  underlying's own expected move, and above it narrower`;
+const BAND_WHY={
+  money:`Its vol is the one implied by the option nearest the money on that expiry, which
+    is what states an underlying's expected move.`,
+  strikes:`The journal holds no price for an option at the money on that expiry, so its
+    vol is ${FROM_STRIKES}.`,
+  both:`Its vol is the one implied by the option nearest the money on that expiry
+    where the journal holds its price. Elsewhere it is ${FROM_STRIKES}.`,
+};
+
 /* What the chart's line is, and how far to trust what is drawn over it: the
    strikes and the model explained only for a replay that draws them, which a
    stock's replay does not, and one with no band draws no model. */
 function replayNote(rp){
   const hidden=`Everything that states a fact about the trade is hidden ahead of the
      scrubber, so a replay cannot show you its own outcome.`;
-  const modelled=!rp.band.length?'':`Expected move and eff &Delta; are MODELLED, from the vol implied by the
-     option's own closes and by your fills — they are estimates. The card above
-     states the figure the broker billed.`;
+  const modelled=!rp.band.length?'':`Expected move and eff &Delta; are MODELLED, so they are estimates. The
+     card above states the figure the broker billed.
+     <br><br>The expected move is one standard deviation, either side of each
+     bar's price, to the nearest expiry held. ${BAND_WHY[rp.band_from]}
+     <br><br>Eff &Delta; is from the vol implied by your own contracts' closes and
+     by your fills.`;
   if(!rp.strikes.length) return hidden+(modelled&&infoTip(modelled));
   return `The line is the UNDERLYING's price, not the option's.${infoTip(
     `The underlying is what the strikes are read against. Each strike spans only the

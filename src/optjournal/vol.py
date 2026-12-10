@@ -289,8 +289,7 @@ def expected_move(spot: float | None, sigma: float | None, years: float) -> floa
 
     ``spot * sigma * sqrt(years)``, the formula tastylive states for expected move.
     `sigma` is a fraction (0.40, not 40) and `years` is the horizon in that vol's
-    own year: sessions over `TRADING_DAYS` for a realised vol (`session_move`),
-    calendar time to expiry for the replay band's implied one.
+    own year: sessions over `TRADING_DAYS` for a realised vol (`session_move`).
 
     None when there is no price, no vol or no horizon -- not zero, which would
     render as "±0.00", a stock the market expects to be motionless. A vol of

@@ -11,9 +11,10 @@ payload, which is why the tests state their own bars.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from conftest import add_statement, connect_migrated
@@ -22,10 +23,10 @@ from optjournal import ibkr
 from optjournal.bars import upsert_bars
 from optjournal.blackscholes import bs_price
 from optjournal.campaigns import Campaign
-from optjournal.clock import YEAR_S, epoch_et, et_day, midnight
+from optjournal.clock import MARKET_TZ, YEAR_S, epoch_et, et_day, midnight
 from optjournal.fills import OrderId, Position
 from optjournal.history import Episode, Verdict
-from optjournal.marketdata import Bar, BarSize
+from optjournal.marketdata import Bar, BarSize, option_symbol
 from optjournal.money import Money
 from optjournal.replay import Basis, ReplayLeg, delta_around, replay_model, replays
 from optjournal.stored import Fill, Order, OrderLeg, Snapshot
@@ -49,10 +50,11 @@ def _bar(ts, close=1.0) -> Bar:
     return Bar(ts=ts, open=close, close=close)
 
 
-def test_the_band_solves_vol_from_the_options_own_closes(conn):
+def test_with_no_vol_at_the_money_the_band_solves_vol_from_the_options_own_closes(conn):
     """The reference implementation applies an INDEX's vol to a single name
     because the underlying is all it has. This journal holds the contract's own
-    prices, so the band reports what the market charged for this contract.
+    prices, so where it holds none at the money the band reports what the market
+    charged for this contract, and says that it did.
     """
     spot, strike, vol = 100.0, 90.0, 0.40
     expiry = "2026-03-20"
@@ -72,7 +74,7 @@ def test_the_band_solves_vol_from_the_options_own_closes(conn):
                 bars=[_bar(s, spot) for s in opens])
 
     points = [(s, spot) for s in opens]
-    band, _ = replay_model(
+    band, _marks, band_from = replay_model(
         conn,
         [ReplayLeg(conid="OPT1", strike=strike, right="P", expiry=expiry, opened=None,
                    closed=None, sold=True, basis=None)],
@@ -81,10 +83,10 @@ def test_the_band_solves_vol_from_the_options_own_closes(conn):
         bar_size=BarSize.DAILY,
     )
     assert len(band) == 2, "no band -- the daily series failed to join"
+    assert band_from == "strikes"
     stamp, low, high = band[0]
     years = (expiry_ts - epoch_et(f"{days[0]} 16:00:00")) / (365.0 * 86400)
-    want = spot * vol * (years ** 0.5)
-    assert (high - low) / 2 == pytest.approx(want, abs=1e-4)
+    assert math.log(high / low) / 2 == pytest.approx(vol * years ** 0.5, abs=1e-6)
     assert low < spot < high
 
 
@@ -94,7 +96,7 @@ def test_the_band_is_absent_rather_than_narrow_without_a_vol(conn):
     """
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
                 bars=[_bar(_ts("2026-01-05") + 13 * 3600, 100.0)])
-    band, _ = replay_model(
+    band, _marks, band_from = replay_model(
         conn,
         [ReplayLeg(conid="OPT1", strike=90.0, right="P", expiry="2026-03-20", opened=None,
                    closed=None, sold=True, basis=None)],
@@ -103,6 +105,7 @@ def test_the_band_is_absent_rather_than_narrow_without_a_vol(conn):
         bar_size=BarSize.DAILY,
     )
     assert band == []
+    assert band_from is None, "a band that is not drawn was read from somewhere"
 
 
 def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
@@ -111,7 +114,7 @@ def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
     would draw a P&L that keeps swinging with spot and a delta pinned at the top
     of its axis for as long as the window runs.
 
-    The band stops at expiry, because expected_move refuses a negative horizon.
+    The band stops at expiry: an expired contract has no horizon left to measure.
     The two series are drawn on one chart, so a mark outstaying its band says the
     position was live after the envelope said it had expired.
     """
@@ -137,7 +140,8 @@ def test_marks_stop_at_expiry_rather_than_pricing_a_settled_contract(conn):
         conid="OPT1", strike=strike, right="P", expiry=expiry, opened=opens[0], closed=None,
         sold=True, basis=None, fills=((opens[0], -1.0, 3.0),),
     )
-    band, marks = replay_model(conn, [leg], points, underlying_conid="U1", bar_size=BarSize.DAILY)
+    band, marks, _from = replay_model(conn, [leg], points, underlying_conid="U1",
+                                      bar_size=BarSize.DAILY)
     assert marks, "the control: marks must exist while the contract is alive"
     assert max(row[0] for row in marks) <= expiry_ts, (
         "a settled contract is still being priced"
@@ -178,7 +182,8 @@ def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
     sold = replace(
         leg, fills=((fill_at, -1.0, bs_price(spot, strike, years, vol, "P")),)
     )
-    band, _ = replay_model(conn, [sold], points, underlying_conid="U1", bar_size=BarSize.HOURLY)
+    band, _marks, _from = replay_model(conn, [sold], points, underlying_conid="U1",
+                                       bar_size=BarSize.HOURLY)
     # Each row is keyed by its bar's close, an hour after the bar opened.
     assert [row[0] for row in band] == [stamp + 3600 for stamp in opens[1:]], (
         "the band should start at the bar the fill falls in and not before it: "
@@ -187,7 +192,7 @@ def test_a_fill_anchors_vol_where_the_source_has_no_history(conn):
     stamp, low, high = band[0]
     # Read at that bar's close, which is the row's stamp.
     closes = (expiry_ts - stamp) / (365.0 * 86400)
-    assert (high - low) / 2 == pytest.approx(spot * vol * (closes ** 0.5), abs=1e-4)
+    assert math.log(high / low) / 2 == pytest.approx(vol * closes ** 0.5, abs=1e-6)
 
 
 def test_a_contract_on_two_legs_anchors_its_vol_on_the_fills_of_both(conn):
@@ -211,13 +216,13 @@ def test_a_contract_on_two_legs_anchors_its_vol_on_the_fills_of_both(conn):
                          opened=sold_at, closed=bought_at, sold=True, basis=None, fills=fills)
 
     legs = [trip(0.40, opens[1] + 1800, opens[2] + 1800), trip(0.60, opens[4] + 1800, None)]
-    band, _ = replay_model(conn, legs, [(s, spot) for s in opens], underlying_conid="U1",
-                           bar_size=BarSize.HOURLY)
+    band, _marks, _from = replay_model(conn, legs, [(s, spot) for s in opens],
+                                       underlying_conid="U1", bar_size=BarSize.HOURLY)
     assert band[0][0] == opens[1] + 3600
     # Each row is keyed by its bar's close, an hour after the bar opened.
     stamp, low, high = next(row for row in band if row[0] == opens[4] + 3600)
-    assert (high - low) / 2 == pytest.approx(
-        spot * 0.60 * ((expiry_ts - stamp) / YEAR_S) ** 0.5, abs=1e-4)
+    assert math.log(high / low) / 2 == pytest.approx(
+        0.60 * ((expiry_ts - stamp) / YEAR_S) ** 0.5, abs=1e-6)
 
 
 def test_delta_around_reports_none_before_a_position_existed():
@@ -298,7 +303,8 @@ def test_delta_is_absent_off_position_while_pnl_keeps_reporting(conn):
         closed=opens[4], sold=True, basis=None,
         fills=((opens[2], -1.0, 3.0), (opens[4], 1.0, 1.0)),
     )
-    _, marks = replay_model(conn, [leg], points, underlying_conid="U1", bar_size=BarSize.DAILY)
+    _band, marks, _from = replay_model(conn, [leg], points, underlying_conid="U1",
+                                       bar_size=BarSize.DAILY)
     by_ts = {row[0]: row for row in marks}
     # Each mark is keyed by its bar's close, 16:00 of the session.
     closes = [epoch_et(f"{day} 16:00:00") for day in days]
@@ -630,10 +636,12 @@ def test_an_event_names_the_bar_whose_close_holds_it(conn):
     assert [row["bar"] for row in replay["events"]] == [0, 0, 1, 2, 2]
 
 
-def _half(band: list[list[float]]) -> dict[int, float]:
-    """Each band row's half-width by stamp. The band is rounded to four places,
-    which is why the comparisons below allow 1e-4."""
-    return {row[0]: (row[2] - row[1]) / 2 for row in band}
+def _deviation(band: list[list[float]]) -> dict[int, float]:
+    """Each band row's standard deviation by stamp: half the log of its upper edge
+    over its lower, since the edges are a deviation of the log of the price either
+    side of it. The band is rounded to four places, which is why the comparisons
+    below allow 1e-6."""
+    return {row[0]: math.log(row[2] / row[1]) / 2 for row in band}
 
 
 def test_each_bar_is_priced_at_its_close_and_a_close_is_known_only_after_it(conn):
@@ -663,16 +671,16 @@ def test_each_bar_is_priced_at_its_close_and_a_close_is_known_only_after_it(conn
                                  "2026-01-06 09:45:00", -1, price)],
                      closed="2026-01-06 15:50:00")
 
-    half = _half(replay["band"])
+    deviation = _deviation(replay["band"])
     # Tuesday's rows by the close each is keyed at: the 09:30 bar's 10:30 on.
     for closes in [epoch_et(f"2026-01-06 {h}:30:00") for h in range(10, 16)]:
-        assert half[closes] == pytest.approx(
-            spot * 0.30 * ((expiry - closes) / _YEAR) ** 0.5, abs=1e-4
+        assert deviation[closes] == pytest.approx(
+            0.30 * ((expiry - closes) / _YEAR) ** 0.5, abs=1e-6
         ), "a bar before 16:00 used Tuesday's close, or its open rather than its close"
     # The 15:30 bar closes at 16:00: the first moment Tuesday's close exists.
     settles = epoch_et("2026-01-06 16:00:00")
-    assert half[settles] == pytest.approx(
-        spot * 0.60 * ((expiry - settles) / _YEAR) ** 0.5, abs=1e-4,
+    assert deviation[settles] == pytest.approx(
+        0.60 * ((expiry - settles) / _YEAR) ** 0.5, abs=1e-6,
     )
 
 
@@ -841,9 +849,8 @@ def test_a_fill_is_paired_with_the_spot_either_side_of_it(conn, filled, spot_the
     # The first bar to close after the fill is the first one its vol reaches,
     # and each row is keyed by that close.
     row = next(row for row in replay["band"] if row[0] >= at)
-    bar_spot = {ts: close for ts, close in replay["points"]}[row[0]]
-    assert (row[2] - row[1]) / 2 == pytest.approx(
-        bar_spot * vol * ((expiry - row[0]) / _YEAR) ** 0.5, abs=1e-4
+    assert math.log(row[2] / row[1]) / 2 == pytest.approx(
+        vol * ((expiry - row[0]) / _YEAR) ** 0.5, abs=1e-6
     ), "the fill was paired with a spot other than the one around it"
 
 
@@ -889,24 +896,24 @@ def test_the_band_measures_to_the_legs_held_at_each_bar(conn):
              price(90.0, "P", far, 0.50, rolled)),
     ])
 
-    half = _half(replay["band"])
+    deviation = _deviation(replay["band"])
 
     def close(day):
         return epoch_et(f"{day} 16:00:00")      # a daily row is keyed by its close
 
     def want(day, vol, horizon):
-        return spot * vol * ((horizon - close(day)) / _YEAR) ** 0.5
+        return vol * ((horizon - close(day)) / _YEAR) ** 0.5
 
     # Before entry nothing is held, so both legs are the basis.
-    assert half[close("2026-01-02")] == pytest.approx(
-        want("2026-01-02", 0.40, near), abs=1e-4)
+    assert deviation[close("2026-01-02")] == pytest.approx(
+        want("2026-01-02", 0.40, near), abs=1e-6)
     for day in ("2026-01-05", "2026-01-06"):
-        assert half[close(day)] == pytest.approx(
-            want(day, 0.30, near), abs=1e-4), f"{day}: the call alone was held"
+        assert deviation[close(day)] == pytest.approx(
+            want(day, 0.30, near), abs=1e-6), f"{day}: the call alone was held"
     for day in ("2026-01-07", "2026-01-08", "2026-01-09", "2026-01-12", "2026-01-13"):
-        assert close(day) in half, f"{day}: the band vanished with the put held"
-        assert half[close(day)] == pytest.approx(
-            want(day, 0.50, far), abs=1e-4), f"{day}: measured to a leg rolled away"
+        assert close(day) in deviation, f"{day}: the band vanished with the put held"
+        assert deviation[close(day)] == pytest.approx(
+            want(day, 0.50, far), abs=1e-6), f"{day}: measured to a leg rolled away"
 
 
 def test_after_the_close_the_band_measures_to_what_was_last_held(conn):
@@ -941,14 +948,14 @@ def test_after_the_close_the_band_measures_to_what_was_last_held(conn):
              price(90.0, "P", far, 0.50, closed), marker="C"),
     ], closed=closed)
 
-    half = _half(replay["band"])
+    deviation = _deviation(replay["band"])
     after = [stamp for stamp, _spot in replay["points"] if stamp > epoch_et(closed)]
     assert after, "no context bar after the close to measure"
     for stamp in after:
-        assert stamp in half, "the band vanished after the close"
+        assert stamp in deviation, "the band vanished after the close"
         # A row is keyed by its bar's 16:00 close, which is when it is read.
-        want = spot * 0.50 * ((far - stamp) / _YEAR) ** 0.5
-        assert half[stamp] == pytest.approx(want, abs=1e-4), (
+        want = 0.50 * ((far - stamp) / _YEAR) ** 0.5
+        assert deviation[stamp] == pytest.approx(want, abs=1e-6), (
             "measured to a leg closed before the position ended")
 
 
@@ -1381,8 +1388,9 @@ def test_a_bar_with_no_price_yet_for_the_leg_of_unknown_cost_models_no_pnl_eithe
     priced = ReplayLeg(conid="B", strike=95.0, right="P", expiry="2026-02-20", opened=sold,
                        closed=None, sold=True, basis=None, fills=((sold, -1.0, bs_price(
                            100.0, 95.0, (expiry - sold) / _YEAR, 0.3, "P")),))
-    _band, marks = replay_model(conn, [held, priced], [(stamp, 100.0) for stamp in opens],
-                                underlying_conid="U1", bar_size=BarSize.DAILY)
+    _band, marks, _from = replay_model(
+        conn, [held, priced], [(stamp, 100.0) for stamp in opens], underlying_conid="U1",
+        bar_size=BarSize.DAILY)
     assert [(row[1], row[2] is not None) for row in marks] == [(None, True)] * len(days)
 
 
@@ -1516,3 +1524,255 @@ def test_a_card_drawing_a_contract_none_of_its_episodes_holds_is_refused_by_name
                                 2.5)]), episodes=())
     with pytest.raises(ValueError, match="card 1 draws C1, which none of its episodes holds"):
         _replays(conn, [card])
+
+
+# --------------------------------------------------------------------------
+# The vol at the money: what the band reads where the journal holds a contract
+# near it, on the trading clock, and what it falls back on where it does not.
+# --------------------------------------------------------------------------
+
+#: The expiry the tests below hold, and the root it is listed under.
+_EXPIRY = "2026-03-20"
+_EXPIRES = epoch_et("2026-03-20 16:00:00")
+_WEEK = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09"]
+
+
+def _restless(conn, *, spot: float = 100.0, days: list[str] = _WEEK) -> None:
+    """AAA's daily closes: thirty sessions swinging 2% either side of `spot`, so
+    it has a realised vol to measure a reach by, then `days` at `spot` itself."""
+    day, before = date.fromisoformat(days[0]), []
+    while len(before) < 30:
+        day -= timedelta(days=1)
+        if day.weekday() < 5:
+            before.append(day.isoformat())
+    swings = [(day, spot * (1.02 if n % 2 else 0.98)) for n, day in enumerate(reversed(before))]
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(epoch_et(f"{day} 09:30:00"), close)
+                      for day, close in [*swings, *((day, spot) for day in days)]])
+
+
+def _trading_days(at: int, expiry: int = _EXPIRES) -> float:
+    """The sessions after `at`'s day through the expiry's, counted by hand, and
+    for an `at` inside a session the 60% of a day its hours spend, pro rata."""
+    day, last = (datetime.fromtimestamp(stamp, MARKET_TZ) for stamp in (at, expiry))
+    whole = sum(1 for n in range(1, (last.date() - day.date()).days + 1)
+                if (day.date() + timedelta(days=n)).weekday() < 5)
+    close = day.replace(hour=16, minute=0, second=0)
+    return whole + 0.6 * max((min(close, last) - day).total_seconds(), 0) / (6.5 * 3600)
+
+
+def _listed(conn, conid: str, strike: float, right: str, vol: float, days: list[str],
+            *, spot: float = 100.0, expiry: str = _EXPIRY) -> None:
+    """A listed contract's daily closes, stored under its OCC symbol and priced at
+    `vol` on the trading clock, the one a vol at the money is solved on."""
+    expires = epoch_et(f"{expiry} 16:00:00")
+    upsert_bars(
+        conn, conid=conid, symbol=option_symbol("AAA", expiry, right, strike), bar_size="1d",
+        source="yahoo", bars=[
+            _bar(epoch_et(f"{day} 09:30:00"), bs_price(
+                spot, strike, _trading_days(epoch_et(f"{day} 16:00:00"), expires) / 252,
+                vol, right)) for day in days])
+
+
+def _far_put(strike: float = 80.0, *, expiry: str = _EXPIRY) -> ReplayLeg:
+    """A put sold far below the money, as a premium seller holds one."""
+    return ReplayLeg(conid="FAR", strike=strike, right="P", expiry=expiry, opened=None,
+                     closed=None, sold=True, basis=None,
+                     symbol=option_symbol("AAA", expiry, "P", strike))
+
+
+def _far_closes(conn, vol: float, days: list[str] = _WEEK, *, strike: float = 80.0) -> None:
+    """The far put's own daily closes at `vol`, on the calendar clock a leg's vol
+    is solved on."""
+    for day in days:
+        years = (_EXPIRES - epoch_et(f"{day} 16:00:00")) / _YEAR
+        upsert_bars(conn, conid="FAR", symbol=option_symbol("AAA", _EXPIRY, "P", strike),
+                    bar_size="1d", source="yahoo",
+                    bars=[_bar(epoch_et(f"{day} 09:30:00"),
+                               bs_price(100.0, strike, years, vol, "P"))])
+
+
+def _week(conn, legs: list[ReplayLeg], days: list[str] = _WEEK):
+    return replay_model(conn, legs, [(epoch_et(f"{day} 09:30:00"), 100.0) for day in days],
+                        underlying_conid="U1", bar_size=BarSize.DAILY)
+
+
+def test_the_band_reads_the_vol_at_the_money_not_the_vol_of_the_strike_held(conn):
+    """An expected move is the underlying's, and the vol at the money is what
+    states it. A put sold far below the market is charged more vol than that, for
+    the skew, so a band read from it draws wider than the underlying's own: on the
+    real SPY January puts of 2026-11-27, 32.2% at the 625 strike against 23.0% at
+    the 700 nearest the money. The journal holds a put at the money on the same
+    expiry, a reference it fetched, and the band is that contract's."""
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK)
+
+    band, marks, band_from = _week(conn, [_far_put()])
+    assert band_from == "money"
+    assert marks, "the control: the leg is still priced, at its own vol"
+    for at, deviation in _deviation(band).items():
+        assert deviation == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6), (
+            "the band was read from the strike held, or spent on the calendar clock")
+
+
+@pytest.mark.parametrize(("strike", "price", "why"), [
+    # 20% above the money, where a put is as much the skew's as the one held.
+    (120.0, None, "a contract out of reach of the money was read as at it"),
+    # At the money and printed at five cents: the last print on a strike nobody
+    # traded that day, which solves a vol of next to nothing.
+    (100.0, 0.05, "a print that is no price was read as the vol at the money"),
+])
+def test_a_contract_that_does_not_state_the_vol_at_the_money_is_not_read_as_one(
+        conn, strike, price, why):
+    """The band falls back on the strikes held, at their vol on their clock, and
+    says that it did."""
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    if price is None:
+        _listed(conn, "OTHER", strike, "P", 0.30, _WEEK)
+    else:
+        upsert_bars(conn, conid="OTHER", symbol=option_symbol("AAA", _EXPIRY, "P", strike),
+                    bar_size="1d", source="yahoo",
+                    bars=[_bar(epoch_et(f"{day} 09:30:00"), price) for day in _WEEK])
+
+    band, _marks, band_from = _week(conn, [_far_put()])
+    assert band_from == "strikes", why
+    for at, deviation in _deviation(band).items():
+        assert deviation == pytest.approx(0.60 * ((_EXPIRES - at) / _YEAR) ** 0.5, abs=1e-6)
+
+
+def test_the_nearest_contract_to_the_money_is_the_one_read_and_of_two_as_near_the_one_out(conn):
+    """Every contract stored on the expiry is a candidate, the ones traded and the
+    ones fetched. The nearest the money states its vol, and of a put and a call at
+    one strike the one out of the money is read, where the trading is."""
+    _restless(conn, spot=101.0)
+    _far_closes(conn, 0.60)
+    for conid, strike, right, vol in (("P100", 100.0, "P", 0.30), ("C100", 100.0, "C", 0.45),
+                                      ("P105", 105.0, "P", 0.50)):
+        _listed(conn, conid, strike, right, vol, _WEEK, spot=101.0)
+
+    band, _marks, band_from = replay_model(
+        conn, [_far_put()], [(epoch_et(f"{day} 09:30:00"), 101.0) for day in _WEEK],
+        underlying_conid="U1", bar_size=BarSize.DAILY)
+    assert band_from == "money"
+    for at, deviation in _deviation(band).items():
+        assert deviation == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6)
+
+
+def test_a_vol_at_the_money_is_held_forward_four_days_and_no_longer(conn):
+    """A contract the journal traded sits near the money for a day and far from it
+    after, and what it said that day is not the vol a week later. Held from
+    Monday's close through Friday's, which is as far as a holiday weekend makes a
+    reference contract's last print, and then the band is the strikes' again and
+    says it was read from both."""
+    days = [*_WEEK, "2026-01-12", "2026-01-13"]
+    _restless(conn, days=days)
+    _far_closes(conn, 0.60, days)
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK[:1])
+
+    band, _marks, band_from = _week(conn, [_far_put()], days)
+    assert band_from == "both"
+    deviation = _deviation(band)
+    for day in _WEEK:
+        at = epoch_et(f"{day} 16:00:00")
+        assert deviation[at] == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5,
+                                              abs=1e-6), f"{day}: Monday's vol was dropped"
+    for day in days[5:]:
+        at = epoch_et(f"{day} 16:00:00")
+        assert deviation[at] == pytest.approx(0.60 * ((_EXPIRES - at) / _YEAR) ** 0.5,
+                                              abs=1e-6), f"{day}: a week-old vol was held"
+
+
+def test_a_vol_at_the_money_from_before_the_charts_first_bar_is_read(conn):
+    """A chart's first bar closes before its session's own close is known, so the
+    vol it is banded with is the one the session before closed at. Read from the
+    chart's first session only, the bars before that session's close would have
+    none, and a band at the money would open on the strikes' vol."""
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK[:1])
+
+    band, _marks, band_from = _week(conn, [_far_put()], _WEEK[1:])
+    assert band_from == "money"
+    assert [et_day(row[0]) for row in band] == _WEEK[1:]
+
+
+def test_the_band_spends_its_time_in_sessions_and_holds_across_a_weekend(conn):
+    """A Monday 0DTE, banded from the vol its expiry closed Friday at.
+
+    On a calendar clock Friday's close is three days from the expiry and Monday's
+    10:30 five and a half hours, so the band would open Monday at 28% of Friday's
+    width with the whole session still ahead. The market was shut for the rest.
+    On the trading clock Friday's close is one day out: the weekend's gap is two
+    fifths of it, landed by the open, and the session spends the other three
+    evenly, so 10:30 keeps 5.5 of its 6.5 hours of them."""
+    expiry = "2026-01-12"
+    expires = epoch_et(f"{expiry} 16:00:00")
+    _restless(conn, days=["2026-01-09", expiry])
+    _hourly(conn, "U1", {"2026-01-09 15:30:00": 100.0} | _session(expiry, [100.0] * 7))
+    _listed(conn, "ref:AAA260112P00100000", 100.0, "P", 0.20, ["2026-01-09"], expiry=expiry)
+    sold = epoch_et(f"{expiry} 09:45:00")
+    leg = ReplayLeg(conid="FAR", strike=97.0, right="P", expiry=expiry, opened=sold, closed=None,
+                    sold=True, basis=None, fills=((sold, -1.0, 0.10),),
+                    symbol=option_symbol("AAA", expiry, "P", 97.0))
+    stamps = [epoch_et("2026-01-09 15:30:00"),
+              *(epoch_et(f"{expiry} {hour}:30:00") for hour in range(9, 16))]
+
+    band, _marks, band_from = replay_model(conn, [leg], [(stamp, 100.0) for stamp in stamps],
+                                           underlying_conid="U1", bar_size=BarSize.HOURLY)
+    assert band_from == "money"
+    deviation = _deviation(band)
+    day = 0.20 / 252 ** 0.5
+    assert deviation[epoch_et("2026-01-09 16:00:00")] == pytest.approx(day, abs=1e-6), (
+        "Friday's close is one trading day from Monday's")
+    for hour in range(10, 16):
+        at = epoch_et(f"{expiry} {hour}:30:00")
+        left = (expires - at) / (6.5 * 3600)
+        assert deviation[at] == pytest.approx(day * (0.6 * left) ** 0.5, abs=1e-6), (
+            f"{hour}:30 did not keep its share of the session")
+    assert deviation[expires] == 0.0, "nothing is left to move at the expiry"
+
+
+def test_the_bands_edges_are_a_deviation_of_the_log_of_the_price_either_side(conn):
+    """A price moves by ratios, so it cannot fall as far as it can rise. On a LEAP
+    the standard deviation passes the price itself: ``spot - move`` draws a lower
+    edge at or under nothing, as the real TSLA June 2027 call's did at 8.39 under
+    a price of 263.55, and the edge a price can reach is ``spot * exp(-sd)``."""
+    expiry, vol = "2028-01-21", 0.90
+    expires = epoch_et(f"{expiry} 16:00:00")
+    opens = [epoch_et(f"{day} 09:30:00") for day in _WEEK]
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(stamp, 100.0) for stamp in opens])
+    for day in _WEEK:
+        years = (expires - epoch_et(f"{day} 16:00:00")) / _YEAR
+        _option_close(conn, "LEAP", day, bs_price(100.0, 150.0, years, vol, "C"))
+    leg = ReplayLeg(conid="LEAP", strike=150.0, right="C", expiry=expiry, opened=None,
+                    closed=None, sold=False, basis=None)
+
+    band, _marks, _from = replay_model(conn, [leg], [(stamp, 100.0) for stamp in opens],
+                                       underlying_conid="U1", bar_size=BarSize.DAILY)
+    at, low, high = band[0]
+    deviation = vol * ((expires - at) / _YEAR) ** 0.5
+    assert deviation > 1, "premise: a standard deviation wider than the price"
+    assert low == pytest.approx(100.0 * math.exp(-deviation), abs=1e-4)
+    assert high == pytest.approx(100.0 * math.exp(deviation), abs=1e-4)
+    assert low > 0 and low * high == pytest.approx(100.0 ** 2, rel=1e-4)
+
+
+def test_a_replay_says_where_its_band_read_its_vol(conn):
+    """Through `replays`, as the page gets it: a card's legs carry the OCC symbol
+    their fills were reported under, which is what finds the contract at the money
+    on their expiry, and the replay names the source for the legend to say."""
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    sold = "2026-01-06 10:15:00"
+    price = bs_price(100.0, 80.0, (_EXPIRES - epoch_et(sold)) / _YEAR, 0.60, "P")
+    leg = replace(_leg("FAR", 80.0, "P", _EXPIRY, sold, -1, price),
+                  symbol=option_symbol("AAA", _EXPIRY, "P", 80.0))
+    assert _replay(conn, [leg])["band_from"] == "strikes"
+
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK)
+    replay = _replay(conn, [leg])
+    assert replay["band_from"] == "money"
+    assert replay["marks"], "the control: the leg is still priced at its own vol"

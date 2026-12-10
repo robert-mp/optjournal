@@ -183,6 +183,45 @@ MUTANTS: tuple[Mutant, ...] = (
            replace="False",
            breaks="a SEK row stating no fxRateToBase would be read at a rate of 1, "
                   "booking its kronor as the base currency's euros"),
+    Mutant(key="band-at-the-money", module="replay.py", scope="expected_move_band",
+           find="_fresh(money.get(listing, []), at)", replace="None",
+           breaks="the band would read the vol of the strike held with a contract at the "
+                  "money stored: a put sold far below the market would band its underlying "
+                  "half again too wide, as the skew priced into that strike"),
+    Mutant(key="band-trading-clock", module="replay.py", scope="_trading_years",
+           find="(1 - OVERNIGHT_SHARE) * max(close - at, 0) / SESSION_S",
+           replace="max(close - at, 0) / SESSION_S",
+           breaks="a 0DTE's band would open at the whole of the day's expected move, the "
+                  "night's gap counted as still to come after it had landed"),
+    Mutant(key="band-log-edges", module="replay.py", scope="expected_move_band",
+           find="round(spot * math.exp(-deviation), 4)",
+           replace="round(spot * (1 - deviation), 4)",
+           breaks="a LEAP's band would draw its lower edge at or under nothing, a price "
+                  "the underlying cannot fall to"),
+    Mutant(key="money-reach", module="replay.py", scope="MoneyVols._solve",
+           find="distance > reach", replace="False",
+           breaks="the nearest contract stored on an expiry would be read as at the money "
+                  "however far from it, so a far strike's skew would band the underlying"),
+    Mutant(key="money-fresh", module="replay.py", scope="_fresh",
+           find="value if stamp - observed_at <= MONEY_FRESH_S else None",
+           replace="value",
+           breaks="a contract near the money for one day would band every bar after it "
+                  "with that day's vol, weeks on"),
+    Mutant(key="money-print", module="replay.py", scope="MoneyVols._solve",
+           find="vol is not None and _plausible(vol, realised)",
+           replace="vol is not None",
+           breaks="the last print on a strike nobody traded would be read as its price: a "
+                  "band a hundredth of its width, on a stock moving 5% a day"),
+    Mutant(key="reference-absent", module="barplan.py", scope="fetch_requests",
+           find="absent or (request.may_not_exist and exc.status == _NO_DATA)",
+           replace="absent",
+           breaks="a reference contract listed after the days it is asked for would fail "
+                  "the prices job on every run"),
+    Mutant(key="reference-served", module="barplan.py", scope="bars_manifest",
+           find="parts and expiry is not None and expiry > served and name",
+           replace="parts and expiry is not None and name",
+           breaks="every expiry the journal ever held would be asked for a reference the "
+                  "source removed long ago, a run of 404s on each start"),
     Mutant(key="prune-dry-run", module="archive.py", scope="prune_archive",
            find="not apply or not groups",
            replace="not groups",
