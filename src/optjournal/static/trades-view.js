@@ -2,7 +2,7 @@
    its events' legs, and the journal layer on that card, the one thing on this page
    no statement records. Also the Journal tab's review of what the write-ups say. */
 
-import {columns, esc, etDay, infoTip, openedDay, pct, plural, shortDay} from './format.js';
+import {columns, esc, etDay, infoTip, openedDay, pct, plural, shortDay, signedPct} from './format.js';
 import {estMark, legRow, provisionalBanner} from './components.js';
 import {R, REPLAY_ACTIONS, REPLAY_FIELDS, bindReplayControls, replayPanel, toggleReplay}
   from './replay-view.js';
@@ -40,6 +40,9 @@ export const T={
 const NO_PRICE='no price yet';
 const NO_PRICE_WHY='The newest statement has no price for a contract this position '
   +'holds, usually because it opened after that statement. The next one prices it.';
+const RETURN_WHY='On a closed position, the realised P&L as a share of the premium '
+  +'its opening fills took in or paid, a roll\'s new contracts included. Blank '
+  +'where the opening is not on record.';
 /* The Trades list's three views, [T.tshow, label]. */
 const TSHOW=[['all','All'],['open','Open'],['closed','Closed']];
 function tradeDates(lc){
@@ -95,12 +98,13 @@ export function trades(){
       <th>Dates</th><th class="n">Held</th>
       <th class="n" title="${esc('What IBKR booked on the position\'s fills, net of '
         +'commission. On an open position, what is booked so far.')}">Realised</th>
+      <th class="n" title="${esc(RETURN_WHY)}">Return</th>
       <th class="n" title="${esc('The contracts still held, as the newest statement '
         +'marked them.')}">Unrealised</th>
     </tr>`, cols=columns(head);
   const row=lc=>{
     const open=T.topen.has(lc.anchor), openLc=lc.status==='open', uz=lc.unrealized;
-    const real=signedMo(lc.realized_pnl), un=signedMo(uz);
+    const real=signedMo(lc.realized_pnl), un=signedMo(uz), ret=signedPct(lc.return_pct,0);
     return `<tr class="lrow${open?' open':''}" data-topen="${esc(lc.anchor)}" tabindex="0"
         aria-expanded="${open}">
       <td><span class="caret${open?' open':''}">▸</span> <b data-symbol>${esc(lc.underlying||'?')}</b>${
@@ -110,6 +114,8 @@ export function trades(){
       <td>${esc(tradeDates(lc))}</td>
       <td class="n">${esc(heldFor(lc))}</td>
       <td class="n">${estMark(lc.pnl_estimated)}<span class="${real.cls}">${real.text}</span></td>
+      <td class="n">${lc.return_pct==null?'':`${estMark(lc.pnl_estimated)}<span class="${
+        ret.cls}">${ret.text}</span>`}</td>
       <td class="n ${un.cls}"${openLc&&!uz?` title="${esc(NO_PRICE_WHY)}"`:''}>${
         !openLc?'':uz?un.text:`— <span class="dim2">${NO_PRICE}</span>`}</td>
     </tr>${open?`<tr class="ldrawer"><td colspan="${cols}">${tradeCard(lc)}</td></tr>`:''}`;

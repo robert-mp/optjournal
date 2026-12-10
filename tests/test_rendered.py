@@ -454,7 +454,8 @@ def test_every_tab_writes_dates_and_counts_the_way_a_reader_does(
 
 def test_an_estimated_close_is_marked_where_its_pnl_shows(tmp_path):
     """Same-session P&L priced from the fills reads as final unless it is marked.
-    The Calendar day, the Trades row, the card's Realised and the event line each
+    The Calendar day, the Trades row's Realised and Return, the card's Realised and
+    the event line each
     carry a "≈" whose tooltip says the statement replaces it, and a journal with
     no estimate shows none."""
     db, archive = _demo(tmp_path)
@@ -486,8 +487,9 @@ def test_an_estimated_close_is_marked_where_its_pnl_shows(tmp_path):
     why = "Estimated from your fills; the next statement replaces it."
     # Both of the calendar cell's forms, the wide figure and the phone's compact one.
     assert estimated["calendar"] == [why, why], estimated
-    assert estimated["trades"] == [why, why, why], (
-        f"the row, the card's Realised and the event line: {estimated['trades']}")
+    assert estimated["trades"] == [why, why, why, why], (
+        f"the row's Realised and Return, the card's Realised and the event line: "
+        f"{estimated['trades']}")
 
 
 def test_one_tap_shows_in_the_journal_review(tmp_path):
@@ -1296,7 +1298,7 @@ def test_no_tab_scrolls_sideways_down_to_a_phone(measured, tabs):
     assert cut and set(cut) == {"ellipsis"}, (
         f"a day's title cut short without an ellipsis, as each cut title's end: {cut}")
     assert measured["trades", _NARROW[0]]["heads"] == [
-        "Position", "Strategy", "Realised", "Unrealised"]
+        "Position", "Strategy", "Realised", "Return", "Unrealised"]
     over = [(key, box) for key, page in measured.items() for box in page["scrollers"]
             if box["scroll"] > box["client"] + 1]
     clipped = [(key, box) for key, box in over if box["overflow"] not in ("auto", "scroll")]

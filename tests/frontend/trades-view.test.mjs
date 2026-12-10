@@ -179,6 +179,19 @@ test("a position opened before the archive is dated pre-archive, as optjournal h
   assert.deepEqual(dates, { 1: "pre-archive to 9 Oct", 2: "pre-archive", 3: "since 24 Sep" });
 });
 
+test("a closed row shows its return on the premium, signed; an open one or one with no premium, none", () => {
+  show([lc("1", "closed", { return_pct: 72.4 }), lc("2", "closed", { return_pct: -140 }),
+    lc("3", "closed", { return_pct: null }), lc("4", "open", { return_pct: null }),
+    lc("5", "closed", { return_pct: 12, pnl_estimated: true })]);
+  const col = $$("thead th").findIndex((th) => text(th) === "Return");
+  assert.ok(col > 0, "the header names the column");
+  const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
+  assert.deepEqual(["1", "2", "3", "4"].map((a) => text(cell(a))), ["+72%", "−140%", "", ""]);
+  assert.equal(cell("1").querySelector(".pos") !== null, true);
+  assert.equal(cell("2").querySelector(".neg") !== null, true);
+  assert.equal(text(cell("5")), "≈+12%", "an estimated P&L marks its return too");
+});
+
 test("a row opens its card and closing it closes the replay and editors it held", () => {
   show([lc("7", "closed")], { journal: { entries: { 7: entry("7") } } });
   one("tr[data-topen]").fire("click");

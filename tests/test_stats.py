@@ -759,6 +759,61 @@ def test_a_reversal_order_is_drawn_in_both_positions_it_filled(conn):
     }
 
 
+def _returns(conn: sqlite3.Connection) -> dict[str | None, float | None]:
+    """Each Trades card's return, by its opening, rounded to two places."""
+    return {card["opened_at"]: None if card["return_pct"] is None
+            else round(card["return_pct"], 2) for card in _drawn(conn)[1]}
+
+
+def test_a_closed_card_returns_its_pnl_over_the_premium_it_opened_with(conn):
+    """A short put sold for 400 and bought back keeping 300 returned 75% of its
+    credit; a long call bought for 200 and sold 100 up returned 50% of its debit,
+    the sign of the premium aside. An open card has not finished earning one."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=400.0, pnl=None)
+    _leg(conn, conid="1", order_id="2", at="2026-09-09 10:00:00", qty=1,
+         proceeds=-100.0, pnl=300.0)
+    _leg(conn, conid="2", order_id="3", at="2026-09-16 10:00:00", qty=1,
+         proceeds=-200.0, pnl=None, put_call="C")
+    _leg(conn, conid="2", order_id="4", at="2026-09-23 10:00:00", qty=-1,
+         proceeds=300.0, pnl=100.0, put_call="C")
+    _leg(conn, conid="3", order_id="5", at="2026-10-01 10:00:00", qty=-1,
+         proceeds=250.0, pnl=None)
+    assert _returns(conn) == {"2026-09-02 10:00:00": 75.0, "2026-09-16 10:00:00": 50.0,
+                              "2026-10-01 10:00:00": None}
+
+
+def test_a_rolled_card_returns_its_pnl_over_every_premium_it_put_on(conn):
+    """Sold for 400, rolled out for a 500 credit in one order that paid 300 to
+    close the first (booking -100), then bought back for 100 (booking 400): 300
+    over the 900 its two openings took in."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=400.0, pnl=None, expiry="2026-09-19")
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-300.0, pnl=-100.0, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=500.0, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-100.0, pnl=400.0, expiry="2026-10-17")
+    assert _returns(conn) == {"2026-09-02 10:00:00": round(100 * 300 / 900, 2)}
+
+
+def test_a_card_through_zero_returns_on_its_own_half_of_the_fill(conn):
+    """The `C;O` fill's opening half, 150 of its 450, is the short's premium; the
+    long's is the 200 it paid. A close with no opening on record has no premium
+    to measure against."""
+    _leg(conn, conid="1", order_id="1001", at="2026-09-10 10:00:00", qty=2,
+         proceeds=-200.0, pnl=None, open_close="O")
+    _leg(conn, conid="1", order_id="1002", at="2026-09-15 10:00:00", qty=-3,
+         proceeds=450.0, pnl=95.0, open_close="C;O")
+    _leg(conn, conid="1", order_id="1003", at="2026-09-20 10:00:00", qty=1,
+         proceeds=-100.0, pnl=40.0, open_close="C")
+    _leg(conn, conid="9", order_id="1004", at="2026-09-03 10:00:00", qty=1,
+         proceeds=-50.0, pnl=20.0, open_close="C")
+    assert _returns(conn) == {"2026-09-10 10:00:00": 47.5,
+                              "2026-09-15 10:00:00": round(100 * 40 / 150, 2), None: None}
+
+
 def test_an_estimated_reversal_marks_only_the_position_it_closed(conn):
     """Long 2, SELL 3 in one `C;O` fill whose close the journal priced from the
     fills. The estimate is the closing half's, all of whose P&L it is, so the

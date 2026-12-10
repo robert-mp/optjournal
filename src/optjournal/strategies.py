@@ -233,6 +233,40 @@ class Card:
         return self.money.realized_pnl
 
     @property
+    def premium(self) -> Money | None:
+        """What its opening fills took in or paid, net: positive for a credit,
+        negative for a debit. Every opening fill counts, a roll's new contracts
+        too, so a rolled position is measured against all it put on.
+
+        None when its opening fill is not on record: a position opened before the
+        archive began. A fill that went through zero needs no exception, since a
+        card's legs carry only their own half of it (`position_groups`).
+        """
+        if self.opened_at is None:
+            return None
+        opening = [leg.proceeds for leg in self.legs if ibkr.opens(leg.open_close)]
+        return Money.charged(opening) if opening else None
+
+    @property
+    def return_pct(self) -> float | None:
+        """Its realised P&L as a percentage of its premium (`premium`), on a
+        decided card only: an open one has not finished earning it.
+
+        As charged when the P&L and the premium are both in the one currency, so
+        a USD trade's return does not move with the EUR rate; IBKR's base
+        translation otherwise. None where either is not stated, or the premium
+        nets to nothing (a zero-cost spread has no base to measure against).
+        """
+        pnl, premium = self.realized_pnl, self.premium
+        if not self.is_decided or pnl is None or premium is None:
+            return None
+        if pnl.native is not None and premium.native and pnl.currency == premium.currency:
+            return 100 * pnl.native / abs(premium.native)
+        if abs(premium.base) < 0.005:
+            return None
+        return 100 * pnl.base / abs(premium.base)
+
+    @property
     def fill_ids(self) -> set[str]:
         """The trade ids of the fills its legs are made of: those its kept episodes
         took, every one of which its events draw (`position_groups`)."""
@@ -434,6 +468,7 @@ class LifecycleData(TypedDict):
     rolls: int
     realized_pnl: MoneyData | None
     pnl_estimated: bool
+    return_pct: float | None
     unrealized: MoneyData | None
     events: list[EventData]
 
@@ -486,6 +521,8 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         "rolls": card.rolls,
         "realized_pnl": payload_of(card.realized_pnl),
         "pnl_estimated": card.money.realized_pnl.estimated,
+        # Realised P&L over the premium put on, in percent; null while open.
+        "return_pct": card.return_pct,
         "unrealized": payload_of(card.unrealized),
         "events": [event_data(event) for event in card.events],
     }
