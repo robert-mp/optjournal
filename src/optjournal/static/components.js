@@ -104,7 +104,6 @@ export const CHART={W:1400,H:230,PL:76,PR:18,PT:16,PB:28};
    says the chart is. Returns the two scales and `svg`, which wraps the series
    drawn with them. */
 export function lineFrame(days,values,pad,name){
-  if(!name) throw new Error('lineFrame needs the name a screen reader says');
   const {W,H,PL,PR,PT,PB}=CHART, n=days.length;
   const {lo,hi,span}=domain(values,pad);
   const {xAt:sx,yOf:sy}=scales(n,{lo,span},{left:PL,top:PT,width:W-PL-PR,height:H-PT-PB});

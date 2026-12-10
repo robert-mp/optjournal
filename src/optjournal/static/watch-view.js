@@ -237,7 +237,7 @@ const wearnMark=w=>w.earnings_source==='estimated'?S.state.watch_rules.earnings_
 const wearn=w=>{
   if(!w.earnings_date) return wdash(`no earnings date: a fund has none, and for a `
     +`company the feed has not answered yet`);
-  const when=w.earnings_when==null?esc(shortDay(w.earnings_date)):w.earnings_when;
+  const when=esc(w.earnings_when??shortDay(w.earnings_date));
   return `<span class="${w.earnings_source==='estimated'?'dim':''}" title="${esc(
     `${wearnDay(w)}, ${wearnWhose(w)}`)}">${esc(wearnMark(w))}${when}</span>`;
 };
@@ -370,7 +370,8 @@ function watchFilters(){
   return `<div class="filters wf">
     <div><div class="flabel">search</div>
       <form id="waddf" class="wsrch"><input class="field" id="wsearch" value="${esc(W.wsearch)}"
-        maxlength="${wr.symbol_length}" autocomplete="off" spellcheck="false" data-bound
+        maxlength="${wr.symbol_length}" autocomplete="off" spellcheck="false" data-bound${
+        pending.has(WATCH_ADD)?' disabled':''}
         placeholder="${esc(named?'Symbol or company…'
           :'Symbol… (company names arrive with the quotes)')}">
         <button class="btn wplus" type="submit" title="Watch the symbol you typed"
@@ -802,16 +803,19 @@ async function watchWrite(body,said,ctx){
   }else removedWhileAsking.delete(wres.symbol);
   await ctx.load();
   /* A new watch gets its quote, name and IV rank at once, since the server has
-     just stored its history: the row is complete on arrival. No other write
-     changes a quote, and each ask spends the feeds on every watched symbol
-     (`quotesDue`), so no other write asks. */
-  if(added) await loadQuotes(false,ctx);
+     just stored its history: the row is complete on arrival. An ask already out
+     was answered without it, so the tab's poll asks again once that one lands. No
+     other write changes a quote, and each ask spends the feeds on every watched
+     symbol (`quotesDue`), so no other write asks. */
+  if(added){W.wqat=0; await loadQuotes(false,ctx);}
   return true;
 }
 
 /* The quotes ask out (`pending`), one at a time: Refresh, the timer and a new
    watch can each start one, and Refresh is drawn busy while it is out. */
 const QUOTE_ASK='quotes';
+/* The add out, which the search box is drawn disabled from. */
+const WATCH_ADD='watch-add';
 /* `announce` is false for the asks nobody pressed for, the poll and the ask after
    a new watch: a toast saying "prices updated" when you only added a symbol is
    noise. */
@@ -871,17 +875,14 @@ export const watchView={tab:'watchlist',label:'Watchlist',rail:'watchlist',
          stays in the box either way, ready for the next symbol. */
       '#waddf':async(el,ev,ctx)=>{
         ev.preventDefault();
-        const input=$('#wsearch'), typed=input.value, symbol=typed.trim();
+        const typed=$('#wsearch').value, symbol=typed.trim();
         if(!symbol) return;
-        input.disabled=true; input.value=''; W.wsearch='';
-        const added=await watchWrite({symbol:symbol,action:'add'},undefined,ctx);
-        if(!added){
-          W.wsearch=typed;
-          ctx.draw();
-        }
+        W.wsearch='';
+        await once(WATCH_ADD,ctx.draw,async()=>{
+          if(!await watchWrite({symbol:symbol,action:'add'},undefined,ctx)) W.wsearch=typed;
+        });
         const box=$('#wsearch');
-        if(box){box.disabled=false; box.focus();
-          box.setSelectionRange(box.value.length,box.value.length);}
+        if(box){box.focus(); box.setSelectionRange(box.value.length,box.value.length);}
       },
       /* Typed single fields (the earnings date): the form names its column. */
       'data-wsave':(el,ev,ctx)=>{

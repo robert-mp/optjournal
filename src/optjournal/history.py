@@ -248,15 +248,23 @@ class Episode:
         return opened is not None and expires is not None and opened.date() == expires.date()
 
     @property
+    def held_cost_unknown(self) -> bool:
+        """Whether what it held from before the archive cost is unknown: no cost is
+        on record for a holding it sized, or nothing sized it."""
+        return self.pre_archive_cost is None and bool(self.pre_archive_qty
+                                                      or not self.verdict.sized)
+
+    @property
     def premium(self) -> Money | None:
         """The cash its position moved that IBKR has not realised: the proceeds of
         the fills on record net of commission, less what the closes booked, and what
         a holding from before the archive was sold or bought for, its cost negated.
-        None where that cost is unknown, since counted as nothing the buyback of a
-        short held from before the archive reads as premium paid."""
-        cost = self.pre_archive_cost
-        if cost is None and (self.pre_archive_qty or not self.verdict.sized):
+        None where that cost is unknown (`held_cost_unknown`), since counted as
+        nothing the buyback of a short held from before the archive reads as
+        premium paid."""
+        if self.held_cost_unknown:
             return None
+        cost = self.pre_archive_cost
         base = self.proceeds.base - self.commission.base - self.realized_pnl.base
         native = ((self.proceeds.native or 0.0) - (self.commission.native or 0.0)
                   - (self.realized_pnl.native or 0.0))
@@ -451,17 +459,19 @@ def _through_zero(ep: Episode, fill: Fill) -> tuple[Fill, Fill]:
     and the opening part.
 
     The closing part takes all of IBKR's realised P&L, which is what it is: the
-    opening part realises nothing. Commission and proceeds divide by quantity.
+    opening part realises nothing. Commission, taxes and proceeds divide by
+    quantity.
     """
     qty = fill.quantity
     closing = -ep.net_qty
     share = closing / qty
     close_commission, open_commission = _split(fill.commission, share)
+    close_taxes, open_taxes = _split(fill.taxes, share)
     close_proceeds, open_proceeds = _split(fill.proceeds, share)
     return (replace(fill, quantity=closing, open_close=ibkr.CLOSE,
-                    commission=close_commission, proceeds=close_proceeds),
+                    commission=close_commission, taxes=close_taxes, proceeds=close_proceeds),
             replace(fill, quantity=qty - closing, open_close=ibkr.OPEN,
-                    commission=open_commission, proceeds=open_proceeds,
+                    commission=open_commission, taxes=open_taxes, proceeds=open_proceeds,
                     realized_pnl=Money(base=0.0, native=0.0, currency=fill.currency)))
 
 

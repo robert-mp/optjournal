@@ -430,8 +430,10 @@ export const settingsView={render:settingsPanel,preserve:()=>['qid','cqid','tok'
         if(!tok.ok){holdNote('tokmsg',tok.message,Infinity); return;}
         /* CLEARED, so the credential is not still sitting in a form field in a tab
            left open for the rest of the day. Kept on failure, above: the reader
-           would otherwise go back to Client Portal to fix one stray character. */
-        const field=$('#tok'); if(field) field.value='';
+           would otherwise go back to Client Portal to fix one stray character. Kept
+           too when the reader corrected it while the save was out: that is the
+           token still to store. */
+        const field=$('#tok'); if(field&&field.value.trim()===token) field.value='';
         /* The reply IS a token status, so it lands where the Check button's answer
            lands and the line below reports "stored" for itself -- rather than the
            page claiming it from the fact that a request came back. */

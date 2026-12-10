@@ -1,8 +1,8 @@
 """The terminal reports, over the payloads they actually receive.
 
 The payload is built by the REAL serializer from a real database rather than
-hand-written, as the page's contract guards build theirs, so a serializer that
-changes shape fails these tests instead of failing at a terminal. A hand-built
+hand-written, so a serializer that changes shape fails these tests instead of
+failing at a terminal. A hand-built
 dict keeps passing while the real command dies on `float(dict)`.
 """
 
@@ -51,7 +51,7 @@ from optjournal.render import (
 from optjournal.stats import history_data
 from optjournal.stored import book_data, orders, orders_data, positions_data
 from optjournal.trend import MIN_SETTLED, PARAMS_CAPTION
-from optjournal.vol import RANK_BANDS_SOURCE, RANK_MIDPOINT, RANK_MIN_WINDOWS
+from optjournal.vol import RANK_MIDPOINT, RANK_MIN_WINDOWS
 from optjournal.watchlist import rules_data, watchlist_data
 
 #: What a journal with nothing same-session holds (`stored.provisional`).
@@ -219,7 +219,8 @@ def test_the_position_book_never_adds_unrealised_pnl_across_currencies():
 def test_an_empty_watchlist_says_so_rather_than_raising():
     """The watchlist's empty state is a sentence naming the command that fills it,
     which is this report's whole answer on a fresh journal."""
-    assert render_watchlist([], rules_data())
+    assert "`optjournal watch" in render_watchlist([], rules_data(), watch="optjournal watch",
+                                                   bars="optjournal bars")
 
 
 # ------------------------------------------------------------ the watchlist
@@ -319,7 +320,7 @@ def test_the_watchlist_table_prints_every_derived_figure(watched):
         "the fixture is meant to seed one symbol past every gate"
     )
 
-    out = render_watchlist(rows, rules_data())
+    out = render_watchlist(rows, rules_data(), watch="optjournal watch", bars="optjournal bars")
     for header in ("realised vol", "rvr", "bx daily", "bx weekly", "earnings",
                    "options"):
         assert header in out
@@ -356,7 +357,8 @@ def test_a_thin_symbol_gets_a_dash_and_the_count_it_is_waiting_on(watched):
     # The footnotes are wrapped to a terminal width, so they are read as prose
     # rather than as lines: the sentences come from constants in `vol` and `trend`,
     # and asserting on line breaks would be asserting on their length.
-    prose = _prose(render_watchlist(rows, rules_data()))
+    prose = _prose(render_watchlist(rows, rules_data(), watch="optjournal watch",
+                                    bars="optjournal bars"))
     assert f"no B-Xtrender yet for PLTR. {thin['bx_daily_why']}." in prose
     assert f"{thin['closes']} of {MIN_SETTLED} sessions stored" in thin["bx_daily_why"]
     assert f"no weekly B-Xtrender yet for PLTR. {thin['bx_weekly_why']}." in prose
@@ -366,7 +368,8 @@ def test_a_thin_symbol_gets_a_dash_and_the_count_it_is_waiting_on(watched):
     # And the row itself dashes rather than zeroing: five of its eleven cells are a
     # bare dash, which is what the reader sees instead of a neutral-looking figure.
     row_line = next(
-        line for line in render_watchlist(rows, rules_data()).splitlines()
+        line for line in render_watchlist(rows, rules_data(), watch="optjournal watch",
+                                          bars="optjournal bars").splitlines()
         if line.strip().startswith("PLTR")
     )
     assert row_line.split().count("-") == 5, (
@@ -388,7 +391,7 @@ def test_the_earnings_column_prints_the_typed_date_and_a_dash_for_none(watched):
     change to the derivation rather than on the date the suite happens to run.
     """
     rows = watchlist_data(watched, [], now=_NOW)
-    out = render_watchlist(rows, rules_data())
+    out = render_watchlist(rows, rules_data(), watch="optjournal watch", bars="optjournal bars")
 
     nvda = next(line for line in out.splitlines() if line.strip().startswith("NVDA"))
     assert "2026-08-27 14d" in nvda, (
@@ -421,7 +424,7 @@ def test_a_past_earnings_date_says_so_rather_than_counting_backwards(watched):
     rows = watchlist_data(watched, [], now=later)
     assert next(r for r in rows if r["symbol"] == "NVDA")["earnings_in_days"] == -7
 
-    out = render_watchlist(rows, rules_data())
+    out = render_watchlist(rows, rules_data(), watch="optjournal watch", bars="optjournal bars")
     nvda = next(line for line in out.splitlines() if line.strip().startswith("NVDA"))
     assert "2026-08-27 past" in nvda, f"a past date rendered as a countdown:\n{nvda}"
     assert "-7" not in nvda
@@ -438,13 +441,15 @@ def test_a_fetched_earnings_date_is_printed_and_an_estimate_is_marked(watched):
     watched.commit()
 
     def pltr(now: datetime) -> str:
-        out = render_watchlist(watchlist_data(watched, [], now=now), rules_data())
+        out = render_watchlist(watchlist_data(watched, [], now=now), rules_data(),
+                               watch="optjournal watch", bars="optjournal bars")
         assert "(None)" not in out
         return next(line for line in out.splitlines() if line.strip().startswith("PLTR"))
 
     assert "~2026-08-20 7d" in pltr(_NOW)
     marked = render_watchlist(watchlist_data(watched, [], now=_NOW),
-                              {**rules_data(), "earnings_mark": "≈"})
+                              {**rules_data(), "earnings_mark": "≈"},
+                              watch="optjournal watch", bars="optjournal bars")
     assert "≈2026-08-20 7d" in marked, "the report marks an estimate as the rules mark it"
     assert "~2026-08-20 past" in pltr(datetime(2026, 9, 3, 12, tzinfo=MARKET_TZ))
     watched.execute("UPDATE watchlist SET earnings_confirmed = 1 WHERE symbol = 'PLTR'")
@@ -461,8 +466,9 @@ def test_the_table_says_what_its_two_ranked_numbers_mean(watched):
     a retune cannot leave the terminal claiming the old numbers, the same rule the
     calendar's `impact_source` follows.
     """
-    prose = _prose(render_watchlist(watchlist_data(watched, [], now=_NOW), rules_data()))
-    assert _prose(RANK_BANDS_SOURCE) in prose
+    prose = _prose(render_watchlist(watchlist_data(watched, [], now=_NOW), rules_data(),
+                                    watch="optjournal watch", bars="optjournal bars"))
+    assert _prose(rules_data()["rank_bands"]) in prose
     assert _prose(PARAMS_CAPTION) in prose
     assert f"{RANK_MIDPOINT:.0f} is" in prose
     assert "realised vol is what the stock DID" in prose, (
@@ -688,10 +694,10 @@ def test_a_sync_reports_the_statement_and_every_new_trade(
 
     monkeypatch.setattr(sync, "fetch", fetch)
     db = tmp_path / "synced.db"
-    code, said = _report(capsys, "sync", "1591754", "--db", str(db),
+    code, said = _report(capsys, "sync", "7000001", "--db", str(db),
                          "--archive", str(tmp_path / "raw"))
     assert code == 0
     assert said.startswith(
-        f"sync 1591754  {statement.stat().st_size:,} bytes -> activity-x.xml")
+        f"sync 7000001  {statement.stat().st_size:,} bytes -> activity-x.xml")
     assert len([line for line in said.splitlines() if " qty " in line]) == \
         _count(db, "trades")

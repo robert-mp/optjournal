@@ -95,7 +95,6 @@ class FetchCooldown(RuntimeError):
     cause = Cause.COOLDOWN
 
     def __init__(self, query_id: str, last_fetch: datetime, retry_after_s: int):
-        self.retry_after_s = retry_after_s
         super().__init__(
             f"query {query_id} was fetched at "
             f"{last_fetch.isoformat(timespec='seconds')}; retry in {retry_after_s}s"
@@ -336,10 +335,16 @@ def _load_state(archive_dir: Path) -> tuple[dict[str, dict[str, str]], str | Non
         return {}, f"{path.name}: {exc}"
     if not isinstance(data, dict):
         return {}, f"{path.name} holds no record of fetches"
-    unread = sorted(query for query, entry in data.items() if clock.parse_stamp(
-        entry.get("last_fetch") if isinstance(entry, dict) else None) is None)
+    unread = sorted(query for query, entry in data.items() if _stamped(entry) is None)
     return data, (f"{path.name}: no time it can read for query {', '.join(unread)}"
                   if unread else None)
+
+
+def _stamped(entry: object) -> str | None:
+    """An entry's last fetch when it reads as a time, else None: what every
+    reader of the fetch log takes for a damaged entry."""
+    text = entry.get("last_fetch") if isinstance(entry, dict) else None
+    return text if isinstance(text, str) and clock.parse_stamp(text) else None
 
 
 def _read_state(archive_dir: Path) -> dict[str, dict[str, str]]:
@@ -377,16 +382,6 @@ def _check_cooldown(archive_dir: Path, query_id: str, cooldown_s: int) -> None:
         )
 
 
-def cooldown_remaining(archive_dir: Path, query_id: str) -> int:
-    """Seconds until `query_id` may be fetched again; 0 when allowed now: the
-    non-raising counterpart to `_check_cooldown`."""
-    try:
-        _check_cooldown(archive_dir, query_id, ibkr.ACTIVITY.cooldown_s)
-    except FetchCooldown as exc:
-        return max(0, exc.retry_after_s)
-    return 0
-
-
 def cooldown_ends(archive_dir: Path, query_id: str) -> int | None:
     """The epoch second `query_id`'s Activity Statement cooldown ends, past or
     to come, or None for a query never fetched: what the page counts the
@@ -396,9 +391,9 @@ def cooldown_ends(archive_dir: Path, query_id: str) -> int | None:
 
 
 def last_fetch(archive_dir: Path, query_id: str) -> str | None:
-    """ISO timestamp of the last fetch of `query_id`, or None if never."""
-    entry = _read_state(archive_dir).get(str(query_id)) or {}
-    return entry.get("last_fetch")
+    """ISO timestamp of the last fetch of `query_id`, or None if never or its
+    entry is damaged (`_stamped`)."""
+    return _stamped(_read_state(archive_dir).get(str(query_id)))
 
 
 def _record_fetch(archive_dir: Path, query_id: str, digest: str, path: Path) -> None:

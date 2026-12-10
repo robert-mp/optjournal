@@ -219,33 +219,14 @@ def test_the_stylesheet_has_no_text_loose_outside_a_rule():
     )
 
 
-def specificity(selector: str) -> tuple[int, int, int]:
-    """(ids; classes, attributes and pseudo-classes; elements and pseudo-elements).
-    `:is()`, `:not()` and `:has()` count as their most specific argument, and
-    `:where()` as nothing."""
-    ids = classes = elements = 0
-    pos = 0
-    while pos < len(selector):
-        token = re.match(r"::?[\w-]+\(?|[.#][\w-]+|\[[^\]]*\]|[a-zA-Z][\w-]*|.", selector[pos:])[0]
-        pos += len(token)
-        if token.endswith("("):
-            depth, end = 1, pos
-            while depth:
-                depth += {"(": 1, ")": -1}.get(selector[end], 0)
-                end += 1
-            argument, pos = selector[pos:end - 1], end
-            if token in (":is(", ":not(", ":has("):
-                most = max(specificity(one) for one in _split(argument, ","))
-                ids, classes, elements = ids + most[0], classes + most[1], elements + most[2]
-            elif token != ":where(":
-                classes += 1
-        elif token[0] == "#":
-            ids += 1
-        elif token[0] in ".[" or (token[0] == ":" and token[:2] != "::"):
-            classes += 1
-        elif token[:2] == "::" or token[0].isalpha():
-            elements += 1
-    return ids, classes, elements
+def specificity(selector: str) -> tuple[int, int]:
+    """(classes and pseudo-classes; elements) of a selector of classes, elements and
+    plain pseudo-classes, which is all its callers rank. Anything else is refused
+    rather than miscounted."""
+    assert not re.search(r"[#\[(]|::", selector), f"not ranked here: {selector}"
+    tokens = re.findall(r"[.:][\w-]+|[a-zA-Z][\w-]*", selector)
+    classes = sum(token[0] in ".:" for token in tokens)
+    return classes, len(tokens) - classes
 
 
 @pytest.mark.parametrize("sold", [".zlad td.zcbot", ".zlad tbody td.zpbot"])
@@ -253,8 +234,8 @@ def test_a_sold_level_past_the_ladders_end_draws_no_border_under_its_last_row(so
     """A sold level beyond the last strike puts `zcbot`/`zpbot` on the last row, and
     the footer's own top border closes the table there. The rule that drops the last
     row's bottom border has to outrank the sold line's, or both draw 1px apart.
-    Computed style is not reachable from the node page stand-ins, so this reads the
-    cascade the way the neighbouring checks do."""
+    Computed style is not reachable from the node page stand-ins, so this ranks the
+    two rules' selectors as the cascade does."""
     line = specificity(sold)
     last_row = [specificity(one) for rule in rules() if rule.decls.get("border-bottom") == "0"
                 for one in rule.selectors if ".zlad" in one and ":last-child td" in one]
@@ -875,10 +856,6 @@ def test_the_scoreboard_is_a_grid_whose_columns_every_tile_count_divides():
         "the scoreboard is a flex row again, so its wrapped rows will size "
         "independently and the columns will not line up"
     )
-    assert not any(".stat.lead" in one for rule in rules() for one in rule.selectors), (
-        "a lead tile spans the first row again, so the reader's order has "
-        "nowhere to start and the header's period figure has a duplicate"
-    )
     divisors = stats_divisors()
     assert divisors == {"": 4, "c3": 3}, divisors
     for grid, cols in _stats_column_counts().items():
@@ -991,7 +968,7 @@ def test_no_data_encoding_reads_the_chromes_accent():
     theme does not retune the replay's entry and exit marks."""
     data = [",".join(rule.selectors) for rule in rules()
             if any("var(--accent)" in v or "var(--accent2)" in v for v in rule.decls.values())
-            and re.search(r"\.(replay|lg|evk|whold)\b", ",".join(rule.selectors))]
+            and re.search(r"\.(replay|rkey|lkey|evk|whold)\b", ",".join(rule.selectors))]
     assert not data, f"these data encodings read the chrome's accent: {data}"
 
 

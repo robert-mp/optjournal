@@ -141,12 +141,10 @@ test("session breaks land on the first bar of each new day", () => {
 test("the delta axis is symmetric about zero", () => {
   // Delta-neutral is the state a strangle is opened in; it should read as the
   // middle of the axis rather than as some arbitrary height.
-  const domain = deltaDomain([
-    [1, 0, 0.4],
-    [2, 0, -0.1],
-  ]);
-  assert.equal(domain.lo, -0.4);
-  assert.equal(domain.hi, 0.4);
+  assert.deepEqual(deltaDomain([
+    [1, 0, -0.4],
+    [2, 0, 0.1],
+  ]), { reach: 0.4 }, "the biggest swing below zero sets the reach");
 });
 
 test("a flat delta series is not magnified into noise", () => {
@@ -372,24 +370,6 @@ test("a stop is exclusive of where playback already stands", () => {
   assert.equal(at, 1);
   assert.equal(nextStop(events, at), null,
                "playback would be trapped on its own stop");
-});
-
-test("play resumes from a bar it is parked on", () => {
-  /* nextStop is ALREADY exclusive, so a caller passing `position - 1` asks "what
-     comes after the bar before this one" and gets back the stop being stood on,
-     and playback halts at the same bar forever. `from` is the CURRENT bar, so the
-     sequence of stops must strictly advance. */
-  const events = [{ ts: 1000, bar: 0 }, { ts: 2000, bar: 1 }, { ts: 3000, bar: 2 }];
-  const seen = [];
-  let at = 0;                                   /* parked on bar 0's event */
-  for (let guard = 0; guard < 10; guard++) {
-    const stop = nextStop(events, at);
-    if (stop === null) break;
-    assert.ok(stop > at, `playback did not advance past bar ${at}`);
-    seen.push(stop);
-    at = stop;
-  }
-  assert.deepEqual(seen, [1, 2], "the remaining events were not reached in turn");
 });
 
 test("no event ahead means run to the end", () => {

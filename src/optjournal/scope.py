@@ -10,7 +10,8 @@ it.
 
 The Costs selection is a different control with a different vocabulary: asset
 categories, any set of which reads as their union, and 0DTE, a subset of
-options. `FillScope` holds it as storage reads fills (`stored.fills`).
+options. `FillScope` holds it as storage reads fills (`stored.fills`), with the
+0DTE trade type's `Scope` for the subset.
 """
 
 from __future__ import annotations
@@ -184,10 +185,10 @@ class FillScope:
     * `categories` is a set of asset categories (OPT, STK, CASH). A fill is in
       exactly one, so several read as their union, which is what makes them
       safe to multi-select. Empty is every category, not none.
-    * `fill_ids` is an explicit set of fills, which is how 0DTE arrives. 0DTE is
-      NOT a category: it is a subset of options, decided per round trip, so it
-      cannot be a `WHERE` on a column. Of a reversal it keeps one half of, it
-      reads that half (`halves`, as `Scope.halves`).
+    * `kept` is the trade type's `Scope` a subset resolves to, which is how 0DTE
+      arrives. 0DTE is NOT a category: it is a subset of options, decided per
+      round trip, so it cannot be a `WHERE` on a column. Its fills are read
+      through `Scope.read`, as the trade type's are.
 
     Both apply at once, so 0DTE beside Options is the 0DTE options, and the
     surface says which figures a subset selection moved rather than letting the
@@ -195,28 +196,23 @@ class FillScope:
     """
 
     categories: frozenset[str] = frozenset()
-    #: Fills of the round trips a subset selection resolved to, or None for no
-    #: fill-level narrowing. An EMPTY frozenset is a subset that matched nothing.
-    fill_ids: frozenset[str] | None = None
+    #: What a subset selection keeps, or EVERYTHING for no fill-level narrowing.
+    kept: Scope = EVERYTHING
     #: Which Costs option the fill-level narrowing is, "" where there is none.
     subset: str = ""
-    halves: Mapping[str, Fill] = field(default_factory=dict)
 
     @classmethod
     def of(cls, categories: Iterable[str] | None = None, *,
-           fill_ids: Iterable[str] | None = None, subset: str = "",
-           halves: Mapping[str, Fill] | None = None) -> FillScope:
-        return cls(categories=frozenset(categories or ()),
-                   fill_ids=None if fill_ids is None else frozenset(fill_ids), subset=subset,
-                   halves=halves or {})
+           kept: Scope = EVERYTHING, subset: str = "") -> FillScope:
+        return cls(categories=frozenset(categories or ()), kept=kept, subset=subset)
 
     @property
     def is_everything(self) -> bool:
-        return not self.categories and self.fill_ids is None
+        return not self.categories and not self.is_subset
 
     @property
     def is_subset(self) -> bool:
-        return self.fill_ids is not None
+        return self.kept.fill_ids is not None
 
 
 ODTE_SELECTION = "0DTE"
@@ -265,14 +261,13 @@ def costs(selection: Iterable[str] | None,
     for a subset of options is asking about options. A key no option has is read
     as the category it names; the page heals it out of the hash and reads again.
     """
-    chosen = {str(c).upper() for c in selection or () if str(c).strip()}
+    chosen = {c.upper() for c in selection or () if c.strip()}
     subsets = {c.key: c.narrows for c in COST_OPTIONS if c.narrows is not None}
     categories = chosen - subsets.keys() if chosen else set(DEFAULT_COSTS)
     for key, narrows in subsets.items():
         if key in chosen:
-            kept = keeping(report_of(narrows.category), narrows.keeps)
             return FillScope.of(categories or [narrows.category], subset=key,
-                                fill_ids=kept.fill_ids, halves=kept.halves)
+                                kept=keeping(report_of(narrows.category), narrows.keeps))
     return FillScope.of(categories)
 
 

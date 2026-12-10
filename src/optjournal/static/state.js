@@ -60,7 +60,7 @@ export function runPolls(views,shown,ctx){
 /* THE WRITES OUT that controls are drawn busy from, each by what it writes: a card's
    journal row, the hand links, a query id, the tiles, the token, a watched row's own
    fields, a job's run (`JOBRUN`), and one read, the keyring check that can take
-   seconds (`token-check`). The Watchlist's quotes ask is here too. An install
+   seconds (`token-check`). The Watchlist's quotes ask and its add are here too. An install
    action is here too, but its buttons are drawn from the restart it asks for
    (`shell.restart` in app.js), which outlasts the write. A control is drawn disabled
    while its write is here, so a redraw while the request is out draws it so again.

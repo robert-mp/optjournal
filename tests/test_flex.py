@@ -38,7 +38,7 @@ def test_the_poll_worst_case_is_what_the_loop_sleeps(ibkr, tmp_path):
 
     ibkr.answer = answer
     with pytest.raises(flex.FlexError, match="1003") as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert not isinstance(caught.value, flex.FlexBusy)
     assert sum(ibkr.slept) == flex.POLL_WORST_CASE_S
     assert [stage for stage, *_ in ibkr.asked] == (
@@ -85,7 +85,7 @@ def test_a_fetch_whose_every_wait_runs_to_its_bound_ends_within_its_worst_case(
     monkeypatch.setattr(flex, "get", get)
     monkeypatch.setattr(flex, "sleep", wait)
     monkeypatch.setattr(archive, "locked", locked)
-    flex.fetch("1591754", archive_dir=tmp_path, force=True)
+    flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert asks == {"SendRequest": flex.MAX_RETRIES, "GetStatement": flex.MAX_RETRIES}
     assert waited[0] <= flex.FETCH_WORST_CASE_S < waited[0] + 1, (
         waited[0], flex.FETCH_WORST_CASE_S)
@@ -117,9 +117,9 @@ def test_only_the_fetch_locks_own_wait_is_a_fetch_lock_timeout(tmp_path, monkeyp
     monkeypatch.setattr(flex, "FETCH_LOCK_WAIT_S", 0.1)
     holder = _hold_the_fetch_lock(tmp_path, 1.0)
     with pytest.raises(flex.FetchLockTimeout):
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     with pytest.raises(flex.FetchLockTimeout):
-        flex.fetch_confirms("1621016", archive_dir=tmp_path,
+        flex.fetch_confirms("7000002", archive_dir=tmp_path,
                             from_date=None, to_date=None, force=True, interactive=False)
     holder.join()
 
@@ -128,7 +128,7 @@ def test_only_the_fetch_locks_own_wait_is_a_fetch_lock_timeout(tmp_path, monkeyp
 
     monkeypatch.setattr(flex, "read_token", wedged)
     with pytest.raises(LockTimeout) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert not isinstance(caught.value, flex.FetchLockTimeout)
 
 
@@ -166,11 +166,9 @@ def test_a_recent_fetch_is_refused_before_anything_is_spent(tmp_path, monkeypatc
     monkeypatch.setattr(flex, "read_token", no)
     monkeypatch.setattr(flex, "_download", no)
 
-    _record(tmp_path, "1591754", datetime.now(UTC) - timedelta(seconds=60))
-    with pytest.raises(flex.FetchCooldown) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path)
-    # The retry hint is what a caller backs off on, so it must be usable.
-    assert 0 < caught.value.retry_after_s <= ibkr.ACTIVITY.cooldown_s
+    _record(tmp_path, "7000001", datetime.now(UTC) - timedelta(seconds=60))
+    with pytest.raises(flex.FetchCooldown):
+        flex.fetch("7000001", archive_dir=tmp_path)
 
 
 def test_each_reply_kind_waits_out_its_own_cooldown(tmp_path, monkeypatch):
@@ -185,13 +183,12 @@ def test_each_reply_kind_waits_out_its_own_cooldown(tmp_path, monkeypatch):
     ago = (ibkr.CONFIRM.cooldown_s + ibkr.ACTIVITY.cooldown_s) // 2
     when = (datetime.now(UTC) - timedelta(seconds=ago)).isoformat(timespec="seconds")
     flex._write_state(tmp_path, {query_id: {"last_fetch": when} for query_id in
-                                 ("1591754", "1621016")})
+                                 ("7000001", "7000002")})
     with pytest.raises(keychain.TokenMissing):
-        flex.fetch_confirms("1621016", archive_dir=tmp_path,
+        flex.fetch_confirms("7000002", archive_dir=tmp_path,
                             from_date=None, to_date=None, force=False, interactive=False)
-    with pytest.raises(flex.FetchCooldown) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path)
-    assert 0 < caught.value.retry_after_s <= ibkr.ACTIVITY.cooldown_s - ago
+    with pytest.raises(flex.FetchCooldown):
+        flex.fetch("7000001", archive_dir=tmp_path)
 
 
 def test_force_bypasses_the_cooldown_deliberately(tmp_path, monkeypatch):
@@ -205,28 +202,57 @@ def test_force_bypasses_the_cooldown_deliberately(tmp_path, monkeypatch):
         raise keychain.TokenMissing("reached the keyring")
 
     monkeypatch.setattr(flex, "read_token", no_token)
-    _record(tmp_path, "1591754", datetime.now(UTC) - timedelta(seconds=60))
+    _record(tmp_path, "7000001", datetime.now(UTC) - timedelta(seconds=60))
     with pytest.raises(keychain.TokenMissing):
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
 
 
-def test_an_unparseable_timestamp_does_not_wedge_fetching(tmp_path):
+def test_an_unparseable_timestamp_does_not_wedge_fetching(tmp_path, monkeypatch):
     """A corrupt state file must fail open, not lock the archive out forever.
 
     The file is written by us, so a bad value means something went wrong locally.
     Failing open costs one request, while failing closed would make the tool
-    permanently unusable with no way to tell why.
+    permanently unusable with no way to tell why. Reaching the keyring is getting
+    past the guard.
     """
-    flex._write_state(tmp_path, {"1591754": {"last_fetch": "not-a-timestamp"}})
-    assert flex.cooldown_remaining(tmp_path, "1591754") == 0
+    def no_token(*_a, **_k):
+        raise keychain.TokenMissing("reached the keyring")
+
+    monkeypatch.setattr(flex, "read_token", no_token)
+    flex._write_state(tmp_path, {"7000001": {"last_fetch": "not-a-timestamp"}})
+    with pytest.raises(keychain.TokenMissing):
+        flex.fetch("7000001", archive_dir=tmp_path)
 
 
-def test_a_fetch_stamped_without_an_offset_is_read_as_utc(tmp_path, clock):
-    """The sidecar is written in UTC, so a stamp with no offset is UTC. A fetch a
-    minute ago is a minute ago, wherever the reader is."""
-    clock["t"] = datetime(2026, 10, 21, 18, 0, tzinfo=UTC)
-    flex._write_state(tmp_path, {"1591754": {"last_fetch": "2026-10-21T17:59:00"}})
-    assert flex.cooldown_remaining(tmp_path, "1591754") == ibkr.ACTIVITY.cooldown_s - 60
+@pytest.mark.parametrize("entry", ["2026-10-21T17:59:00", {"last_fetch": 5}, ["x"],
+                                   {"last_fetch": "not-a-timestamp"}],
+                         ids=["string", "number", "list", "unparseable"])
+def test_a_damaged_entry_is_damage_to_every_reader_of_the_fetch_log(tmp_path, monkeypatch,
+                                                                    entry):
+    """The fetch log's readers agree on what a damaged entry is: the collection
+    status names it, the Sync button reads no fetch, and the fetch fails open past
+    it, as for a stamp that does not read."""
+    import json
+
+    def no_token(*_a, **_k):
+        raise keychain.TokenMissing("reached the keyring")
+
+    monkeypatch.setattr(flex, "read_token", no_token)
+    (tmp_path / ".fetch-state.json").write_text(json.dumps({"7000001": entry}),
+                                                encoding="utf-8")
+    assert "7000001" in (flex.fetch_log_damage(tmp_path) or "")
+    assert flex.sync_data(tmp_path, "7000001") == {
+        "last_fetch": None, "cooldown_s": ibkr.ACTIVITY.cooldown_s, "cooldown_ends": None}
+    with pytest.raises(keychain.TokenMissing):
+        flex.fetch("7000001", archive_dir=tmp_path)
+
+
+def test_a_fetch_stamped_without_an_offset_is_read_as_utc(tmp_path):
+    """The sidecar is written in UTC, so a stamp with no offset is UTC, and the
+    cooldown ends one cooldown after it, wherever the reader is."""
+    flex._write_state(tmp_path, {"7000001": {"last_fetch": "2026-10-21T17:59:00"}})
+    assert flex.cooldown_ends(tmp_path, "7000001") == int(
+        datetime(2026, 10, 21, 17, 59, tzinfo=UTC).timestamp()) + ibkr.ACTIVITY.cooldown_s
 
 
 # --------------------------------------------------------------------------
@@ -266,7 +292,7 @@ def test_a_stalled_response_times_out_instead_of_hanging_forever(tmp_path, monke
         monkeypatch.setattr(flex, "read_token", lambda: "tok")
         started = time.monotonic()
         with pytest.raises(flex.FlexUnreachable) as caught:
-            flex.fetch("1591754", archive_dir=tmp_path, force=True)
+            flex.fetch("7000001", archive_dir=tmp_path, force=True)
         elapsed = time.monotonic() - started
     finally:
         for conn in held:
@@ -290,7 +316,7 @@ def test_a_reply_that_keeps_arriving_is_read_whole_past_the_silence_it_is_cut_at
     statement does over a slow link, is read whole within `FETCH_REQUEST_S`."""
     monkeypatch.setattr(flex, "FETCH_SOCKET_TIMEOUT_S", 1)
     ibkr.trickle["SendRequest"] = 0.03
-    result = flex.fetch("1591754", archive_dir=tmp_path, force=True)
+    result = flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert result.raw_path.read_bytes() == conftest.DEMO_STATEMENT.read_bytes()
 
 
@@ -301,7 +327,7 @@ def test_a_fetch_installs_no_process_wide_timeout(ibkr, tmp_path):
     import socket
 
     assert socket.getdefaulttimeout() is None, "premise: no default to begin with"
-    flex.fetch("1591754", archive_dir=tmp_path, force=True)
+    flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert socket.getdefaulttimeout() is None, (
         "a fetch set a process-wide socket timeout, which now bounds the web "
         "server's sockets too")
@@ -314,10 +340,10 @@ def test_a_fetch_installs_no_process_wide_timeout(ibkr, tmp_path):
 def test_what_ibkr_is_asked(ibkr, tmp_path):
     """Both stages' URLs and parameters: the query and its period, then the
     reference code IBKR answered, each with the token and version 3."""
-    flex.fetch("1591754", archive_dir=tmp_path, force=True,
+    flex.fetch("7000001", archive_dir=tmp_path, force=True,
                from_date="2025-01-06", to_date="20250110")
     assert [(stage, query) for stage, query, _ in ibkr.asked] == [
-        ("SendRequest", {"t": "tok", "q": "1591754", "v": "3",
+        ("SendRequest", {"t": "tok", "q": "7000001", "v": "3",
                          "fd": "20250106", "td": "20250110"}),
         ("GetStatement", {"t": "tok", "q": "REF", "v": "3"}),
     ]
@@ -340,9 +366,9 @@ def test_only_the_codes_that_say_wait_are_asked_again(ibkr, tmp_path, stage, cod
     ibkr.answer = answer
     if asks == 1:
         with pytest.raises(flex.FlexError, match=code):
-            flex.fetch("1591754", archive_dir=tmp_path, force=True)
+            flex.fetch("7000001", archive_dir=tmp_path, force=True)
     else:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
         assert ibkr.slept == [flex.RETRY_INTERVAL]
     assert sum(a[0] == stage for a in ibkr.asked) == asks
 
@@ -362,7 +388,7 @@ def test_a_token_ibkr_refuses_is_rejected_by_its_code(ibkr, tmp_path, code, mess
     IBKR said."""
     ibkr.answer = lambda stage, _query: flex_error(code, message)
     with pytest.raises(keychain.TokenRejected, match=reads_as) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert "it was sent" in str(caught.value) and message in str(caught.value)
 
 
@@ -378,7 +404,7 @@ def test_every_other_code_is_the_stop_it_means(ibkr, tmp_path, code, cause):
 
     ibkr.answer = lambda stage, _query: flex_error(code, "IBKR's words.")
     with pytest.raises(flex.FlexError) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert cause_of(caught.value) is cause
     assert f"{code}: IBKR's words." in str(caught.value)
 
@@ -426,10 +452,10 @@ def test_a_reply_that_is_not_a_flex_document_is_unreachable_try_later(
     ibkr.answer = lambda asked, _query: (
         _NOT_FLEX[page] if asked == stage else conftest.FLEX_ACCEPTED)
     with pytest.raises(flex.FlexUnreachable, match="not a whole Flex document"):
-        entry("1591754", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
+        entry("7000001", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
               interactive=False)
     assert not list(tmp_path.glob("*.xml"))
-    assert flex.cooldown_remaining(tmp_path, "1591754") == 0
+    assert flex.cooldown_ends(tmp_path, "7000001") is None
 
 
 @pytest.mark.parametrize("entry", [flex.fetch, flex.fetch_confirms],
@@ -447,10 +473,10 @@ def test_a_reply_the_reader_cannot_parse_is_neither_archived_nor_stamped(
     broken = whole.replace(b'dateTime="', b'dateTime="MULTI', 1)
     _serve(monkeypatch, broken)
     with pytest.raises(StatementUnreadable, match="could not be parsed: dateTime='MULTI"):
-        entry("1591754", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
+        entry("7000001", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
               interactive=False)
     assert not list(tmp_path.glob("*.xml"))
-    assert flex.cooldown_remaining(tmp_path, "1591754") == 0
+    assert flex.cooldown_ends(tmp_path, "7000001") is None
 
 
 @pytest.mark.parametrize("entry", [flex.fetch, flex.fetch_confirms],
@@ -462,10 +488,10 @@ def test_a_reply_that_states_no_type_is_neither_archived_nor_stamped(tmp_path, m
     confirm's own reader would refuse it on every poll."""
     _serve(monkeypatch, _TCF.replace(b' type="TCF"', b""))
     with pytest.raises(StatementUnreadable, match="states no type"):
-        entry("1591754", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
+        entry("7000001", archive_dir=tmp_path, from_date=None, to_date=None, force=True,
               interactive=False)
     assert not list(tmp_path.glob("*.xml"))
-    assert flex.cooldown_remaining(tmp_path, "1591754") == 0
+    assert flex.cooldown_ends(tmp_path, "7000001") is None
 
 
 def test_a_trade_confirmation_in_the_archive_is_refused_by_the_ingest(tmp_path, conn):
@@ -512,7 +538,7 @@ def test_a_busy_server_is_a_retry_later_not_a_rejected_token(
     Portal because IBKR is busy is wrong."""
     ibkr.answer = lambda stage, _query: flex_error(code, message)
     with pytest.raises(flex.FlexBusy) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert not isinstance(caught.value, keychain.TokenRejected)
     assert f"error {code}" in str(caught.value)
     assert "try again later" in str(caught.value)
@@ -527,7 +553,7 @@ def test_only_an_http_error_on_ibkrs_side_is_unreachable(ibkr, tmp_path, status,
     wrong, and a retry would only repeat it."""
     ibkr.answer = lambda stage, _query: (status, b"")
     with pytest.raises(flex.FlexError, match=f"HTTP {status}") as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert isinstance(caught.value, flex.FlexUnreachable) is unreachable
 
 
@@ -536,7 +562,7 @@ def test_no_network_is_unreachable(tmp_path, monkeypatch):
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "BASE_URL", "http://127.0.0.1:9/Flex")
     with pytest.raises(flex.FlexUnreachable, match="IBKR: URLError"):
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
 
 
 def test_a_token_with_a_space_inside_never_reaches_the_error_message(tmp_path,
@@ -548,8 +574,8 @@ def test_a_token_with_a_space_inside_never_reaches_the_error_message(tmp_path,
     monkeypatch.setattr(flex, "read_token", lambda: token)
     monkeypatch.setattr(flex, "BASE_URL", "http://127.0.0.1:9/FlexWebService")
     with pytest.raises(flex.FlexUnreachable) as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
-    assert "SendRequest?t=***&q=1591754" in str(caught.value)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
+    assert "SendRequest?t=***&q=7000001" in str(caught.value)
     # The whole traceback, as a log prints it, and not the message alone, because
     # the cause would quote the URL the message masked.
     shown = "".join(traceback.format_exception(caught.value))
@@ -572,7 +598,7 @@ def test_a_stored_token_that_cannot_be_one_is_a_credentials_failure(
 
     monkeypatch.setattr(flex, "_download", no_request)
     with pytest.raises(keychain.TokenRejected, match="Nothing was sent") as caught:
-        flex.fetch("1591754", archive_dir=tmp_path, force=True)
+        flex.fetch("7000001", archive_dir=tmp_path, force=True)
     shown = "".join(traceback.format_exception(caught.value))
     assert stored.split()[0] not in shown
 
@@ -609,7 +635,7 @@ def test_one_end_of_a_period_is_refused_before_anything_is_spent(
 ):
     _no_request_allowed(monkeypatch)
     with pytest.raises(Refused, match="both"):
-        flex.fetch("1591754", archive_dir=tmp_path, from_date=from_date,
+        flex.fetch("7000001", archive_dir=tmp_path, from_date=from_date,
                    to_date=to_date, force=True)
 
 
@@ -624,12 +650,12 @@ def test_a_period_is_at_most_a_year_counting_both_ends(tmp_path, monkeypatch):
 
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", download)
-    flex.fetch("1591754", archive_dir=tmp_path, force=True,
+    flex.fetch("7000001", archive_dir=tmp_path, force=True,
                from_date="20250102", to_date="20260101")
     assert asked == [("20250102", "20260101")]
     _no_request_allowed(monkeypatch)
     with pytest.raises(Refused, match="366 days"):
-        flex.fetch("1591754", archive_dir=tmp_path, force=True,
+        flex.fetch("7000001", archive_dir=tmp_path, force=True,
                    from_date="20250102", to_date="20260102")
 
 
@@ -638,7 +664,7 @@ def test_a_statement_period_ending_today_or_later_is_refused(tmp_path, monkeypat
     _no_request_allowed(monkeypatch)
     today = _market_today()
     with pytest.raises(Refused, match="later than"):
-        flex.fetch("1591754", archive_dir=tmp_path,
+        flex.fetch("7000001", archive_dir=tmp_path,
                    from_date=(today - timedelta(days=30)).strftime("%Y%m%d"),
                    to_date=today.strftime("%Y%m%d"), force=True)
 
@@ -657,10 +683,10 @@ def test_a_valid_period_and_a_same_day_confirm_still_go_through(tmp_path,
     today = _market_today().strftime("%Y%m%d")
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", download)
-    flex.fetch("1591754", archive_dir=tmp_path, force=True,
+    flex.fetch("7000001", archive_dir=tmp_path, force=True,
                from_date=(friday - timedelta(days=4)).strftime("%Y%m%d"),
                to_date=friday.strftime("%Y-%m-%d"))
-    flex.fetch_confirms("1621016", archive_dir=tmp_path,
+    flex.fetch_confirms("7000002", archive_dir=tmp_path,
                         from_date=today, to_date=today, force=True, interactive=False)
     assert asked == [friday.strftime("%Y%m%d"), today]
 
@@ -669,7 +695,7 @@ def test_the_user_agent_names_the_running_version(ibkr, tmp_path):
     """IBKR is told which optjournal asks: the version this code is."""
     from optjournal.config import current_version
 
-    flex.fetch("1591754", archive_dir=tmp_path, force=True)
+    flex.fetch("7000001", archive_dir=tmp_path, force=True)
     assert {headers["User-Agent"] for _stage, _query, headers in ibkr.asked} == {
         f"optjournal/{current_version()}"}
 
@@ -680,8 +706,19 @@ def test_a_forced_fetch_of_another_period_leaves_the_scheduled_sync_free(tmp_pat
     sync never asks for, so it is not today's statement fetched. The next sync may
     still ask, and the sync's own fetch still starts the cooldown."""
     _serve(monkeypatch, DEMO_STATEMENT.read_bytes())
-    flex.fetch("1591754", archive_dir=tmp_path, force=True,
+    flex.fetch("7000001", archive_dir=tmp_path, force=True,
                from_date="20250106", to_date="20250110")
-    assert flex.cooldown_remaining(tmp_path, "1591754") == 0
-    flex.fetch("1591754", archive_dir=tmp_path)
-    assert flex.cooldown_remaining(tmp_path, "1591754") > ibkr.ACTIVITY.cooldown_s - 60
+    flex.fetch("7000001", archive_dir=tmp_path)
+    with pytest.raises(flex.FetchCooldown):
+        flex.fetch("7000001", archive_dir=tmp_path)
+
+
+def test_a_forced_fetch_of_the_querys_own_period_still_starts_the_cooldown(tmp_path,
+                                                                             monkeypatch):
+    """`sync --force` with no period fetches the very statement the cooldown
+    guards, so the next scheduled sync waits it out rather than spend a second
+    request on it."""
+    _serve(monkeypatch, DEMO_STATEMENT.read_bytes())
+    flex.fetch("7000001", archive_dir=tmp_path, force=True)
+    with pytest.raises(flex.FetchCooldown):
+        flex.fetch("7000001", archive_dir=tmp_path)

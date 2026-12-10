@@ -142,7 +142,7 @@ def first_opened(episodes: Iterable[Episode]) -> Episode | None:
 
 
 def cluster_orders(
-    items: Iterable[tuple[OrderId, Any, Any]],
+    items: Iterable[tuple[OrderId, str | None, str | None]],
     *,
     standalone: Iterable[OrderId],
 ) -> list[tuple[OrderId, ...]]:
@@ -164,7 +164,7 @@ def cluster_orders(
     Returned as tuples of orders in fill order, ties broken on the order id.
     """
     alone = set(standalone)
-    rows = [(order, parse_stored(at), str(under) if under else None, order in alone)
+    rows = [(order, parse_stored(at), under or None, order in alone)
             for order, at, under in items]
     # An order with no underlying sorts after the rest, since it joins nothing.
     rows.sort(key=lambda r: (r[2] is None, r[2] or "", r[3], str(r[1] or ""),

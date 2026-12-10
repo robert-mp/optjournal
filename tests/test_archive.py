@@ -337,7 +337,7 @@ def test_a_write_cut_short_leaves_no_torn_file_and_keeps_the_last_whole_one(
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", lambda *_a: body)
     with pytest.raises(OSError, match="No space"):
-        getattr(flex, entry)("1591754", archive_dir=tmp_path, from_date=None, to_date=None,
+        getattr(flex, entry)("7000001", archive_dir=tmp_path, from_date=None, to_date=None,
                              force=True, interactive=False)
 
     assert [p.name for p in tmp_path.glob("activity-*.xml")] == []
@@ -359,7 +359,7 @@ def test_a_confirm_is_filed_under_its_own_day_whatever_the_statements_hold(tmp_p
     misfiled.write_bytes(CONFIRM_XML.encode())
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", lambda *_a: CONFIRM_XML.encode())
-    result = flex.fetch_confirms("1621016", archive_dir=tmp_path,
+    result = flex.fetch_confirms("7000002", archive_dir=tmp_path,
                                  from_date=None, to_date=None, force=True, interactive=False)
     assert (result.raw_path.name, result.duplicate_of) == ("confirm-20260924.xml", None)
 
@@ -379,7 +379,7 @@ def test_a_confirm_whose_header_names_no_day_is_refused_not_filed_under_a_guess(
     monkeypatch.setattr(flex, "read_token", lambda: "tok")
     monkeypatch.setattr(flex, "_download", lambda *_a: undated)
     with pytest.raises(StatementUnreadable, match="without to_date"):
-        flex.fetch_confirms("1621016", archive_dir=tmp_path,
+        flex.fetch_confirms("7000002", archive_dir=tmp_path,
                             from_date=None, to_date=None, force=True, interactive=False)
     assert not list(tmp_path.glob("*.xml"))
 

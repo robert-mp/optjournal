@@ -360,7 +360,7 @@ def fetch_bars(
     window and granularity. Raises `net.FetchError` when the request itself
     failed or the response was unreadable.
     """
-    query = f"?interval={bar_size}&period1={int(start)}&period2={int(end)}"
+    query = f"?interval={bar_size}&period1={start}&period2={end}"
     payload = _get_chart(symbol, query, what=bar_size)
     return parse_chart(payload, symbol=symbol, bar_size=bar_size)
 

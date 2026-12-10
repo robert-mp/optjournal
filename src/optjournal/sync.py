@@ -38,7 +38,7 @@ from optjournal.flex import (
     history_floor,
 )
 from optjournal.ingest import IngestData, IngestResult, ingest_data, ingest_file, ingest_files
-from optjournal.outcome import Cause, plural, sentence
+from optjournal.outcome import Cause, plural, sentence, warned
 from optjournal.stored import coverage, fills
 from optjournal.synthetic import DEMO_REFUSAL, is_demo
 
@@ -113,8 +113,9 @@ class SyncResult(TypedDict):
     warnings: list[str]
     changed: bool
     snapshot: str | None
-    #: The sync's one sentence, which `optjournal sync`, the page and the ledger
-    #: print: what it folded in, the period it chose, what it brought and settled.
+    #: What the fetch did, which `optjournal sync` prints under the fold's own
+    #: lines: the period it chose, what it brought and settled, or why it did not
+    #: fetch. The page and the ledger say the fold's clause (`folded_says`) first.
     summary: str
 
 
@@ -137,7 +138,7 @@ def sync_journal(
 
     It ends with one snapshot when it brought a new fill or cash row
     (`IngestResult.new_activity`): the write unit takes it
-    (`unit.snapshot_due`), or, when no statement was fetched or a stop came after
+    (`unit.snapshot_due`), a statement fetched or not, or, when a stop came after
     the fold, `backup` takes it for the fold's rows.
 
     Statements the archive held that the journal had not read are folded in
@@ -188,24 +189,26 @@ def sync_journal(
             if not (_read(folded) or fold_unread(folded)):
                 raise
             result, not_fetched = None, exc
-        if result is None:
-            ingested, new_trade_rows = IngestResult(source_file=""), []
-            snapshot, missed = backup(db_path) if fold_changed else (None, None)
-            warnings = [missed] if missed else []
-        else:
-            unit = write(db_path)
+        unit = write(db_path)
+        ingested, new_trade_rows = IngestResult(source_file=""), []
+        # A cooldown after a fold that changed nothing has nothing to write or to
+        # snapshot, so it waits on no other writer.
+        if result is not None or fold_changed:
             with unit as conn:
-                ingested = ingest_file(conn, result.raw_path)
-                new_trade_rows = _reported(conn, ingested.new_trade_ids)
-                # Only when something changed: a snapshot per no-op sync would fill the
-                # retention with identical copies and evict the one taken before the
-                # change that mattered.
+                if result is not None:
+                    ingested = ingest_file(conn, result.raw_path)
+                    new_trade_rows = _reported(conn, ingested.new_trade_ids)
+                # Only when something changed: a snapshot per no-op sync would fill
+                # the retention with identical copies and evict the one taken before
+                # the change that mattered.
                 unit.snapshot_due = fold_changed or ingested.new_activity
-            snapshot, warnings = unit.snapshot, [*unit.warnings, *ingested.warnings]
+        snapshot, warnings = unit.snapshot, [*unit.warnings, *ingested.warnings]
     except Exception as exc:
         if fold_changed:
             backup(db_path)
-        if (said := _folded_says(folded)) and isinstance(getattr(exc, "cause", None), Cause):
+        if fold_unread(folded):
+            setattr(exc, _LEFT_UNREAD, True)
+        if (said := folded_says(folded)) and isinstance(getattr(exc, "cause", None), Cause):
             # The run keeps a stop's message (`runner.outcome_of`), so it says
             # what the fold did before the stop.
             exc.args = (" ".join([*said, str(exc)]),)
@@ -231,7 +234,7 @@ def sync_journal(
         "warnings": warnings,
         "changed": fold_changed or ingested.new_activity,
         "snapshot": None if snapshot is None else snapshot.name,
-        "summary": " ".join([*_folded_says(folded), summary]),
+        "summary": summary,
     }
 
 
@@ -286,6 +289,19 @@ def fold_unread(folded: IngestData | None) -> bool:
     return folded is not None and bool(folded["unreadable"])
 
 
+#: What a stop after the fold carries when the fold named a file it could not
+#: read (`left_unread`).
+_LEFT_UNREAD = "fold_left_unread"
+
+
+def left_unread(stop: BaseException) -> bool:
+    """Whether the fold before `stop` named a file it could not read
+    (`fold_unread`), which fails `optjournal sync` whatever stopped it after: the
+    next sync finds a statement in the journal, folds nothing, and never names the
+    file again."""
+    return getattr(stop, _LEFT_UNREAD, False) is True
+
+
 def fold_warnings(folded: IngestData | None) -> list[str]:
     """What each statement a fold read warned of."""
     return [] if folded is None else [w for f in folded["files"] for w in f["warnings"]]
@@ -297,7 +313,7 @@ def _read(folded: IngestData | None) -> int:
     return 0 if folded is None else sum(not f["already_ingested"] for f in folded["files"])
 
 
-def _folded_says(folded: IngestData | None) -> list[str]:
+def folded_says(folded: IngestData | None) -> list[str]:
     """What a run's sentence says first of the archive it folded in: how many
     statements it read, then each it could not, and why."""
     if folded is None:
@@ -361,20 +377,17 @@ def import_history(
     cause as every job's stop is read: the years already fetched are ingested
     whatever it was.
 
-    The archive is folded in first through the sync's own fold, so it asks only
-    for the years before the statements it holds. With no statement then, it asks
-    nothing, and its stop (`NoStatement`) is no attempt.
+    With no statement in the journal it asks nothing, and its stop
+    (`NoStatement`) is no attempt.
     """
-    folded, changed = _fold_archive(db_path, archive_dir)
-    said = _folded_says(folded)
     with open_journal(db_path) as conn:
         plan = history_plan(conn)
     if plan is None:
-        return HistoryResult(fetched=False, stop=NoStatement(HISTORY_WAITS),
-                             warnings=fold_warnings(folded),
-                             summary=" ".join([*said, HISTORY_WAITS]))
+        return HistoryResult(fetched=False, stop=NoStatement(HISTORY_WAITS), warnings=[],
+                             summary=HISTORY_WAITS)
     fetched: list[str] = []
-    warnings = fold_warnings(folded)
+    warnings: list[str] = []
+    changed = False
     new_trades = new_cash = 0
     stop: Exception | None = None
     stopped: str | None = None
@@ -409,13 +422,12 @@ def import_history(
     if not plan:
         summary = "History already complete back to what IBKR keeps"
     else:
-        summary = (f"{len(fetched)} of {len(plan)} year(s) fetched: "
-                   f"{new_trades} new trade(s), {new_cash} new cash row(s)")
+        summary = (f"{len(fetched)} of {plural(len(plan), 'year')} fetched: "
+                   f"{plural(new_trades, 'new trade')}, {plural(new_cash, 'new cash row')}")
         if stop is not None:
             summary += f"; stopped at {stopped}: {stop}"
-        summary += "".join(f"; {warning}" for warning in warnings)
-    return HistoryResult(fetched=bool(fetched), stop=stop, warnings=warnings,
-                         summary=" ".join([*said, summary]))
+        summary = warned(summary, warnings)
+    return HistoryResult(fetched=bool(fetched), stop=stop, warnings=warnings, summary=summary)
 
 
 def _reported(conn: sqlite3.Connection, trade_ids: list[str]) -> list[NewFill]:
@@ -457,8 +469,8 @@ def history_plan_data(conn: sqlite3.Connection, *, when: str,
     the day it reaches back to (`flex.history_floor`), so the page can say what
     it costs before anyone presses it, and when it runs, which `when` says
     (`runner.once_says`), and never in a journal that declines it, which
-    `declined` says instead. None while the journal holds no Activity Statement,
-    which `waits` says."""
+    `declined` says instead. No chunks while the journal holds no Activity
+    Statement, which `waits` says."""
     plan = history_plan(conn)
     return {
         "chunks": [{"from": date.fromisoformat(fd).isoformat()} for fd, _td in plan or []],

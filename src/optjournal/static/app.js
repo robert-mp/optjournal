@@ -4,12 +4,12 @@
 
 /* Only what the page actually calls: a stale name here reads as "the page uses
    this", which is how the reader's map of what the page does drifts from what it
-   does. test_frontend pins each list against the calls. */
+   does. */
 import {$, BASE, DISP, JOBRUN, QUOTE, QUOTES, S, api, cooldownLeft, dispatch, jobFor, once,
   pending, pressKey, runPolls,
   restatement, scopeNote, signedMo, tabList} from './state.js';
-import {THEMES, esc, icon, longDay, monthLabel, readerClock, serverNow, setClock,
-  shortDay, sym} from './format.js';
+import {THEMES, esc, glyph, icon, longDay, monthLabel, plural, readerClock, serverNow,
+  setClock, shortDay} from './format.js';
 import {watchView} from './watch-view.js';
 import {odteView} from './zdte-view.js';
 import {reviewView, tradesView} from './trades-view.js';
@@ -177,7 +177,7 @@ function ccyControl(){
     const tip=qo.per_base?restatement(qo).tip
       : `${base} is the account base currency — IBKR's own conversions, unrestated.`;
     return `<button data-ccy="${esc(qo.code)}" aria-pressed="${on}"
-      title="${esc(tip)}">${esc(sym(qo.code))}${esc(qo.code)}</button>`;
+      title="${esc(tip)}">${esc(glyph(qo.code))}${esc(qo.code)}</button>`;
   }).join('');
   const q=QUOTE();
   return `<div><div class="flabel">Currency</div><div class="ccywrap">
@@ -258,7 +258,7 @@ function renderViewOptions(){
   const ccy=ccyControl();
   const parts=[];
   if(onType) parts.push(tradeType().label);
-  if(ccy) parts.push(`${sym(DISP())}${DISP()}`);
+  if(ccy) parts.push(`${glyph(DISP())}${DISP()}`);
   if(!parts.length){
     btn.innerHTML=''; pop.innerHTML='';
     if(pop.matches(':popover-open')) pop.hidePopover();
@@ -830,7 +830,7 @@ function dropNote(id){
  * reload after it have landed. */
 function runJob(j,requests=1){
   if(j.spends_request&&!confirm(`Run the ${j.label} now?\n\nThis spends `
-    +`${requests===1?'one IBKR Flex request':requests+' IBKR Flex requests'} against your `
+    +`${plural(requests,'IBKR Flex request')} against your `
     +'Flex request budget. IBKR locks out clients that ask too often.')) return;
   return once(JOBRUN(j),draw,async()=>{
     const res=await api('/api/jobs/run',{method:'POST',body:{job:j.job}});

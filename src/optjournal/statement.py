@@ -125,9 +125,9 @@ class Statement:
     base_currency: str | None
     blocks: tuple[Block, ...]
     #: How many rows each section holds, by tag, over every block.
-    sections: dict[str, int] = field(default_factory=dict)
+    sections: dict[str, int]
     #: The rows left out for a field their table requires, one line per field.
-    warnings: tuple[str, ...] = ()
+    warnings: tuple[str, ...]
 
 
 def read_statement(path: Path) -> Statement:

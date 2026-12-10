@@ -3,7 +3,8 @@
  * so the redraws and the Refresh pressed while one is out ask nothing more, and one
  * that failed is not asked again until its interval has passed. A watch added says
  * so in a note that carries the symbol's markup, and a success's note leaves when
- * its own fade ends, not one inside it.
+ * its own fade ends, not one inside it. One added while an ask is out, which the
+ * server answers without it, is asked for as soon as that ask lands.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -84,4 +85,16 @@ test("a watch added says so with the symbol's markup, and the note goes only whe
   assert.equal($("#msg").className, "ok", "a fade inside the note ended it");
   await $("#msg").fire("animationend");
   assert.equal($("#msg").className, "");
+});
+
+test("a watch added while the quotes ask is out is asked for at the first tick after that ask lands", async () => {
+  quotes = null;
+  press("#wquote");
+  await advance(0);
+  const before = asked();
+  $("#wsearch").value = "NVDA";
+  await $("#waddf").fire("submit");
+  quoted(UNQUOTED);
+  await advance(5000);
+  assert.equal(asked(), before + 1, "the new watch waits a whole interval for its quote");
 });

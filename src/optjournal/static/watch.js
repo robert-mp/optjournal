@@ -13,9 +13,7 @@
  * `earningsSoon` and `priceTier`) name a row's state from its data. `shownPrice`
  * is here because several surfaces need the same answer: the row, the drawer, the
  * sort and the price filter all call it, so they structurally cannot disagree
- * about which session they are describing. `earningsSoon` is here
- * because one of its three cases is a JavaScript trap (`null >= 0` is true) that no
- * amount of reading the page would catch.
+ * about which session they are describing.
  *
  * THE GEOMETRY FUNCTIONS (`meterKnob`, `ringArc`, `ringPoint` and `histBars`)
  * are here because NOTHING ELSE CAN SEE THEM. A gauge's arithmetic is the one part
@@ -66,7 +64,7 @@ export function shownPrice(w, quote) {
   return { price, live, chg1 };
 }
 
-/** Which way the B-Xtrender reading is moving: "up", "down", "flat" or null.
+/** Which way the B-Xtrender reading is moving: "up", "down" or "flat".
  *
  * The published indicator's state is its SIGN crossed with rising-or-falling, so
  * the second half is real information and not decoration. It arrives as a state
@@ -76,17 +74,15 @@ export function shownPrice(w, quote) {
  * `--ok` against `--bad` separates by dE 2.4 under deuteranopia), and a second
  * shade of green for "positive but weakening" would be a colour-only signal.
  *
- * null for a null delta, which is a real state: a symbol on the session it first
- * crosses `trend.MIN_SETTLED` has a value and no earlier window to compare it
- * with, so the payload sends null. "flat" is reserved for a delta that was
- * MEASURED at zero, and the two must not collapse -- one means "not moving", the
- * other means "not known yet".
+ * It reads a MEASURED delta. A symbol on the session it first crosses
+ * `trend.MIN_SETTLED` has a value and no earlier window to compare it with, so
+ * the payload sends a null delta, and the drawer prints no delta for it at all:
+ * "flat" would claim it was measured and found unchanged.
  *
- * @param {number|null} delta bx_daily_delta from the payload
- * @returns {"up"|"down"|"flat"|null}
+ * @param {number} delta bx_daily_delta from the payload, when it is not null
+ * @returns {"up"|"down"|"flat"}
  */
 export function bxDirection(delta) {
-  if (delta == null) return null;
   return delta > 0 ? "up" : delta < 0 ? "down" : "flat";
 }
 
@@ -289,8 +285,7 @@ export function bxStrong(values) {
  *
  * @param {Array<number|null>} values oldest first
  * @param {{w: number, h: number, gap: number, cap: number, min: number, r: number}} box
- * @returns {Array<{x: number, y: number, w: number, h: number, pos: boolean,
- *   newest: boolean, strong: boolean, d: string}>}
+ * @returns {Array<{pos: boolean, strong: boolean, d: string}>}
  */
 export function histBars(values, box) {
   const n = values.length;
@@ -314,8 +309,7 @@ export function histBars(values, box) {
       + `H${(x + width - r).toFixed(2)}`
       + `Q${(x + width).toFixed(2)} ${edge.toFixed(2)} ${(x + width).toFixed(2)} `
       + `${(edge + inward).toFixed(2)}V${mid}Z`;
-    out.push({x, y, w: width, h: height, pos, newest: i === newest,
-      strong: i === newest && strong, d});
+    out.push({pos, strong: i === newest && strong, d});
   });
   return out;
 }

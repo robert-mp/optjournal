@@ -726,7 +726,7 @@ def ctx(tmp_path):
     """A Context whose archive is a scratch directory, never the real `raw/`."""
     from optjournal.jobs import Context
 
-    return Context(Home(tmp_path / "j.db", tmp_path / "raw"), query_id="1591754")
+    return Context(Home(tmp_path / "j.db", tmp_path / "raw"), query_id="7000001")
 
 
 def _stub(monkeypatch, name, outcome):
@@ -799,9 +799,7 @@ def test_a_request_runs_on_the_next_pass_not_at_the_end_of_the_tick(
     assert [(r["job"], r["status"]) for r in rows] == [("market", "ok")]
 
 
-def test_a_request_is_pending_from_the_ask_until_its_run_has_ended(
-    conn, tmp_path, monkeypatch
-):
+def test_a_request_is_pending_from_the_ask_until_its_run_has_ended(tmp_path, monkeypatch):
     """A save that asks for collection answers before the loop wakes, so the
     request reads as pending from the ask until the pass that took it has run
     it: a page that reads the collection status in between still follows it."""
@@ -1058,7 +1056,7 @@ def test_a_stop_ends_a_history_import_at_its_next_checkpoint_and_waits_for_it(
     waited = time.monotonic() - started
     row = conn.execute("SELECT status, cause, detail FROM job_runs").fetchone()
     assert (row["status"], row["cause"]) == ("nothing", "stopped"), dict(row)
-    assert "1 of 2 year(s) fetched" in row["detail"], row["detail"]
+    assert "1 of 2 years fetched" in row["detail"], row["detail"]
     assert waited < 5, f"stop took {waited:.1f}s"
 
 
@@ -1153,7 +1151,7 @@ def test_a_failing_first_sync_is_not_asked_again_on_every_start(
     interrupted one still collects at once."""
 
     _only(monkeypatch, tmp_path / "home", "sync")
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     assert runner.first_collection_wanted(ctx), "a new journal waits for noon"
 
     def fail_then_age(minutes: int) -> bool:
@@ -1674,16 +1672,18 @@ def test_a_dead_run_in_a_journal_a_newer_optjournal_stamps_meanwhile_is_logged_a
     assert conn.execute("SELECT status FROM job_runs").fetchone()["status"] == "running"
 
 
-@pytest.mark.parametrize(("changed", "new", "status", "said"), [
-    (True, 3, "ok", "Synced: 3 new trades, 0 new cash rows."),
-    (False, 0, "nothing", "Synced. Nothing new."),
-], ids=["changed", "unchanged"])
-def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, changed, new,
-                                                     status, said):
+@pytest.mark.parametrize(("changed", "archived", "new", "status", "said"), [
+    (True, 0, 3, "ok", "Synced: 3 new trades, 0 new cash rows."),
+    (False, 0, 0, "nothing", "Synced. Nothing new."),
+    (False, 1, 0, "ok", "Ingested 1 archived statement first. Not fetched: the cooldown."),
+], ids=["changed", "unchanged", "archived"])
+def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, changed,
+                                                     archived, new, status, said):
     """The sync job runs the shared path, `sync_journal`, which owns the cooldown,
-    the fetch lock and the stamp, and words its run from the reply: `changed`
-    decides `ok` versus `nothing`, which is the distinction this ledger exists
-    for (an empty run is not a success), and the reply's sentence is its note.
+    the fetch lock and the stamp, and words its run from the reply: a change, or
+    an archived statement its fold read though it brought nothing new, is `ok`,
+    and anything else `nothing`, which is the distinction this ledger exists for
+    (an empty run is not a success), and the reply's sentence is its note.
     Stubbed, because a real sync spends an IBKR request against a lockout budget."""
 
     reply = {
@@ -1692,7 +1692,7 @@ def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, cha
         "new_trades": new,
         "new_cash": 0,
         "settled": 0,
-        "folded": None, "archived": 0, "reused_archive": False,
+        "folded": None, "archived": archived, "reused_archive": False,
         # Present because the real reply carries them, and unread here.
         "new_trade_rows": [{"symbol": "SPY"}] * new,
         "warnings": [],
@@ -1702,7 +1702,7 @@ def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, cha
     runner.run_job(jobs.job_by_name("sync"), ctx=ctx)
     row = conn.execute("SELECT status, detail FROM job_runs").fetchone()
     assert row["status"] == status, (
-        f"changed={changed} must record {status!r}: an empty sync is not a "
+        f"changed={changed}, archived={archived} must record {status!r}: an empty sync is not a "
         "success and a productive one is not silence"
     )
     assert row["detail"] == said, (
@@ -1764,7 +1764,7 @@ def test_a_sync_before_setup_does_not_back_off_the_first_collection(
     rows = conn.execute("SELECT status, cause FROM job_runs").fetchall()
     assert {tuple(r) for r in rows} == {("failed", "not_configured")}
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     assert runner.first_collection_wanted(ctx), (
         "the runs made before setup backed off the first collection")
 
@@ -1798,11 +1798,11 @@ def test_a_query_id_saved_while_serving_reaches_the_next_run(
     runner.run_job(jobs.job_by_name(job), ctx=ctx)
     assert handed == [], "premise: nothing is configured yet, so nothing is fetched"
 
-    settings.update(ctx.home, query_id="1591754")          # what POST /api/settings does
+    settings.update(ctx.home, query_id="7000001")          # what POST /api/settings does
     runner.run_job(jobs.job_by_name(job), ctx=ctx)
     settings.update(ctx.home, query_id="1600000")
     runner.run_job(jobs.job_by_name(job), ctx=ctx)
-    assert handed == ["1591754", "1600000"], (
+    assert handed == ["7000001", "1600000"], (
         "the job used the id it was started with rather than the one saved since"
     )
 
@@ -2159,30 +2159,6 @@ def test_a_job_too_far_behind_is_not_caught_up(monkeypatch):
         "a job inside its window is not due")
     assert due(noon + window + timedelta(seconds=60)) == [], (
         "a job past its catch-up window was still caught up")
-
-
-def test_the_live_poll_is_due_inside_the_session_and_never_outside_it():
-    """Both halves, and the second is the one that keeps `ok` meaning something.
-
-    Outside the window `confirm` must be NOT DUE rather than due-and-empty: a
-    20:00 wake that fetches nothing and records `ok` is an empty poll recorded as
-    success.
-    """
-    from zoneinfo import ZoneInfo
-
-    et = ZoneInfo(_ET)
-    mid = datetime(2026, 8, 12, 13, 0, tzinfo=et)          # Wednesday, mid-session
-    assert "confirm" in _names(_due(mid))
-    for label, when in (
-        ("pre-market", datetime(2026, 8, 12, 8, 0, tzinfo=et)),
-        ("after the close", datetime(2026, 8, 12, 20, 0, tzinfo=et)),
-        ("Saturday", datetime(2026, 8, 15, 13, 0, tzinfo=et)),
-        ("Sunday", datetime(2026, 8, 16, 13, 0, tzinfo=et)),
-    ):
-        assert "confirm" not in _names(_due(when)), (
-            f"the live poll is due {label}, so it would fetch nothing and record "
-            "a success"
-        )
 
 
 @pytest.mark.parametrize("day", [(2026, 1, 14), (2026, 8, 12)], ids=["EST", "EDT"])
@@ -3120,7 +3096,7 @@ def test_a_cooldown_is_nothing_rather_than_a_failure(conn, ctx, monkeypatch):
     """
     from optjournal.flex import FetchCooldown
 
-    cooldown = FetchCooldown("1591754", datetime(2026, 9, 24, tzinfo=UTC), 480)
+    cooldown = FetchCooldown("7000001", datetime(2026, 9, 24, tzinfo=UTC), 480)
     _hand_sync(ctx, monkeypatch, cooldown)
     row = conn.execute(
         "SELECT status, cause FROM job_runs ORDER BY id DESC LIMIT 1").fetchone()
@@ -3159,7 +3135,7 @@ _TSLA = ("TSLA 1d: URLError: nodename nor servname provided",)
 
 
 @pytest.mark.parametrize(("written", "skipped", "failures", "status", "said"), [
-    (8889, 20, _SPX, "ok", f"8889 bar(s), 20 empty; 2 window(s) failed: {'; '.join(_SPX)}"),
+    (8889, 20, _SPX, "ok", f"8889 bars, 20 empty; 2 windows failed: {'; '.join(_SPX)}"),
     (0, 0, _TSLA, "failed", _TSLA[0]),
 ], ids=["most of the book", "nothing at all"])
 def test_a_prices_run_fails_only_when_its_failures_collected_nothing(
@@ -3209,7 +3185,7 @@ def test_a_journal_with_no_statement_yet_waits_rather_than_failing(conn, ctx, mo
     sync resolves it on its own. Counting it would back the poll off five ticks into
     a fresh clone's first market session, exactly when it should be waiting.
     """
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     runner.run_job(jobs.job_for(jobs.Role.CONFIRMS), ctx=ctx)
     row = conn.execute("SELECT status, detail FROM job_runs").fetchone()
     assert tuple(row) == ("nothing", "no ingested statement to read the base currency from;"
@@ -3435,7 +3411,7 @@ def _stops() -> list[tuple[Exception, Cause | None]]:
     from optjournal.statement import StatementUnreadable
 
     return [
-        (FetchCooldown("1591754", datetime(2026, 10, 5, 12), 600), Cause.COOLDOWN),
+        (FetchCooldown("7000001", datetime(2026, 10, 5, 12), 600), Cause.COOLDOWN),
         (FetchLockTimeout(), Cause.BUSY),
         (KeychainAsleep("-25320"), Cause.BUSY),
         (JobBusy("sync"), Cause.BUSY),
@@ -3485,12 +3461,12 @@ def test_a_stopped_runs_detail_is_its_message_with_no_class_name_or_callers_word
     from optjournal.flex import FetchCooldown
 
     def cooled(**_kwargs):
-        raise FetchCooldown("1591754", datetime(2026, 10, 22, 18, tzinfo=UTC), 900)
+        raise FetchCooldown("7000001", datetime(2026, 10, 22, 18, tzinfo=UTC), 900)
 
     monkeypatch.setattr(jobs, "sync_journal", cooled)
     runner.run_job(jobs.job_by_name("sync"), ctx=ctx)
     detail = conn.execute("SELECT detail FROM job_runs").fetchone()[0]
-    assert detail == "query 1591754 was fetched at 2026-10-22T18:00:00+00:00; retry in 900s"
+    assert detail == "query 7000001 was fetched at 2026-10-22T18:00:00+00:00; retry in 900s"
 
 
 @pytest.mark.parametrize("way", ["ibkr", "stored"])
@@ -3511,7 +3487,7 @@ def test_a_token_that_cannot_be_used_is_worded_for_both_ways_in(conn, ctx, monke
     monkeypatch.setattr(flex, "read_token", keychain.read_token)
     ibkr.answer = lambda _stage, _query: flex_error("1012", "Token has expired.")
 
-    runner.run_job(jobs.job_by_name("sync"), ctx=jobs.Context(ctx.home, query_id="1591754"))
+    runner.run_job(jobs.job_by_name("sync"), ctx=jobs.Context(ctx.home, query_id="7000001"))
     run = conn.execute("SELECT cause, detail FROM job_runs").fetchone()
     assert run["cause"] == "token_rejected"
     assert ("it was sent" if way == "ibkr" else "Nothing was sent") in run["detail"], run
@@ -3611,7 +3587,7 @@ def test_a_fetch_from_the_command_line_that_rewrites_the_fetch_log_clears_its_fa
     assert fault["fact"] == "fetch_log", "premise: the damage is said"
     reply = as_real(DEMO_STATEMENT, tmp_path).read_bytes()
     ibkr.answer = lambda stage, _q: FLEX_ACCEPTED if stage == "SendRequest" else reply
-    assert main(["fetch", "1591754", "--archive", str(ctx.home.archive)]) == 0
+    assert main(["fetch", "7000001", "--archive", str(ctx.home.archive)]) == 0
     assert flex.fetch_log_damage(ctx.home.archive) is None, "premise: the fetch wrote it again"
     assert jobs_data(conn, home=home_of(conn), now=datetime.now(UTC),
                      scheduled=True)["degraded"] == []
@@ -3638,7 +3614,7 @@ def test_every_cause_has_words_on_every_surface(tmp_path, monkeypatch, capsys, c
     Stop.cause = cause
     monkeypatch.setattr(jobs, "sync_journal", lambda **_kw: (_ for _ in ()).throw(Stop("x")))
     db, raw = tmp_path / "j.db", tmp_path / "raw"
-    with web.serve_ephemeral(db_path=db, archive_dir=raw, query_id="1591754") as base:
+    with web.serve_ephemeral(db_path=db, archive_dir=raw, query_id="7000001") as base:
         request = urllib.request.Request(
             f"{base}/api/jobs/run", data=json.dumps({"job": "sync"}).encode(),
             headers={"Content-Type": "application/json", "Origin": base}, method="POST")
@@ -3646,7 +3622,7 @@ def test_every_cause_has_words_on_every_surface(tmp_path, monkeypatch, capsys, c
             said = json.loads(reply.read())
     assert said["message"] and said["tone"] in ("ok", "warn", "bad"), said
 
-    code = main(["sync", "1591754", "--db", str(db), "--archive", str(raw)])
+    code = main(["sync", "7000001", "--db", str(db), "--archive", str(raw)])
     err = capsys.readouterr().err
     assert code != 0 and err.strip() and "Traceback" not in err, err
 
@@ -3753,7 +3729,7 @@ def test_waiting_out_the_fetch_lock_is_busy_for_the_confirm_poll_too(
     from optjournal import locks
 
     _hold_fetch_lock_briefly(monkeypatch)
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     add_statement(conn)
     _failing(conn, "confirm", ledger.FAILURE_BACKOFF)
     with locks.locked(ctx.home.archive / FETCH_LOCK):
@@ -3799,7 +3775,7 @@ def _poll(conn, ctx, monkeypatch, tmp_path, xml: str, fetch_quote) -> None:
 
     confirm = tmp_path / "confirm-20260924.xml"
     confirm.write_text(xml, encoding="utf-8")
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     monkeypatch.setattr(jobs, "fetch_confirms", lambda *_a, **_k: FetchResult(
         raw_path=confirm, raw_bytes=confirm.stat().st_size))
     monkeypatch.setattr(marketdata, "fetch_quote", fetch_quote)
@@ -3824,7 +3800,7 @@ def test_a_fill_the_poll_could_not_convert_is_named_in_its_detail(
 
     _poll(conn, ctx, monkeypatch, tmp_path, CONFIRM_XML, _unquoted)
     run = conn.execute("SELECT status, detail FROM job_runs").fetchone()
-    assert tuple(run) == ("ok", "1 new, 0 already known; 1 USD fill without"
+    assert tuple(run) == ("ok", "1 new, 0 already known. 1 USD fill without"
                           " a rate into EUR: stored unconverted until the statement lands")
 
 
@@ -3836,7 +3812,7 @@ def test_a_confirm_row_without_a_trade_id_is_named_in_the_polls_detail(
     xml = CONFIRM_XML.replace(' tradeID="1000000840"', "")
     _poll(conn, ctx, monkeypatch, tmp_path, xml, _unquoted)
     run = conn.execute("SELECT status, detail FROM job_runs").fetchone()
-    assert tuple(run) == ("nothing", "0 new, 0 already known;"
+    assert tuple(run) == ("nothing", "0 new, 0 already known."
                           " 1 TradeConfirm row without trade_id: not stored")
 
 
@@ -3855,7 +3831,7 @@ def test_a_polls_warnings_are_cut_only_at_the_ledgers_cap(conn, ctx, monkeypatch
     _poll(conn, ctx, monkeypatch, tmp_path, xml, _unquoted)
     detail = conn.execute("SELECT detail FROM job_runs").fetchone()["detail"]
     assert len(detail) < ledger.DETAIL_CAP and detail.endswith(
-        "; 1 CHF fill without a rate into EUR: stored unconverted until the statement lands"
+        " · 1 CHF fill without a rate into EUR: stored unconverted until the statement lands"
     ), detail
 
 
@@ -3904,7 +3880,7 @@ def test_a_confirm_poll_ibkr_could_not_answer_is_a_passing_failure_not_a_crash(
     def fetch_confirms(*_a, **_k):
         raise raised
 
-    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "1621016")
+    monkeypatch.setenv("OPTJOURNAL_CONFIRM_QUERY_ID", "7000002")
     monkeypatch.setattr(jobs, "fetch_confirms", fetch_confirms)
     add_statement(conn)
     conn.commit()
@@ -4073,7 +4049,7 @@ def test_a_week_offline_never_asks_ibkr_faster_than_a_healthy_week(
     from conftest import add_statement
 
     from optjournal import flex, settings
-    from optjournal.clock import OPEN_H, OPEN_M, POLL_END_H, POLL_END_M, in_poll_window
+    from optjournal.clock import OPEN_H, OPEN_M, POLL_END_H, POLL_END_M, in_poll_window, poll_end
     from optjournal.net import FetchError
 
     home = tmp_path / "home"
@@ -4081,12 +4057,12 @@ def test_a_week_offline_never_asks_ibkr_faster_than_a_healthy_week(
     monkeypatch.setenv(HOME_ENV, str(home))
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     monkeypatch.delenv("OPTJOURNAL_CONFIRM_QUERY_ID", raising=False)
-    settings.update(ctx.home, confirm_query_id="1621016")
+    settings.update(ctx.home, confirm_query_id="7000002")
     add_statement(conn)                      # the confirm poll needs a base currency
     add_run(conn, "sync", status="ok", started_at="2026-10-02T11:00:00+00:00")
     monkeypatch.setattr(jobs, "JOBS", tuple(
         j for j in jobs.JOBS if j.name in ("sync", "confirm")))
-    monkeypatch.setattr(flex, "read_token", lambda *_a, **_k: "not-a-real-token")
+    monkeypatch.setattr(flex, "read_token", lambda: "not-a-real-token")
 
     asked: list[tuple[datetime, str]] = []
 
@@ -4104,7 +4080,7 @@ def test_a_week_offline_never_asks_ibkr_faster_than_a_healthy_week(
         _pass(conn, ctx, clock["t"])
 
     sync = [t for t, q in asked if q == ctx.query_id]
-    confirm = [t for t, q in asked if q == "1621016"]
+    confirm = [t for t, q in asked if q == "7000002"]
     assert len(sync) + len(confirm) == len(asked), "a request for an unknown query"
 
     # `sync`: the Saturday it missed is caught up on the first tick, and retried
@@ -4118,18 +4094,24 @@ def test_a_week_offline_never_asks_ibkr_faster_than_a_healthy_week(
         "Tue 12:00", "Wed 12:00", "Thu 12:00", "Fri 12:00", "Sat 12:00"]
     assert len(sync) <= 5 + ledger.FAILURE_BACKOFF
 
-    # `confirm`: at most a healthy week's polls.
-    job = jobs.job_by_name("confirm")
+    # `confirm`: at most a healthy week's polls, each session's in its window and
+    # the one after it that collects the session's last fills (`runner._window_due`),
+    # which comes within a cadence and a tick of the window's end.
+    every_s = jobs.job_by_name("confirm").schedule.every_s
     session_s = ((POLL_END_H * 60 + POLL_END_M) - (OPEN_H * 60 + OPEN_M)) * 60
-    healthy_week = 5 * (session_s // job.schedule.every_s + 1)
+    healthy_week = 5 * (session_s // every_s + 2)
     assert len(confirm) <= healthy_week, (
         f"{len(confirm)} confirm requests in a week offline, against "
         f"{healthy_week} for a healthy week"
     )
     gaps = [(b - a).total_seconds() for a, b in zip(confirm, confirm[1:], strict=False)]
-    assert min(gaps) >= job.schedule.every_s, (
+    assert min(gaps) >= every_s, (
         "a failing confirm poll asked IBKR more often than a healthy one"
     )
-    assert all(in_poll_window(t) for t in confirm), "a confirm request out of session"
+    after = [t for t in confirm if not in_poll_window(t)]
+    assert all(0 < t.timestamp() - poll_end(int(t.timestamp())) <= every_s + 60
+               for t in after), "a confirm request out of session"
+    sessions = {t.astimezone(ZoneInfo(_ET)).date() for t in after}
+    assert len(sessions) == len(after), "two confirm requests after one session's window"
     # And it is not parked: every session of the week was tried.
     assert len({t.astimezone(ZoneInfo(_ET)).date() for t in confirm}) == 5

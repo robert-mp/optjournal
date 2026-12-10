@@ -1334,11 +1334,10 @@ def test_a_rerun_clears_every_table_a_statement_fills_and_keeps_another_account(
 def test_every_demo_replay_carries_a_band_and_an_effective_delta(demo, tmp_path):
     """Every replay the demo draws carries its band.
 
-    Both the payload contract and the rendered checks hold markup to the
-    payload, so an empty band satisfies every one of them: nothing drawn, nothing
-    to draw, no complaint. A replay with no band, no effective delta and no
-    modelled P&L passes them all, and the demo exists precisely to exercise what
-    the real account cannot.
+    The rendered checks hold markup to the payload, so an empty band satisfies
+    every one of them: nothing drawn, nothing to draw, no complaint. A replay with
+    no band, no effective delta and no modelled P&L passes them all, and the demo
+    exists precisely to exercise what the real account cannot.
 
     Asserted absolutely rather than conditionally because the demo's data is
     fixed: every contract it scripts is priceable against the real underlying
@@ -1624,7 +1623,7 @@ def test_the_demo_journal_never_reaches_ibkr_whoever_runs_its_jobs(tmp_path, mon
         asked.append(query)
         raise flex.FlexError("the test's IBKR answers nothing")
 
-    monkeypatch.setattr(flex, "read_token", lambda *_a, **_k: "123456789012345")
+    monkeypatch.setattr(flex, "read_token", lambda: "123456789012345")
     monkeypatch.setattr(flex, "_download", download)
     out = tmp_path / "demo"
     db = out / "journal.db"
@@ -1633,7 +1632,7 @@ def test_the_demo_journal_never_reaches_ibkr_whoever_runs_its_jobs(tmp_path, mon
     with write(db) as conn:
         ingest_file(conn, next(out.glob("*.xml")))
 
-    code = cli.main(["sync", "1591754", "--db", str(db), "--archive", str(out)])
+    code = cli.main(["sync", "7000001", "--db", str(db), "--archive", str(out)])
 
     assert asked == [], "the demo asked IBKR for a statement"
     assert code == cli.EXIT_CONFIG

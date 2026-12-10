@@ -10,6 +10,7 @@ each run's tone (`tone_of`) rather than spelling the words itself.
 from __future__ import annotations
 
 import enum
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -26,6 +27,13 @@ def sentence(text: str) -> str:
 def plural(n: int, word: str) -> str:
     """`n` and `word`, its plural when `n` is not one, as a run's sentence counts."""
     return f"{n} {word if n == 1 else word + 's'}"
+
+
+def warned(said: str, warnings: Iterable[str]) -> str:
+    """A run's sentence `said`, then the warnings the run met, as every run's
+    detail lists them."""
+    listed = " · ".join(warnings)
+    return f"{sentence(said)} {listed}" if listed else said
 
 
 class RunStatus(enum.StrEnum):

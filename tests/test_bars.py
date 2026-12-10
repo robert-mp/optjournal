@@ -405,6 +405,20 @@ def test_a_stock_round_trip_has_its_replay_bars_planned(conn):
     assert {r.conid for r in manifest if r.kind == "option"} == {"C1"}
 
 
+def test_a_stock_the_book_alone_holds_plans_no_series(conn):
+    """Holdings replays an option held from before the archive with no fill, and no
+    stock: planned, a stock the book alone holds would be years of daily bars
+    nothing draws, asked again on every run."""
+    from test_history import add_snapshot
+
+    _round_trip(conn, conid="C1", symbol="AAA  260116P00100000", underlying="AAA",
+                ucid="UA", opened="2026-01-05", closed="2026-01-09")
+    planned = bars_manifest(conn, now=_NOW)
+    add_snapshot(conn, "S1", position=10, symbol="AAA", date="2026-07-31", asset="STK")
+    conn.commit()
+    assert bars_manifest(conn, now=_NOW) == planned
+
+
 def test_an_option_that_states_no_underlying_asks_for_no_underlying_series(conn):
     """Only a stock is its own underlying: an option row naming none plans its own
     bars and no underlying's, even where its symbol is a name the journal keys."""
@@ -632,7 +646,7 @@ def test_context_is_counted_in_bars_not_calendar_days(conn):
     inside = [ts for ts in kept
               if _ts("2026-01-12") <= ts <= _ts("2026-01-16") + DAY - 1]
     after = [ts for ts in kept if ts > _ts("2026-01-16") + DAY - 1]
-    # 5 bars inside x 0.25 = 1.25, rounded to 1, floored to CONTEXT_MIN_BARS.
+    # 5 bars inside x 0.15 = 0.75, rounded to 1, which is CONTEXT_MIN_BARS too.
     assert len(inside) == 5, f"{len(inside)} bars inside the window"
     assert len(before) == CONTEXT_MIN_BARS, f"{len(before)} bars of lead-in"
     assert len(after) == CONTEXT_MIN_BARS, f"{len(after)} bars of run-out"

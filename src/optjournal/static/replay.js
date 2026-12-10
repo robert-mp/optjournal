@@ -41,7 +41,6 @@ export function plotGeometry(points, strikes, band, box) {
     lo,
     hi,
     span,
-    xAt,
     yOf,
     xs: points.map((_, i) => xAt(i)),
     /* A wall-clock instant onto the ordinal axis: find the bar interval it falls
@@ -142,7 +141,8 @@ export function sessionBreaks(points, dayOf) {
   return breaks;
 }
 
-/** Symmetric domain for the effective-delta axis, or null when there is none.
+/** How far the effective-delta axis reaches each side of zero, or null when there
+ * is no delta to draw.
  *
  * Symmetric on purpose: delta-neutral is the state a strangle is opened in, and
  * it should read as the middle of the axis rather than as some arbitrary height.
@@ -153,7 +153,7 @@ export function deltaDomain(marks) {
   const values = marks.map((m) => m[2]).filter((v) => Number.isFinite(v));
   if (!values.length) return null;
   const reach = Math.max(0.05, ...values.map(Math.abs));
-  return { lo: -reach, hi: reach, reach };
+  return { reach };
 }
 
 /** The delta line as SEGMENTS, split wherever the position was not held.

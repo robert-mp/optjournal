@@ -8,6 +8,7 @@ const DEFAULTS = ["USD", "All"];
 test("default comparison is by membership", () => {
   assert.equal(facetsAtDefault(new Set(["All", "USD"]), DEFAULTS), true);
   assert.equal(facetsAtDefault(new Set(["USD"]), DEFAULTS), false);
+  assert.equal(facetsAtDefault(new Set(["All", "EUR"]), DEFAULTS), false, "a default swapped out");
 });
 
 test("a hidden selection heals forward, then to the latest past day", () => {

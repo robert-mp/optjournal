@@ -24,13 +24,14 @@ from optjournal.feeds import Feeds
 from optjournal.flex import fetch_confirms
 from optjournal.marketdata import Bar, Quote
 from optjournal.net import FetchError
-from optjournal.outcome import Cause, RunStatus, plural, sentence
+from optjournal.outcome import Cause, RunStatus, plural, sentence, warned
 from optjournal.stored import Provisional, journal_base_currency, provisional
 from optjournal.sync import (
     Stopped,
     SyncResult,
     fold_unread,
     fold_warnings,
+    folded_says,
     import_history,
     sync_journal,
 )
@@ -302,7 +303,7 @@ def _bars(ctx: Context) -> Outcome:
     if outcome.failures and not outcome.written:
         return Outcome(Cause.FEED.status, "; ".join(outcome.failures), cause=Cause.FEED,
                        value=outcome)
-    got = f"{outcome.written} bar(s), {outcome.skipped} empty"
+    got = f"{plural(outcome.written, 'bar')}, {outcome.skipped} empty"
     if outcome.failures:
         # A PARTIAL RUN IS NOT A FAILED RUN: one window the price source cannot
         # serve must not back off the job that collects the rest of the book.
@@ -311,7 +312,7 @@ def _bars(ctx: Context) -> Outcome:
         # shows and the backoff warning reads, and the run carries the cause.
         return Outcome(
             RunStatus.OK,
-            f"{got}; {len(outcome.failures)} window(s) failed: "
+            f"{got}; {plural(len(outcome.failures), 'window')} failed: "
             + "; ".join(outcome.failures),
             cause=Cause.FEED, value=outcome,
         )
@@ -392,10 +393,9 @@ def _warnings(got: SyncResult) -> list[str]:
 
 
 def _synced(got: SyncResult) -> str:
-    """What the page says of a sync that ran: its one sentence (`summary`), then
-    any warnings."""
-    said, warnings = got["summary"], _warnings(got)
-    return f"{said} {' · '.join(warnings)}" if warnings else said
+    """What the page says of a sync that ran: what its fold did, what its fetch
+    did (`summary`), then any warnings."""
+    return warned(" ".join([*folded_says(got["folded"]), got["summary"]]), _warnings(got))
 
 
 def _history(ctx: Context) -> Outcome:
@@ -486,10 +486,8 @@ def _confirm(ctx: Context) -> Outcome:
     with write(ctx.home.journal) as unit:
         ingested = ingest_confirms(unit, result.raw_path, base=base, rates=rates)
         pending = provisional(unit, today=clock.today())
-    detail = (f"{ingested.trades_inserted} new, "
-              f"{ingested.trades_skipped_existing} already known")
-    if ingested.warnings:
-        detail += "; " + "; ".join(ingested.warnings)
+    detail = warned(f"{ingested.trades_inserted} new, "
+                    f"{ingested.trades_skipped_existing} already known", ingested.warnings)
     value: ConfirmsResult = {
         "query_id": query_id, "archive": result.raw_path.name,
         "raw_bytes": result.raw_bytes, "new_trades": ingested.trades_inserted,
@@ -592,7 +590,7 @@ def schedule_says(job: Job) -> str:
                 run = " and ".join(filter(None, (", ".join(days[:-1]), days[-1])))
             labels = {other.role: other.label for other in JOBS}
             return ", ".join([f"{run} at {hour:02d}:{minute:02d} {zone.split('/')[-1]} time",
-                              *(f"after the {labels.get(role, role)}" for role in job.after)])
+                              *(f"after the {labels[role]}" for role in job.after)])
         case InSession(every_s=every_s):
             return f"every {every_s // 60} minutes in the US session, and once after it"
         case Once():

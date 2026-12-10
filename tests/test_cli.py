@@ -31,7 +31,7 @@ from conftest import (
     home_of,
     unreadable,
 )
-from test_costs import add_fill
+from test_costs import add_cash, add_fill
 
 from optjournal import cli, ibkr
 from optjournal.archive import COLLECT
@@ -72,7 +72,7 @@ def test_help_lists_every_exit_code_the_command_line_exits_with(capsys):
             if not re.search(rf"\b{code} \w", listed)} == set()
 
 
-@pytest.mark.parametrize("command", [["ingest"], ["sync", "1591754"], ["confirms", "1"],
+@pytest.mark.parametrize("command", [["ingest"], ["sync", "7000001"], ["confirms", "1"],
                                      ["serve"]])
 def test_a_command_that_stores_takes_no_asset_filter(command, capsys):
     """Storage keeps every category, so the commands that store refuse a scope
@@ -195,6 +195,71 @@ def test_a_cost_report_of_a_journal_that_knows_no_base_names_none(tmp_path, caps
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "Broker cost  2026-03-01 .. 2026-03-01  (everything)"
     assert not any(re.search(r"\bbase\s*(\)|$)", line) for line in out)
+
+
+def test_the_advice_under_a_report_names_the_journal_and_the_period_it_read(
+        tmp_path, capsys):
+    """Advice a reader runs as printed reads the journal the report read: the
+    closes a watched symbol waits on are collected into that journal, and the
+    refunded charges are marked in that journal's report over the same period."""
+    db = tmp_path / "scratch.db"
+    conn = connect_migrated(db)
+    add_statement(conn)
+    add_cash(conn, "f1", amount=-1.30, description="OPRA NP L1 FOR AUG 2026")
+    add_cash(conn, "f2", amount=1.30, description="CANCEL[OPRA NP L1] FOR AUG 2026")
+    conn.commit()
+    conn.close()
+
+    assert main(["watch", "ZZZZ", "--db", str(db)]) == cli.EXIT_OK
+    bars = shlex.join(["optjournal", "bars", "--db", str(db)])
+    assert f"  `{bars}` collects the closes." in capsys.readouterr().out.splitlines()
+
+    assert main(["friction", "--month", "2026", "--db", str(db)]) == cli.EXIT_OK
+    again = shlex.join(["optjournal", "friction", "--db", str(db), "--month", "2026"])
+    assert (f'  not listed: 1 charge refunded in full (marked "refunded" under `{again} '
+            f'--json`)') in capsys.readouterr().out.splitlines()
+
+
+def test_advice_keeps_the_asset_scope_the_run_read_unless_it_sets_the_scope(tmp_path,
+                                                                           capsys):
+    """The refunded charges are marked in the report over the same categories as
+    well as the same period: without `--assets`, the advice reads a wider scope. A
+    history's advice to widen its scope sets `--assets` itself, once."""
+    db = tmp_path / "scratch.db"
+    conn = connect_migrated(db)
+    add_statement(conn)
+    add_cash(conn, "f1", amount=-1.30, description="OPRA NP L1 FOR AUG 2026")
+    add_cash(conn, "f2", amount=1.30, description="CANCEL[OPRA NP L1] FOR AUG 2026")
+    conn.commit()
+    conn.close()
+
+    assert main(["friction", "--assets", "OPT", "CASH", "--month", "2026",
+                 "--db", str(db)]) == cli.EXIT_OK
+    again = shlex.join(["optjournal", "friction", "--db", str(db), "--month", "2026",
+                        "--assets", "OPT,CASH"])
+    assert (f'  not listed: 1 charge refunded in full (marked "refunded" under `{again} '
+            f'--json`)') in capsys.readouterr().out.splitlines()
+
+    assert main(["history", "--assets", "STK", "--db", str(db)]) == cli.EXIT_NO_DATA
+    widen = shlex.join(["optjournal", "history", "--db", str(db), "--assets", "ALL"])
+    assert f"No STK position history. Widen scope with `{widen}`." in capsys.readouterr().out
+
+
+def test_the_watchlists_own_advice_writes_to_the_journal_it_read(tmp_path, capsys,
+                                                                  monkeypatch):
+    """Each `optjournal watch` the watchlist advises names the journal it read, so
+    run as printed it adds to that journal and not to the default one."""
+    monkeypatch.chdir(tmp_path)         # a `--db` short enough that no footnote wraps it
+    connect_migrated(tmp_path / "j.db").close()
+    watch = shlex.join(["optjournal", "watch", "--db", "j.db"])
+
+    assert main(["watch", "--db", "j.db"]) == cli.EXIT_OK
+    assert f"  (nothing watched -- `{watch} AAPL` adds a symbol)" in capsys.readouterr().out
+    assert main(["watch", "ZZZZ", "--db", "j.db"]) == cli.EXIT_OK
+    assert f"`{watch} NVDA --earnings 2026-08-27` records one" in " ".join(
+        capsys.readouterr().out.split())
+    assert main(["watch", "--earnings", "2026-08-27", "--db", "j.db"]) == cli.EXIT_CONFIG
+    assert f"`{watch} NVDA --earnings 2026-08-27`." in capsys.readouterr().err
 
 
 def test_a_history_of_a_journal_that_knows_no_base_names_none(tmp_path, capsys):
@@ -841,7 +906,7 @@ def _setup(monkeypatch, home, stdin: str = "123456789012345\n") -> int:
 
     monkeypatch.setenv("OPTJOURNAL_HOME", str(home))
     monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
-    return main(["setup", "--query-id", "1591754", "--token-stdin", "--no-verify"])
+    return main(["setup", "--query-id", "7000001", "--token-stdin", "--no-verify"])
 
 
 def test_setup_on_a_fresh_machine_stores_the_token_and_the_query_id(
@@ -855,7 +920,7 @@ def test_setup_on_a_fresh_machine_stores_the_token_and_the_query_id(
     home = tmp_path / "Application Support" / "optjournal"
     assert _setup(monkeypatch, home) == 0
     assert wrote == ["123456789012345"]
-    assert settings.read(Home.at(home)).query_id.value == "1591754"
+    assert settings.read(Home.at(home)).query_id.value == "7000001"
 
 
 def test_a_token_setup_stores_stops_the_header_asking_for_one(tmp_path, monkeypatch, clock):
@@ -876,7 +941,7 @@ def test_a_token_setup_stores_stops_the_header_asking_for_one(tmp_path, monkeypa
         add_statement(conn)
         add_run(conn, "sync", status="failed", detail="IBKR says the token is expired",
                 cause=Cause.TOKEN_REJECTED)
-    settings.update(home, query_id="1591754")
+    settings.update(home, query_id="7000001")
 
     def header() -> str:
         return pulse_state(ServeConfig(home, query_id=None))["collection"]["state"]
@@ -926,7 +991,7 @@ def _verified_setup(tmp_path, monkeypatch, ibkr, reads: list[str]) -> int:
     monkeypatch.setattr(flex, "read_token", keychain.read_token)
     monkeypatch.setenv("OPTJOURNAL_HOME", str(tmp_path / "home"))
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
-    return main(["setup", "--query-id", "1591754"])
+    return main(["setup", "--query-id", "7000001"])
 
 
 def test_setup_verifies_by_running_the_first_collection(tmp_path, monkeypatch, capsys,
@@ -943,6 +1008,26 @@ def test_setup_verifies_by_running_the_first_collection(tmp_path, monkeypatch, c
         "sync", "bars_daily", "market"]
     assert coverage(conn).last is not None, "the statement was fetched but not ingested"
     assert "optjournal ingest" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fetch", ["lands", "unreachable"])
+def test_setup_fails_when_its_first_collection_could_not_read_an_archived_file(
+        tmp_path, monkeypatch, capsys, ibkr, fetch):
+    """Setup's first collection folds the archive in as `optjournal sync` does,
+    so it exits as that sync does when the fold could not read a file, whether its
+    fetch then lands or IBKR cannot be reached."""
+    from optjournal import flex, sync
+
+    raw = tmp_path / "home" / "raw"
+    raw.mkdir(parents=True)
+    (raw / "activity-zz-broken.xml").write_text("not a statement", encoding="utf-8")
+    if fetch == "unreachable":
+        def unreachable(*_a, **_k):
+            raise flex.FlexUnreachable("IBKR could not be reached")
+
+        monkeypatch.setattr(sync, "fetch", unreachable)
+    code = _verified_setup(tmp_path, monkeypatch, ibkr, [])
+    assert code == cli.EXIT_ERROR, capsys.readouterr()
 
 
 def test_setup_reads_the_token_once_and_its_collection_uses_it(tmp_path, monkeypatch,
@@ -1062,7 +1147,7 @@ def test_setup_asks_both_questions_or_neither_by_whether_anyone_can_answer(
         def isatty(self) -> bool:
             return tty
 
-    answers = {"IBKR Flex token: ": "123456789012345", "Flex Query ID: ": "1591754"}
+    answers = {"IBKR Flex token: ": "123456789012345", "Flex Query ID: ": "7000001"}
     asked: list[str] = []
 
     def answer(prompt: str = "") -> str:
@@ -1160,11 +1245,11 @@ def test_a_fetched_statement_the_reader_refuses_is_neither_archived_nor_read(
             b'</FlexStatement></FlexStatements></FlexQueryResponse>')
     monkeypatch.setattr(flex, "read_token", lambda: "a-token")
     monkeypatch.setattr(flex, "_download", lambda *_a: body)
-    code = main(["fetch", "1591754", "--archive", str(tmp_path / "raw")])
+    code = main(["fetch", "7000001", "--archive", str(tmp_path / "raw")])
     err = capsys.readouterr().err.strip()
     assert code == cli.EXIT_ERROR, err
     assert err == ("Flex request failed: StatementUnreadable: IBKR's reply to query "
-                   "1591754 could not be parsed: tradePrice='1.2.3' is not a number"), err
+                   "7000001 could not be parsed: tradePrice='1.2.3' is not a number"), err
     assert not list((tmp_path / "raw").glob("*.xml"))
 
 
@@ -1191,7 +1276,7 @@ def test_a_fetch_that_cannot_reread_its_archive_names_the_file_not_the_request(
         return FetchResult(raw_path=path, raw_bytes=path.stat().st_size)
 
     monkeypatch.setattr(cli, "fetch", fetch)
-    code = main(["fetch", "1591754", "--archive", str(tmp_path / "raw")])
+    code = main(["fetch", "7000001", "--archive", str(tmp_path / "raw")])
     out = capsys.readouterr()
     line = out.err.strip()
     assert (code, out.out) == (cli.EXIT_ERROR, "")
@@ -1244,12 +1329,12 @@ def test_fetch_finds_the_query_id_where_sync_does(tmp_path, monkeypatch, capsys)
     assert main(argv) == cli.EXIT_CONFIG
     assert "No Flex query ID" in capsys.readouterr().err and asked == []
 
-    settings.update(Home.at(tmp_path), query_id="1591754")
+    settings.update(Home.at(tmp_path), query_id="7000001")
     assert main(argv) == cli.EXIT_OK
     monkeypatch.setenv(QUERY_ID_ENV, "1600000")
     assert main(argv) == cli.EXIT_OK
     assert main([*argv[:1], "1700000", *argv[1:]]) == cli.EXIT_OK
-    assert asked == ["1591754", "1600000", "1700000"], "not settings.read's precedence"
+    assert asked == ["7000001", "1600000", "1700000"], "not settings.read's precedence"
 
 
 def test_sync_behind_another_fetch_is_busy_not_a_traceback(tmp_path, capsys, monkeypatch):
@@ -1269,7 +1354,7 @@ def test_sync_behind_another_fetch_is_busy_not_a_traceback(tmp_path, capsys, mon
     monkeypatch.setattr(jobs, "sync_journal", held)
     db = tmp_path / "j.db"
 
-    code = main(["sync", "1591754", "--db", str(db), "--archive", str(tmp_path / "raw")])
+    code = main(["sync", "7000001", "--db", str(db), "--archive", str(tmp_path / "raw")])
 
     err = capsys.readouterr().err
     assert code == cli.EXIT_THROTTLED
@@ -1300,7 +1385,7 @@ def test_sync_waits_for_the_real_fetch_lock_as_long_as_it_is_told(
     archive = tmp_path / "raw"
     started = time.monotonic()
     with locks.locked(archive / FETCH_LOCK):
-        code = main(["sync", "1591754", "--db", str(tmp_path / "j.db"),
+        code = main(["sync", "7000001", "--db", str(tmp_path / "j.db"),
                      "--archive", str(archive)])
     assert code == cli.EXIT_THROTTLED
     assert "Busy" in capsys.readouterr().err
@@ -1372,7 +1457,7 @@ def test_a_hand_sync_that_stopped_is_in_the_ledger_and_says_try_later(
 
     monkeypatch.setattr(sync, "fetch", stopped)
     db = tmp_path / "j.db"
-    code = main(["sync", "1591754", "--db", str(db), "--archive", str(tmp_path / "raw")])
+    code = main(["sync", "7000001", "--db", str(db), "--archive", str(tmp_path / "raw")])
     assert code == cli.EXIT_THROTTLED
     assert "Traceback" not in capsys.readouterr().err
     assert [job for job, _ in _runs(db)] == ["sync"]
@@ -1400,7 +1485,7 @@ def test_a_migration_lock_timeout_is_an_error_not_busy(tmp_path, capsys, monkeyp
 
     journal = tmp_path / "j.db"             # new, so the migration takes its lock
     with _held_elsewhere(monkeypatch, dbmod, Path(f"{journal}.migrate.lock")):
-        code = main(["sync", "1591754", "--db", str(journal),
+        code = main(["sync", "7000001", "--db", str(journal),
                      "--archive", str(tmp_path / "raw")])
     err = capsys.readouterr().err
     assert code == cli.EXIT_LOCKED, err
@@ -1428,7 +1513,7 @@ def test_the_default_paths_follow_a_home_set_after_import(tmp_path, monkeypatch)
     every command's default database with the settings."""
 
     monkeypatch.setenv(HOME_ENV, str(tmp_path))
-    args = cli.build_parser().parse_args(["sync", "1591754"])
+    args = cli.build_parser().parse_args(["sync", "7000001"])
     assert (args.db, args.archive) == (tmp_path / "journal.db", tmp_path / "raw")
     assert default_home().settings == tmp_path / ".optjournal.json"
 
@@ -1454,7 +1539,7 @@ def test_a_bug_that_raises_valueerror_keeps_its_traceback_and_exits_1(tmp_path):
 @pytest.mark.parametrize("command", ["fetch", "sync", "confirms"])
 def test_the_three_fetching_commands_take_one_period_override(command):
     args = cli.build_parser().parse_args(
-        [command, "1591754", "--from", "20260105", "--to", "20260109", "--force"])
+        [command, "7000001", "--from", "20260105", "--to", "20260109", "--force"])
     assert (args.from_date, args.to_date, args.force) == ("20260105", "20260109", True)
 
 
@@ -1482,7 +1567,7 @@ def test_a_period_ibkr_would_refuse_is_a_config_exit_that_names_it(
 
     monkeypatch.setattr(flex, "read_token", spent)
     monkeypatch.setattr(flex, "_download", spent)
-    code = main([command, "1591754", *period, "--archive", str(tmp_path / "raw"),
+    code = main([command, "7000001", *period, "--archive", str(tmp_path / "raw"),
                  *(["--db", str(tmp_path / "j.db")] if command == "sync" else [])])
     err = capsys.readouterr().err.strip()
     assert code == cli.EXIT_CONFIG, err
@@ -1502,14 +1587,14 @@ def test_a_sync_inside_the_cooldown_is_skipped_with_the_command_lines_remedy(
     from optjournal.flex import FetchCooldown
 
     def cooled(**_kwargs):
-        raise FetchCooldown("1591754", datetime(2026, 10, 22, 18, tzinfo=UTC), 900)
+        raise FetchCooldown("7000001", datetime(2026, 10, 22, 18, tzinfo=UTC), 900)
 
     monkeypatch.setattr(jobs, "sync_journal", cooled)
-    ran = ["sync", "1591754", "--db", str(tmp_path / "j.db"), "--archive", str(tmp_path / "raw")]
+    ran = ["sync", "7000001", "--db", str(tmp_path / "j.db"), "--archive", str(tmp_path / "raw")]
     code = main(ran)
     assert code == cli.EXIT_THROTTLED
     assert capsys.readouterr().err.strip() == (
-        "Skipped: query 1591754 was fetched at 2026-10-22T18:00:00+00:00; retry in 900s"
+        "Skipped: query 7000001 was fetched at 2026-10-22T18:00:00+00:00; retry in 900s"
         f" or run `optjournal {shlex.join([*ran, '--force'])}`")
 
 
@@ -1575,7 +1660,7 @@ def test_the_command_line_words_a_token_stop_in_its_own_terms(tmp_path, capsys,
                         lambda service, account: "a-good-token")
     monkeypatch.setattr(flex, "read_token", keychain.read_token)
     ibkr.answer = lambda _stage, _query: flex_error("1012", "Token has expired.")
-    code = main(["sync", "1591754", "--db", str(tmp_path / "j.db"),
+    code = main(["sync", "7000001", "--db", str(tmp_path / "j.db"),
                  "--archive", str(tmp_path / "raw")])
     err = capsys.readouterr().err
     assert (code, err) == (cli.EXIT_CONFIG, (
@@ -1596,7 +1681,7 @@ def test_a_mistyped_period_on_sync_is_recorded_as_asking_nothing(tmp_path, capsy
 
     db = tmp_path / "j.db"
     for _ in range(5):
-        assert main(["sync", "1591754", "--from", "20260105", "--db", str(db),
+        assert main(["sync", "7000001", "--from", "20260105", "--db", str(db),
                      "--archive", str(tmp_path / "raw")]) == cli.EXIT_CONFIG
     capsys.readouterr()
     conn = connect_migrated(db)
@@ -1677,7 +1762,7 @@ def test_setup_refuses_a_token_that_cannot_be_one(
     wrote = _fake_keyring(monkeypatch)
     monkeypatch.setenv("OPTJOURNAL_HOME", str(tmp_path))
     monkeypatch.setattr("sys.stdin", io.StringIO(f"{token}\n"))
-    code = main(["setup", "--query-id", "1591754", "--token-stdin", "--no-verify"])
+    code = main(["setup", "--query-id", "7000001", "--token-stdin", "--no-verify"])
     err = capsys.readouterr().err
     assert code == cli.EXIT_CONFIG, err
     # The settings page's words too (`test_the_token_endpoint_refuses_a_request_...`),

@@ -7,19 +7,19 @@ import {
   MIN_POINTS, bandEdges, barsPerMs, deltaDomain, deltaSegments, frameAt,
   nextStop, reachedEvents, plotGeometry, sessionBreaks, strikeSpan,
 } from './replay.js';
-import {actLabel, clock, esc, etDay, infoTip, money, num, openedDay, rightClass, sideHue, signedMoney,
-  stamp, strike} from './format.js';
+import {actLabel, clock, esc, etDay, infoTip, money, num, openedDay, plural, rightClass, sideHue,
+  signedMoney, stamp, strike} from './format.js';
 import {amountOf, jobDoes, moneyOf, signedMo} from './state.js';
 
-/* The panels the last draw mounted. Each owns its playback loop, where the loop
-   stands and the elements it moves, found inside its own root, so a redraw hands
-   a playing loop to the panel drawn for the same replay. Everything else on this
-   page redraws wholesale on interaction, which is right for a click and wrong for
-   a continuous drag. */
-let bound=[];
-/* What each panel just drawn plots, by its replay's key: written with its markup,
-   read when the draw mounts it. */
-const drawn=new Map();
+/* The panel the last draw mounted, or null: one replay is open at a time (`R`).
+   It owns its playback loop, where the loop stands and the elements it moves,
+   found inside its own root, so a redraw hands a playing loop to the panel drawn
+   for the same replay. Everything else on this page redraws wholesale on
+   interaction, which is right for a click and wrong for a continuous drag. */
+let panel=null;
+/* What the panel just drawn plots: written with its markup, read when the draw
+   mounts it. */
+let drawn=null;
 
 /* Wall-clock a whole replay takes at 1x, whatever its length -- the constant the
    speed control is a multiplier OF. What a reader asks for is "watch this trade",
@@ -40,7 +40,7 @@ function replayChart(rp){
   if(pts.length<MIN_POINTS) return `<div class="empty" data-empty>${rp.bars==='no'
     ?`No price bars stored for ${of} yet`
     :pts.length
-    ?`Only ${pts.length} ${esc(rp.bars)} bar${pts.length===1?'':'s'} stored for ${of} in this trade's window, too few to draw`
+    ?`Only ${plural(pts.length,`${esc(rp.bars)} bar`)} stored for ${of} in this trade's window, too few to draw`
     :`No price bars stored for ${of} in this trade's window yet`}. The ${esc(jobDoes('prices','collects them'))}.</div>`;
   const sks=rp.strikes;
   const W=920,H=280,L=52,R=46,T=22,B=30, iw=W-L-R, ih=H-T-B;
@@ -124,7 +124,7 @@ function replayChart(rp){
   const frame={points:pts,marks:mks,xs:geo.xs,intraday:rp.intraday,dp:dp,
     currency:rp.currency,costUnknown:rp.cost_unknown,
     events:rp.events};
-  drawn.set(rp.key,frame);
+  drawn=frame;
   const opening=frameAt(frame,pts.length-1);
   /* The legend states the encoding rather than making the reader infer it: a
      dashed line means two different things on this chart (a long strike, and the
@@ -205,8 +205,6 @@ function eventFacts(e){
 
    Each card seeks to its own event, which makes the strip a table of contents
    for the trade: click "Short put close" to jump the chart to the buyback. */
-/* What an event did (`strategies.Kind`), as the badge's class. */
-const EVENT_KIND={open:'open',close:'close',roll:'roll'};
 function replayEvents(rp){
   const evs=rp.events;
   if(!evs.length) return '';
@@ -219,7 +217,7 @@ function replayEvents(rp){
       .join('<span class="dim2"> · </span>');
     return `<div class="evc" data-rts="${e.ts}" data-rseek="${e.bar}" role="button" tabindex="0"
       title="jump the replay here"><div class="evh"><span class="evk mono caps ${
-      EVENT_KIND[e.kind]}">${esc(e.kind)}</span><span class="evt">${
+      esc(e.kind)}">${esc(e.kind)}</span><span class="evt">${
       esc(e.label)}</span><span class="cap mono">${esc(etStamp(e.ts))}</span></div>
       <div class="evl mono">${legs}</div><div class="cap evm">${bits}</div></div>`;
   }).join('')}</div>`;
@@ -285,7 +283,7 @@ function replayReadout(fr,{intraday,dp,currency,costUnknown}){
    page per scrub tick would rebuild every card to move one rect. Null for a panel
    with no chart to drive. */
 function mount(root){
-  const frame=drawn.get(root.dataset.rpanel), at=sel=>root.querySelector(sel);
+  const frame=drawn, at=sel=>root.querySelector(sel);
   const scrub=at('#rscrub'), speed=at('#rspeed'), play=at('[data-rplay]'), host=at('#rfocus');
   if(!frame||!scrub) return null;
   /* rAF rather than an interval, so the marker glides between data points
@@ -446,15 +444,14 @@ function mount(root){
     dismiss};
 }
 
-/* What a panel's controls do, on the panel the control sits in, for the tabs that
-   draw one (Trades, Holdings) to run through the shell's listeners. A `press`,
-   because the event cards are role=button and Enter and Space have to work. */
-const panelOf=el=>bound.find(p=>p.root===el.closest('[data-rpanel]'));
+/* What the panel's controls do, for the tabs that draw one (Trades, Holdings) to
+   run through the shell's listeners. A `press`, because the event cards are
+   role=button and Enter and Space have to work. */
 export const REPLAY_ACTIONS={
-  click:{'data-rplay':el=>panelOf(el)?.toggle(),'#rfx':el=>panelOf(el)?.dismiss()},
-  press:{'data-rseek':el=>panelOf(el)?.jump(el)},
-  input:{'#rscrub':el=>panelOf(el)?.scrubbed()},
-  change:{'#rspeed':el=>panelOf(el)?.respeed()},
+  click:{'data-rplay':()=>panel?.toggle(),'#rfx':()=>panel?.dismiss()},
+  press:{'data-rseek':el=>panel?.jump(el)},
+  input:{'#rscrub':()=>panel?.scrubbed()},
+  change:{'#rspeed':()=>panel?.respeed()},
 };
 
 /* The open replay's key, IN the hash (`#replay=`): which chart is open is
@@ -478,18 +475,19 @@ export function toggleReplay(el,ev,ctx){
   ctx.draw();
 }
 
-/* Mounts every panel the draw just wrote, after it writes them: a panel is an
-   instance owning its timer, which its controls drive. The panel this one
-   replaces, the same replay redrawn under it, hands over where it stood (`held`):
-   a loop carries on from where it stood, not from the bar the scrubber held (which
+/* Mounts the panel the draw just wrote, after it writes it: a panel is an
+   instance owning its timer, which its controls drive. The panel it replaces, when
+   the same replay is redrawn under it, hands over where it stood (`held`): a loop
+   carries on from where it stood, not from the bar the scrubber held (which
    `restoreInputs` put back, and which can be half a bar ahead), and a card stays
-   up; every other loop stops with the panel it drove. */
+   up; any other loop stops with the panel it drove. */
 export function bindReplayControls(){
-  const held=new Map(bound.map(p=>[p.key,p.held()]).filter(([,h])=>h));
-  bound.forEach(p=>p.stop());
-  bound=[...document.querySelectorAll('[data-rpanel]')].map(mount).filter(Boolean);
-  drawn.clear();
-  bound.forEach(p=>{if(held.has(p.key)) p.carry(held.get(p.key));});
+  const key=panel?.key, held=panel?.held();
+  panel?.stop();
+  const root=document.querySelector('[data-rpanel]');
+  panel=root&&mount(root);
+  drawn=null;
+  if(held&&panel?.key===key) panel.carry(held);
 }
 
 export function replayPanel(rp,label,valueHtml){

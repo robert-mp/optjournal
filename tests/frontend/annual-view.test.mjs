@@ -13,8 +13,8 @@ const stats = (month, commissions = 1) => ({ month, total_trades: 3, orders: 2, 
   wins: 1, losses: 0, win_rate: 100, net_pnl: mo(10), avg_win: mo(10), avg_loss: null,
   commissions: mo(commissions), green_days: 1, red_days: 0 });
 
-const show = (says = null) => {
-  S.state = { annual: [stats("2025"), stats("2026")], annual_total: { ...stats("ALL"), same_session: says },
+const show = () => {
+  S.state = { annual: [stats("2025"), stats("2026")], annual_total: { ...stats("ALL"), same_session: null },
     monthly: [stats("2025-12"), stats("2026-01")], fx: { base: "EUR", quotes: [] },
     close_rule: "A close is what the server says one is." };
   return render(annual());

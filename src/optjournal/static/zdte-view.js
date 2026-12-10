@@ -97,7 +97,7 @@ export function odte(){
       placeholder="Enter sold ${side} level" value="${esc(zread(side))}">
     <div class="zreads">${padReads(zs).map(([k,v])=>`<div class="zread"><div
       class="zk caps">${k}</div><div class="zv fig">${v}</div></div>`).join('')}</div>
-    ${zs&&zs.side!==(side==='call'?'above':'below')
+    ${zs&&zs.side!=='at'&&zs.side!==(side==='call'?'above':'below')
       /* Said out loud rather than refused. A call typed below the level is either
          a typo or a deliberate in-the-money short, and the figures above are true
          about it either way -- what the pad must not do is imply it is an

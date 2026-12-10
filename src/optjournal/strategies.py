@@ -448,10 +448,6 @@ def event_data(event: Event) -> EventData:
     }
 
 
-def _status(card: Card) -> LifecycleStatus:
-    return "closed" if card.is_decided else "open"
-
-
 def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
                    today: date) -> LifecycleData:
     """One Trades card (`strategies.Card`), with the cards it may be linked with
@@ -460,7 +456,7 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
     return {
         "underlying": opening.underlying,
         "label": opening.shape,
-        "status": _status(card),
+        "status": "closed" if card.is_decided else "open",
         "opened_at": card.opened_at,
         "closed_at": card.closed_at,
         "holding_days": days_held(card.opened_at,

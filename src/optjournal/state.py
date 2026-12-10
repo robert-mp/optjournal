@@ -256,13 +256,11 @@ def build_state(
         view_cards = position_groups(view.campaigns, view_orders,
                                      marks=position_marks(conn, view_category),
                                      in_scope=scope.keeps)
-        # The write-ups the cards show, and what each card may be linked with,
-        # by the rules a link is refused by, per category, as a link joins two
-        # cards of one.
+        # The write-ups the cards show, and what each card the lifecycles draw may
+        # be linked with, by the rules a link is refused by: within the viewed
+        # category, as a link joins two cards of one.
         shown = cards.shown(conn, books)
         candidates = cards.link_candidates(conn, view.campaigns, shown.entries)
-        if view is not home:
-            candidates |= cards.link_candidates(conn, home.campaigns, shown.entries)
         # Holdings groups its rows under the home category's cards whatever the
         # trade type: the Trades tab's own when it draws them unscoped.
         home_cards = view_cards if view is home and scope is EVERYTHING else position_groups(

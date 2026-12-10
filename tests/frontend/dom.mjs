@@ -9,7 +9,27 @@
  * With no `actions` it runs what the page registered on the document instead
  * (`addEventListener`), so the whole shell can boot over it (shell.mjs).
  */
+import { readFileSync } from "node:fs";
+
 import { dispatch, pressKey } from "../../src/optjournal/static/state.js";
+
+const SHEET = readFileSync(new URL("../../src/optjournal/static/app.css", import.meta.url), "utf8")
+  .replace(/\/\*[\s\S]*?\*\//g, "");
+
+/* What app.css declares for one selector, by property, over every rule whose
+   selector list names it (inside a query too), a later one winning: what the
+   selector is painted with, however the source spells it. */
+export function declared(selector) {
+  const out = {};
+  for (const [, selectors, body] of SHEET.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (!selectors.split(",").some((one) => one.trim() === selector)) continue;
+    for (const decl of body.split(";")) {
+      const at = decl.indexOf(":");
+      if (at > 0) out[decl.slice(0, at).trim()] = decl.slice(at + 1).trim();
+    }
+  }
+  return out;
+}
 
 const VOID = new Set(["area", "br", "col", "hr", "img", "input", "link", "meta", "source", "wbr"]);
 const TAG = /<!--[\s\S]*?-->|<\/([\w-]+)\s*>|<([\w-]+)((?:\s+[^\s=>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?)*)\s*(\/?)>|([^<]+)/g;

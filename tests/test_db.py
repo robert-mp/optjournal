@@ -999,7 +999,8 @@ def test_runs_written_before_the_cause_column_read_as_they_did(tmp_path):
     once, so a busy run is still no attempt, an old token failure still asks the
     reader for the right fix, and IBKR's refusal of a first sync still sends them
     to Settings. Run twice to show it settles, and that a row the code wrote
-    after the column existed is left alone."""
+    after the column existed is left alone: its cause, or its lack of one, whatever
+    its detail says."""
     from optjournal.collection import READER_FIXES
 
     path = tmp_path / "j.db"
@@ -1023,16 +1024,18 @@ def test_runs_written_before_the_cause_column_read_as_they_did(tmp_path):
     conn.commit()
 
     migrate(as_released(conn))
-    conn.execute(
+    conn.executemany(
         "INSERT INTO job_runs (job, started_at, status, detail, cause)"
-        " VALUES ('sync', '2026-10-02T12:00:00+00:00', 'failed',"
-        " 'FlexError: Flex API Error 1020: locked out', 'throttled')")
+        " VALUES ('sync', '2026-10-02T12:00:00+00:00', 'failed', ?, ?)",
+        [("FlexError: Flex API Error 1020: locked out", "throttled"),
+         # A bug's exception, which the refusal's old marker would match.
+         ("ValueError: a reply quoting Flex API Error 1019 in no shape known", None)])
     conn.commit()
     migrate(as_released(conn))
 
     causes = [r[0] for r in conn.execute("SELECT cause FROM job_runs ORDER BY id")]
     assert causes == ["busy", "token_missing", "token_unreadable", "token_rejected",
-                      "transient", "refused", None, None, "throttled"]
+                      "transient", "refused", None, None, "throttled", None]
     advice = READER_FIXES.get(causes[3])
     assert advice and "Settings" in advice and "stored" not in advice, advice
     conn.close()

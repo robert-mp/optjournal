@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, TypedDict
 
@@ -123,13 +123,13 @@ def _close_of(fill: Fill) -> tuple[Any, ...] | None:
 @dataclass(slots=True)
 class DayPnl:
     day: str
-    trades: int = 0
+    trades: int
     #: Realised P&L IBKR booked on the day's fills. It is an estimate while it
     #: holds a close the journal priced from the fills.
-    realized: Money = Money.restated(0.0)
+    realized: Money
     #: What the period's fills booked from its first day through this one: the
     #: equity curve's point.
-    cumulative: Money = Money.restated(0.0)
+    cumulative: Money
 
     @property
     def is_green(self) -> bool:
@@ -361,32 +361,15 @@ def month_stats(
     stats.net_liq_base, stats.net_liq_date = _net_liq_for(conn, period)
     # Running and monthly totals add each day's ledger, which a `Charge` can and
     # a gated `Money` cannot, so each is charged from the fills it sums.
-    running, months = _Tally(), dict[str, _Tally]()
+    running, months = Charge(), dict[str, Charge]()
     for day, rows in sorted(ledger.items()):
-        running = running.plus(rows)
-        months[day[:7]] = months.get(day[:7], _Tally()).plus(rows)
+        billed = Charge.of((m.base, m.native, m.currency) for m in rows if m is not None)
+        running += billed
+        months[day[:7]] = months.get(day[:7], Charge()) + billed
         stats.days.append(DayPnl(day=day, trades=len(rows), realized=Money.charged(rows),
                                  cumulative=running.money))
-    stats.months = {month: tally.money for month, tally in months.items()}
+    stats.months = {month: charge.money for month, charge in months.items()}
     return stats
-
-
-@dataclass(frozen=True, slots=True)
-class _Tally:
-    """Fills' figures added up as they arrive, to the figure `Money.charged` gives
-    over all of them."""
-
-    charge: Charge = field(default_factory=Charge)
-    estimated: bool = False
-
-    def plus(self, rows: list[Money | None]) -> _Tally:
-        held = [row for row in rows if row is not None]
-        return _Tally(self.charge + Charge.of((m.base, m.native, m.currency) for m in held),
-                      self.estimated or any(m.estimated for m in held))
-
-    @property
-    def money(self) -> Money:
-        return replace(self.charge.money, estimated=self.estimated)
 
 
 class StrategyRank(TypedDict):

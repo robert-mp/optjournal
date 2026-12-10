@@ -93,6 +93,7 @@ from optjournal.clock import MARKET_TZ, et_day, midnight, stamp, today, week_sta
 from optjournal.db import open_journal, upsert, write
 from optjournal.feeds import Feeds
 from optjournal.net import FetchError, Malformed, RateLimited, nasdaq_code
+from optjournal.outcome import plural
 
 #: The values stored in `market_events.source`: the calendar, and the listing
 #: ahead of it.
@@ -853,10 +854,9 @@ class Refreshed:
         week = self.said or f"{self.stored} stored"
         if isinstance(self.ahead, FetchError):
             return f"{week}; ahead failed: {self.ahead}"
-        days = "day" if self.ahead.days == 1 else "days"
         shift, clock, measured = self.ahead.placing
         return (f"{week}; {self.ahead.stored} ahead from {NASDAQ} over "
-                f"{self.ahead.days} {days}, date shift {shift:+d}, clock UTC{clock:+d}"
+                f"{plural(self.ahead.days, 'day')}, date shift {shift:+d}, clock UTC{clock:+d}"
                 + (f" as measured on {measured}" if measured else ""))
 
 

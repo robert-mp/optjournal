@@ -160,6 +160,16 @@ test("typing a reading masks it, redraws, and puts the caret back less the mask"
   assert.equal(Z.zvix, "18.250", "a VIX is not grouped in thousands");
 });
 
+test("a pad warns of an in-the-money level only for one on the money's side of the close", () => {
+  const warned = [];
+  for (const [zcall, zput] of [["7800", "7600"], ["7600", "7800"], ["7700", "7700"]]) {
+    show(context(), { zspx: "7700", zcall, zput });
+    warned.push($$(".zwarn").map((w) => w.textContent.replace(/\s+/g, " ")));
+  }
+  assert.deepEqual(warned, [[], ["That level is below the current level, so this is an in-the-money call.",
+    "That level is above the current level, so this is an in-the-money put."], []]);
+});
+
 test("a reading field is bound to its state, so the render's value stands", () => {
   show(context());
   for (const field of $$("input[data-zread]")) {

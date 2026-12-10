@@ -97,7 +97,7 @@ from optjournal.stored import (
     positions_data,
     provisional,
 )
-from optjournal.sync import SyncResult, fold_unread
+from optjournal.sync import SyncResult, fold_unread, left_unread
 from optjournal.updates import UpdateFailed, fast_forward
 
 EXIT_OK = 0
@@ -141,7 +141,7 @@ restart.
 
 def _emit(data: Any, text: str, as_json: bool) -> None:
     if as_json:
-        print(json.dumps(data, indent=2, default=str, sort_keys=True))
+        print(json.dumps(data, indent=2, sort_keys=True))
     else:
         print(text)
 
@@ -313,16 +313,18 @@ def cmd_ingest(args) -> int:
     return EXIT_ERROR if unreadable else EXIT_OK
 
 
-def _again(args, command: str | None = None) -> str:
+def _again(args, command: str | None = None, *, leaving: str | None = None) -> str:
     """`command`, by default the one `args` ran, as advice names it: with each
-    `--db`, `--archive` and `--days` it takes that this run gave a value other
-    than its default, so the run advised reads the journal and the days this one
-    read."""
+    `--db`, `--archive`, `--days`, `--month` and `--assets` it takes that this run
+    gave a value other than its default, so the run advised reads the journal, the
+    days and the scope this one read. All but `leaving`, which the advice sets."""
     command = command or args.cmd
     defaults = vars(build_parser().parse_args([command]))
-    given = [token for name in ("db", "archive", "days") if name in defaults
-             and (value := getattr(args, name, None)) not in (None, defaults[name])
-             for token in (f"--{name}", str(value))]
+    given: list[str] = []
+    for name in ("db", "archive", "days", "month", "assets"):
+        value = getattr(args, name, None)
+        if name in defaults and name != leaving and value not in (None, defaults[name]):
+            given += [f"--{name}", ",".join(value) if isinstance(value, tuple) else str(value)]
     return shlex.join(["optjournal", command, *given])
 
 
@@ -360,7 +362,8 @@ def cmd_history(args) -> int:
                                    ([args.assets] if args.assets else ibkr.POSITION_CATEGORIES)],
                             today=clock.today())
         remedy = _remedy(conn, args)
-    _emit(data, render_history(data, remedy=remedy, again=_again(args)), args.json)
+    _emit(data, render_history(data, remedy=remedy, again=_again(args, leaving="assets")),
+          args.json)
     return EXIT_OK if data["closed"] or data["open"] else EXIT_NO_DATA
 
 
@@ -390,7 +393,7 @@ def cmd_friction(args) -> int:
         report = build_costs(conn, scope=scope, period=args.month)
         remedy = _remedy(conn, args)
     data = broker_costs_data(report)
-    _emit(data, render_friction(data, remedy=remedy), args.json)
+    _emit(data, render_friction(data, remedy=remedy, again=_again(args)), args.json)
     return EXIT_NO_DATA if report.is_empty else EXIT_OK
 
 
@@ -429,7 +432,7 @@ def cmd_watch(args) -> int:
     fields = watchlist.fields(typed)
     if fields and not adding:
         print("\nNothing to write to: name the symbol as well, e.g."
-              " `optjournal watch NVDA --earnings 2026-08-27`.", file=sys.stderr)
+              f" `{_again(args)} NVDA --earnings 2026-08-27`.", file=sys.stderr)
         return EXIT_CONFIG
     # A unit only to write: a bare `watch` reads, and waits on no writer.
     with write(args.db) if adding or removing else read(args.db) as conn:
@@ -438,7 +441,8 @@ def cmd_watch(args) -> int:
         for symbol in removing:
             watchlist.remove(conn, symbol)
         rows = watchlist.watchlist_data(conn, Books(conn)[ibkr.OPT].campaigns)
-    _emit(rows, render_watchlist(rows, watchlist.rules_data()), args.json)
+    _emit(rows, render_watchlist(rows, watchlist.rules_data(), watch=_again(args),
+                                 bars=_again(args, "bars")), args.json)
     return EXIT_OK
 
 
@@ -528,7 +532,7 @@ def cmd_serve(args) -> int:
             archive_dir=archive_dir,
             query_id=query_id,
             port=args.port,
-            scheduler=bool(args.scheduler),
+            scheduler=args.scheduler,
         )
     except BindFailed as exc:
         print(f"\n{exc}", file=sys.stderr)
@@ -689,14 +693,17 @@ def cmd_setup(args) -> int:
         return EXIT_OK
     print("\nCollecting from IBKR (one request)...")
     ctx = Context(home, query_id=query_id, interactive=True, token=token or stored_token)
+    unread = False
     for job in in_order(job_for(role) for role in FIRST_COLLECTION):
         outcome = run_job(job, ctx=ctx)
-        if (job.role is Role.SYNC and outcome.cause not in (None, Cause.COOLDOWN)
-                and outcome.stop is not None):
-            raise outcome.stop
+        if job.role is Role.SYNC:
+            if outcome.cause not in (None, Cause.COOLDOWN) and outcome.stop is not None:
+                raise outcome.stop
+            unread = outcome.value is not None and fold_unread(outcome.value["folded"])
         print(f"  {job.label}: {outcome.status}, {outcome.detail}")
     print("\nNext:  `optjournal serve`")
-    return EXIT_OK
+    # As `optjournal sync` exits for the archive its fold met.
+    return EXIT_ERROR if unread else EXIT_OK
 
 
 def cmd_confirms(args) -> int:
@@ -958,7 +965,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-verify", dest="verify", action="store_false",
                    help="skip the first collection, whose sync spends one IBKR "
                         "request against the lockout budget")
-    p.set_defaults(func=cmd_setup, verify=True)
+    p.set_defaults(func=cmd_setup)
 
     p = sub.add_parser("sync", parents=[common, archive, database, query, window],
                        help="fetch, ingest and report new activity")
@@ -1038,6 +1045,10 @@ def _worded(cause: Cause, exc: Exception, argv: list[str]) -> tuple[int, str]:
         code = EXIT_ERROR if exc.kind in ("newer", "older") else EXIT_CONFIG
         return code, f"Refused: {exc}"
     code, says = _STOPS[cause]
+    if code == EXIT_THROTTLED and left_unread(exc):
+        # A file the fold could not read is not a "try later": as `optjournal
+        # ingest` of the archive does, the sync fails on it.
+        code = EXIT_ERROR
     return code, says.format(name=type(exc).__name__, exc=exc,
                              forced=shlex.join([*argv, "--force"]))
 

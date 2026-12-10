@@ -43,10 +43,10 @@ def test_serve_falls_back_to_the_query_id_in_the_environment(monkeypatch):
     found and named as its source."""
     from optjournal import settings
 
-    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "1591754")
+    monkeypatch.setenv("OPTJOURNAL_QUERY_ID", "7000001")
     kw = _serve_kwargs(monkeypatch, ["serve"])
     served = settings.read(Home(kw["db_path"], kw["archive_dir"]), query_id=kw["query_id"])
-    assert served.query_id == settings.Resolved("1591754", settings.Source.ENVIRONMENT)
+    assert served.query_id == settings.Resolved("7000001", settings.Source.ENVIRONMENT)
 
 
 def test_an_explicit_query_id_beats_the_environment(monkeypatch):

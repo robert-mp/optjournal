@@ -29,6 +29,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_web import _stopped, _stopping_server
 
 from optjournal import cli, config, envelope, net, updates
 from optjournal.config import ROOT, Home, Refused
@@ -1201,29 +1202,6 @@ def test_the_launcher_refuses_a_port_another_program_holds(tmp_path, monkeypatch
     assert "another program" in capsys.readouterr().out
 
 
-@contextmanager
-def _stopping_server(tmp_path, why: str):
-    """The real server, held stopping for `why` ("signal" or "restart")."""
-    from functools import partial
-
-    from optjournal import web
-
-    stopping = web.Stopping()
-    if why == "signal":
-        stopping.signals.append(15)
-    else:
-        stopping.restart()
-    cfg = web.WebConfig(Home(tmp_path / "j.db", tmp_path), query_id=None, stopping=stopping)
-    httpd = web._Server((web.HOST, 0), partial(web._Handler, cfg))
-    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05},
-                     daemon=True).start()
-    try:
-        yield httpd
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-
-
 @pytest.mark.parametrize("why", ["signal", "restart"])
 def test_a_start_file_opened_while_optjournal_stops_waits_for_it_and_starts_it(
         tmp_path, monkeypatch, capsys, why):
@@ -1234,8 +1212,8 @@ def test_a_start_file_opened_while_optjournal_stops_waits_for_it_and_starts_it(
     running, or starting one that cannot listen. A server stopping to restart is
     started again by its own launcher, so a Start file opened then opens its page,
     as it does any running optjournal's."""
-    with _stopping_server(tmp_path, why) as httpd:
-        launcher, opened = _run_launcher(monkeypatch, tmp_path, httpd.socket.getsockname()[1])
+    with _stopping_server(tmp_path, _stopped(why)) as (_, httpd):
+        launcher, opened = _run_launcher(monkeypatch, tmp_path, httpd.server_port)
         log = _fake_uv_for_launcher(tmp_path, [0])
         monkeypatch.setenv("UV", str(tmp_path / _UV))
         serve, held = launcher._serve, []
@@ -1264,8 +1242,8 @@ def test_a_program_that_takes_the_port_as_the_stop_ends_is_not_started_over(
     """The port a stopping optjournal lets go of can be taken by another program
     before the Start file starts, so it asks what is on the port again, rather
     than starting optjournal into a port it cannot bind."""
-    with _stopping_server(tmp_path, "signal") as httpd, ExitStack() as taken:
-        port = httpd.socket.getsockname()[1]
+    with _stopping_server(tmp_path, _stopped("signal")) as (_, httpd), ExitStack() as taken:
+        port = httpd.server_port
         launcher, opened = _run_launcher(monkeypatch, tmp_path, port)
         log = _fake_uv_for_launcher(tmp_path, [0])
         monkeypatch.setenv("UV", str(tmp_path / _UV))
@@ -1293,8 +1271,8 @@ def test_ctrl_c_while_a_start_file_waits_for_a_stop_ends_it_quietly(tmp_path, mo
     import _thread
     import signal
 
-    with _stopping_server(tmp_path, "signal") as httpd:
-        launcher, _ = _run_launcher(monkeypatch, tmp_path, httpd.socket.getsockname()[1])
+    with _stopping_server(tmp_path, _stopped("signal")) as (_, httpd):
+        launcher, _ = _run_launcher(monkeypatch, tmp_path, httpd.server_port)
         log = _fake_uv_for_launcher(tmp_path, [0])
         monkeypatch.setenv("UV", str(tmp_path / _UV))
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
