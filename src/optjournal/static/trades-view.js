@@ -40,9 +40,14 @@ export const T={
 const NO_PRICE='no price yet';
 const NO_PRICE_WHY='The newest statement has no price for a contract this position '
   +'holds, usually because it opened after that statement. The next one prices it.';
-const RETURN_WHY='On a closed position, the realised P&L as a share of the net credit '
-  +'it took in (or the net debit it paid): the opening plus what each roll netted. '
-  +'Blank where the opening is not on record, or the rolls left no credit.';
+const RETURN_WHY='The P&L as a share of the net credit the position took in (or the '
+  +'net debit it paid): the opening plus what each roll netted. On a closed position, '
+  +'what it realised. On an open one, so far: what its rolls and closes realised plus '
+  +'the newest statement\'s mark on what it still holds. Blank where the opening is '
+  +'not on record, the rolls left no credit, or an open position has no mark yet.';
+/* An open position's return, which moves until it closes. */
+const SO_FAR_WHY=day=>`So far: realised plus the mark on what is still held, as the `
+  +`statement of ${shortDay(day)} priced it. It moves until the position closes.`;
 /* The Trades list's three views, [T.tshow, label]. */
 const TSHOW=[['all','All'],['open','Open'],['closed','Closed']];
 function tradeDates(lc){
@@ -114,8 +119,9 @@ export function trades(){
       <td>${esc(tradeDates(lc))}</td>
       <td class="n">${esc(heldFor(lc))}</td>
       <td class="n">${estMark(lc.pnl_estimated)}<span class="${real.cls}">${real.text}</span></td>
-      <td class="n">${lc.return_pct==null?'':`${estMark(lc.pnl_estimated)}<span class="${
-        ret.cls}">${ret.text}</span>`}</td>
+      <td class="n"${openLc&&lc.return_pct!=null?` title="${esc(SO_FAR_WHY(lc.marked_on))}"`:''}>${
+        lc.return_pct==null?'':`${estMark(lc.pnl_estimated)}<span class="${ret.cls}">${
+        ret.text}</span>${openLc?' <span class="dim2">so far</span>':''}`}</td>
       <td class="n ${un.cls}"${openLc&&!uz?` title="${esc(NO_PRICE_WHY)}"`:''}>${
         !openLc?'':uz?un.text:`— <span class="dim2">${NO_PRICE}</span>`}</td>
     </tr>${open?`<tr class="ldrawer"><td colspan="${cols}">${tradeCard(lc)}</td></tr>`:''}`;

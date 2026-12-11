@@ -829,6 +829,40 @@ def test_a_card_through_zero_returns_on_its_own_half_of_the_fill(conn):
                               "2026-09-15 10:00:00": round(100 * 40 / 150, 2), None: None}
 
 
+def test_an_open_rolled_card_returns_what_it_made_so_far_over_its_net_credit(conn):
+    """Sold for 818, rolled for a 391 net credit (booking 425), still short the
+    new put, which the statement of 9 Dec marks 139 down: 286 so far over the
+    1209 of credit it took in. Read apart, the 425 booked would say the roll
+    made money the open contract has since given back. With no mark there is
+    no return."""
+    from types import SimpleNamespace
+
+    from optjournal.fills import Position
+    from optjournal.stored import orders
+    from optjournal.strategies import lifecycle_data, position_groups
+
+    _leg(conn, conid="1", order_id="1", at="2026-11-20 10:00:00", qty=-1,
+         proceeds=818.0, pnl=None, expiry="2027-01-15")
+    _leg(conn, conid="1", order_id="2", at="2026-11-27 10:00:00", qty=1,
+         proceeds=-391.0, pnl=425.0, expiry="2027-01-15")
+    _leg(conn, conid="2", order_id="2", at="2026-11-27 10:00:00", qty=-1,
+         proceeds=782.0, pnl=None, expiry="2027-01-15")
+
+    def card(marks: dict) -> dict:
+        book, placed = Books(conn)["OPT"], orders(conn, "OPT")
+        [lc] = [lifecycle_data(c, {}, today=date(2026, 12, 10))
+                for c in position_groups(book.campaigns, placed, marks=marks)]
+        return lc
+
+    mark = SimpleNamespace(report_date="2026-12-09",
+                           unrealized=Money(base=-139.0, native=-139.0, currency="USD"))
+    held = card({Position("U1", "2"): mark})
+    assert (held["status"], held["marked_on"]) == ("open", "2026-12-09")
+    assert round(held["return_pct"], 2) == round(100 * (425 - 139) / 1209, 2)
+    unmarked = card({})
+    assert (unmarked["return_pct"], unmarked["marked_on"]) == (None, None)
+
+
 def test_an_estimated_reversal_marks_only_the_position_it_closed(conn):
     """Long 2, SELL 3 in one `C;O` fill whose close the journal priced from the
     fills. The estimate is the closing half's, all of whose P&L it is, so the

@@ -200,6 +200,9 @@ class Card:
     closed_at: str | None
     #: See `_unrealized`. None on a decided card.
     unrealized: Money | None
+    #: The report date of the statement `unrealized` is marked at, the oldest of
+    #: its rows' where they differ; None whenever `unrealized` is.
+    marked_on: str | None = None
 
     @property
     def opening(self) -> Event:
@@ -258,16 +261,26 @@ class Card:
 
     @property
     def return_pct(self) -> float | None:
-        """Its realised P&L as a percentage of its premium (`premium`), on a
-        decided card only: an open one has not finished earning it.
+        """Its P&L as a percentage of its premium (`premium`). On a decided card,
+        what it realised. On an open one, what it has made so far: what its
+        closes and rolls realised plus the mark on what it still holds
+        (`unrealized`, as of `marked_on`), so a roll's booked gain is not read
+        apart from the loss on the contract it sold in its place.
 
         As charged when the P&L and the premium are both in the one currency, so
         a USD trade's return does not move with the EUR rate; IBKR's base
-        translation otherwise. None where either is not stated, or the premium
-        nets to nothing (a zero-cost spread has no base to measure against).
+        translation otherwise. None where either is not stated (an open card the
+        newest statement holds no mark for), or the premium nets to nothing (a
+        zero-cost spread has no base to measure against).
         """
-        pnl, premium = self.realized_pnl, self.premium
-        if not self.is_decided or pnl is None or premium is None:
+        premium = self.premium
+        if self.is_decided:
+            pnl = self.realized_pnl
+        elif self.unrealized is None:
+            pnl = None
+        else:
+            pnl = Money.summed([self.realized_pnl or Money.restated(0.0), self.unrealized])
+        if pnl is None or premium is None:
             return None
         if pnl.native is not None and premium.native and pnl.currency == premium.currency:
             return 100 * pnl.native / abs(premium.native)
@@ -415,7 +428,8 @@ def position_groups(
             else first.opened_at,
             closed_at=max((str(e.closed_at) for e in eps if e.closed_at),
                           default=None) if decided else None,
-            unrealized=None if decided else _unrealized(held, marks),
+            unrealized=(uz := None if decided else _unrealized(held, marks)),
+            marked_on=None if uz is None else min(marks[p].report_date for p in held),
         ))
     out.sort(key=lambda card: card.opening.first_fill_at, reverse=True)
     return out
@@ -479,6 +493,7 @@ class LifecycleData(TypedDict):
     pnl_estimated: bool
     return_pct: float | None
     unrealized: MoneyData | None
+    marked_on: str | None
     events: list[EventData]
 
 
@@ -530,9 +545,11 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         "rolls": card.rolls,
         "realized_pnl": payload_of(card.realized_pnl),
         "pnl_estimated": card.money.realized_pnl.estimated,
-        # Realised P&L over the premium put on, in percent; null while open.
+        # P&L over the net credit, in percent (`Card.return_pct`): realised on a
+        # closed card, realised plus the mark so far on an open one.
         "return_pct": card.return_pct,
         "unrealized": payload_of(card.unrealized),
+        "marked_on": card.marked_on,
         "events": [event_data(event) for event in card.events],
     }
 

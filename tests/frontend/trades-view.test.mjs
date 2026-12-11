@@ -192,6 +192,17 @@ test("a closed row shows its return on the premium, signed; an open one or one w
   assert.equal(text(cell("5")), "≈+12%", "an estimated P&L marks its return too");
 });
 
+test("an open row's return says it is so far and names the statement its mark is from", () => {
+  show([lc("1", "open", { return_pct: 45.2, marked_on: "2026-12-09", unrealized: money(-127) }),
+    lc("2", "open", { return_pct: null, marked_on: null })]);
+  const col = $$("thead th").findIndex((th) => text(th) === "Return");
+  const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
+  assert.equal(text(cell("1")), "+45% so far");
+  assert.match(cell("1").getAttribute("title"), /statement of 9 Dec/);
+  assert.equal(text(cell("2")), "");
+  assert.equal(cell("2").getAttribute("title"), null);
+});
+
 test("a row opens its card and closing it closes the replay and editors it held", () => {
   show([lc("7", "closed")], { journal: { entries: { 7: entry("7") } } });
   one("tr[data-topen]").fire("click");
