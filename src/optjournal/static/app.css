@@ -1575,6 +1575,15 @@ tr.trgrp{border:1px solid var(--line)}
   padding:var(--s3) var(--s5);background:var(--panel2);font-size:var(--t2);
   border-bottom:1px solid var(--line)}
 .grp .gh .gl{color:var(--label)}
+/* A roll's or close's figures: its own return as a tinted chip, then what it
+   booked, last so it lines up with the legs' money below. */
+.grp .gh .gfig{display:inline-flex;align-items:center;gap:var(--s4)}
+.pill.gret{font-size:var(--t0);padding:var(--s0) var(--s3);font-variant-numeric:tabular-nums}
+.pill.gret.pos{background:var(--okfill2);border-color:var(--okfill2);color:var(--ok)}
+.pill.gret.neg{background:var(--badfill2);border-color:var(--badfill2);color:var(--badlit)}
+/* An open position's return: provisional, so muted, and dotted to say the
+   tooltip explains it. The Unrealised beside it carries the sign's hue. */
+.sofar{color:var(--dim);border-bottom:1px dotted var(--line2);cursor:help}
 /* One track list for both callers. The calendar drill-down wedges a strategy
    label in after the contract (legRow's `extra`), so there is a track for it, and
    the Trades card passes none, so its figures take that track and the last one
