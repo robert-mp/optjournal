@@ -197,10 +197,9 @@ test("an open row's return says it is so far and names the statement its mark is
     lc("2", "open", { return_pct: null, marked_on: null })]);
   const col = $$("thead th").findIndex((th) => text(th) === "Return");
   const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
-  assert.equal(text(cell("1")), "+45% so far");
-  assert.match(cell("1").getAttribute("title"), /statement of 9 Dec/);
+  assert.equal(text(cell("1")), "+45%");
+  assert.match(cell("1").querySelector(".sofar").getAttribute("title"), /So far, not final.*9 Dec/);
   assert.equal(text(cell("2")), "");
-  assert.equal(cell("2").getAttribute("title"), null);
 });
 
 test("a roll's and a close's line carry their own return beside what they booked", () => {
@@ -209,7 +208,8 @@ test("a roll's and a close's line carry their own return beside what they booked
     event("Short put", "close", { realized_pnl: money(597), return_pct: 61.8 })] })],
   { topen: new Set(["1"]) });
   assert.deepEqual($$(".grp .gh").map((h) => text(h).replace(/^.* — \S+ ?/, "")),
-    ["", "−€585.00 −84%", "+€597.00 +62%"]);
+    ["", "−84%−€585.00", "+62%+€597.00"]);
+  assert.deepEqual($$(".grp .gret").map((c) => c.className.split(" ").at(-1)), ["neg", "pos"]);
 });
 
 test("a row opens its card and closing it closes the replay and editors it held", () => {

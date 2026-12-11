@@ -50,8 +50,8 @@ const STEP_WHY='What this step booked, as a share of what the contracts it close
   +'were sold (or bought) for. The row\'s Return is the whole position\'s, over its '
   +'net credit, so the steps do not add up to it.';
 /* An open position's return, which moves until it closes. */
-const SO_FAR_WHY=day=>`So far: realised plus the mark on what is still held, as the `
-  +`statement of ${shortDay(day)} priced it. It moves until the position closes.`;
+const SO_FAR_WHY=day=>`So far, not final: realised plus the mark on what is still held, `
+  +`as the statement of ${shortDay(day)} priced it. It moves until the position closes.`;
 /* The Trades list's three views, [T.tshow, label]. */
 const TSHOW=[['all','All'],['open','Open'],['closed','Closed']];
 function tradeDates(lc){
@@ -123,9 +123,9 @@ export function trades(){
       <td>${esc(tradeDates(lc))}</td>
       <td class="n">${esc(heldFor(lc))}</td>
       <td class="n">${estMark(lc.pnl_estimated)}<span class="${real.cls}">${real.text}</span></td>
-      <td class="n"${openLc&&lc.return_pct!=null?` title="${esc(SO_FAR_WHY(lc.marked_on))}"`:''}>${
-        lc.return_pct==null?'':`${estMark(lc.pnl_estimated)}<span class="${ret.cls}">${
-        ret.text}</span>${openLc?' <span class="dim2">so far</span>':''}`}</td>
+      <td class="n">${lc.return_pct==null?'':openLc
+        ?`<span class="sofar" title="${esc(SO_FAR_WHY(lc.marked_on))}">${ret.text}</span>`
+        :`${estMark(lc.pnl_estimated)}<span class="${ret.cls}">${ret.text}</span>`}</td>
       <td class="n ${un.cls}"${openLc&&!uz?` title="${esc(NO_PRICE_WHY)}"`:''}>${
         !openLc?'':uz?un.text:`— <span class="dim2">${NO_PRICE}</span>`}</td>
     </tr>${open?`<tr class="ldrawer"><td colspan="${cols}">${tradeCard(lc)}</td></tr>`:''}`;
@@ -177,9 +177,9 @@ function tradeCard(lc){
       return `<div class="grp">
       <div class="gh"><span class="gl mono" title="${esc(ids.length?`order${ids.length>1?'s':''} ${
         ids.join(', ')}`:'no order id')}">${esc(shortDay(g.first_fill_at))} — ${esc(evl)}</span>
-        ${g.realized_pnl?`<span>${estMark(g.pnl_estimated)}<span class="fig ${gpnl.cls}">${
-          gpnl.text}</span>${g.return_pct==null?'':` <span class="fig ${gret.cls}" title="${
-          esc(STEP_WHY)}">${gret.text}</span>`}</span>`:''}</div>
+        ${g.realized_pnl?`<span class="gfig">${g.return_pct==null?'':`<span class="pill fig gret ${
+          gret.cls}" title="${esc(STEP_WHY)}">${gret.text}</span>`}${estMark(g.pnl_estimated)}<span
+          class="fig ${gpnl.cls}">${gpnl.text}</span></span>`:''}</div>
       ${glegs.map(l=>legRow(l)).join('')}
     </div>`;}).join('')}
     ${journalRow(lc)}`;
