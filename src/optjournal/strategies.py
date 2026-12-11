@@ -172,6 +172,43 @@ class Event:
         made nothing rather than one that has not finished."""
         return None if self.kind == "open" else self.money.realized_pnl
 
+    @property
+    def return_pct(self) -> float | None:
+        """What its closes booked, as a percentage of what the contracts they
+        closed were opened for (`_closed_return`); None for an opening."""
+        return None if self.kind == "open" else _closed_return(self.legs)
+
+
+def _closed_return(legs: Sequence[OrderLeg]) -> float | None:
+    """What closing `legs` booked, as a percentage of what the contracts they
+    closed were opened for, or None where they close nothing or state no P&L.
+
+    The opening amount is read back off IBKR's own figures rather than matched
+    to an earlier fill: a close's realised P&L is its proceeds, less its
+    commission, plus what the lots it closed were opened for, net of their own
+    commission. So it is exact for IBKR's FIFO lots, a partial close and a
+    contract opened before the archive began included. As charged when every
+    figure is in one currency; IBKR's base translation otherwise.
+    """
+    closing = [leg for leg in legs if ibkr.closes(leg.open_close)
+               and leg.realized_pnl is not None and leg.proceeds is not None]
+    if not closing:
+        return None
+
+    def parts(leg: OrderLeg) -> list[Money]:
+        return [m for m in (leg.realized_pnl, leg.proceeds, leg.commission) if m is not None]
+
+    currencies = {m.currency for leg in closing for m in parts(leg)}
+    native = len(currencies) == 1 and None not in currencies
+
+    def amount(m: Money | None) -> float:
+        return 0.0 if m is None else (m.native or 0.0) if native else m.base
+
+    pnl = sum(amount(leg.realized_pnl) for leg in closing)
+    opened = sum(amount(leg.realized_pnl) - amount(leg.proceeds) + amount(leg.commission)
+                 for leg in closing)
+    return None if abs(opened) < 0.005 else 100 * pnl / abs(opened)
+
 
 def _event(orders: Sequence[Order]) -> Event:
     legs = [leg for order in orders for leg in order.legs]
@@ -472,6 +509,7 @@ class EventData(TypedDict):
     first_fill_at: str
     realized_pnl: MoneyData | None
     pnl_estimated: bool
+    return_pct: float | None
     orders: list[OrderData]
 
 
@@ -512,6 +550,9 @@ def event_data(event: Event) -> EventData:
         # Whether `realized_pnl` holds a close the journal priced from the fills,
         # which the next statement replaces with IBKR's.
         "pnl_estimated": money.realized_pnl.estimated,
+        # What its closes booked over what the contracts they closed were opened
+        # for, in percent (`Event.return_pct`); null for an opening.
+        "return_pct": event.return_pct,
         "orders": [order_data(order) for order in event.orders],
     }
 

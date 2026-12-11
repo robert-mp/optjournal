@@ -203,6 +203,15 @@ test("an open row's return says it is so far and names the statement its mark is
   assert.equal(cell("2").getAttribute("title"), null);
 });
 
+test("a roll's and a close's line carry their own return beside what they booked", () => {
+  show([lc("1", "closed", { events: [event("Short put"),
+    event("Short put", "roll", { realized_pnl: money(-585), return_pct: -84 }),
+    event("Short put", "close", { realized_pnl: money(597), return_pct: 61.8 })] })],
+  { topen: new Set(["1"]) });
+  assert.deepEqual($$(".grp .gh").map((h) => text(h).replace(/^.* — \S+ ?/, "")),
+    ["", "−€585.00 −84%", "+€597.00 +62%"]);
+});
+
 test("a row opens its card and closing it closes the replay and editors it held", () => {
   show([lc("7", "closed")], { journal: { entries: { 7: entry("7") } } });
   one("tr[data-topen]").fire("click");

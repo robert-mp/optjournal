@@ -45,6 +45,10 @@ const RETURN_WHY='The P&L as a share of the net credit the position took in (or 
   +'what it realised. On an open one, so far: what its rolls and closes realised plus '
   +'the newest statement\'s mark on what it still holds. Blank where the opening is '
   +'not on record, the rolls left no credit, or an open position has no mark yet.';
+/* One roll's or close's own return, which the row's does not add up from. */
+const STEP_WHY='What this step booked, as a share of what the contracts it closed '
+  +'were sold (or bought) for. The row\'s Return is the whole position\'s, over its '
+  +'net credit, so the steps do not add up to it.';
 /* An open position's return, which moves until it closes. */
 const SO_FAR_WHY=day=>`So far: realised plus the mark on what is still held, as the `
   +`statement of ${shortDay(day)} priced it. It moves until the position closes.`;
@@ -169,12 +173,13 @@ function tradeCard(lc){
         :g.kind==='open'?'Opened':'Closed';
       /* The order ids are IBKR's handle, not the reader's, so they ride in the
          tooltip for matching against a statement rather than in the line. */
-      const ids=g.order_ids, gpnl=signedMo(g.realized_pnl);
+      const ids=g.order_ids, gpnl=signedMo(g.realized_pnl), gret=signedPct(g.return_pct,0);
       return `<div class="grp">
       <div class="gh"><span class="gl mono" title="${esc(ids.length?`order${ids.length>1?'s':''} ${
         ids.join(', ')}`:'no order id')}">${esc(shortDay(g.first_fill_at))} — ${esc(evl)}</span>
         ${g.realized_pnl?`<span>${estMark(g.pnl_estimated)}<span class="fig ${gpnl.cls}">${
-          gpnl.text}</span></span>`:''}</div>
+          gpnl.text}</span>${g.return_pct==null?'':` <span class="fig ${gret.cls}" title="${
+          esc(STEP_WHY)}">${gret.text}</span>`}</span>`:''}</div>
       ${glegs.map(l=>legRow(l)).join('')}
     </div>`;}).join('')}
     ${journalRow(lc)}`;

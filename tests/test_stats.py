@@ -863,6 +863,29 @@ def test_an_open_rolled_card_returns_what_it_made_so_far_over_its_net_credit(con
     assert (unmarked["return_pct"], unmarked["marked_on"]) == (None, None)
 
 
+def test_each_roll_and_close_returns_on_what_the_contracts_it_closed_were_sold_for(conn):
+    """Sold for 400; a roll buys it back for 500 (booking -100 after 1 of
+    commission each way) and sells the next for 600; the close buys that one
+    for 150 (booking 448). The roll lost a quarter of its contract's 399, the
+    close kept 448 of the next's 599, and the opening books nothing."""
+    from optjournal.stored import orders
+    from optjournal.strategies import event_data, position_groups
+
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=400.0, pnl=None, expiry="2026-09-19")
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-500.0, pnl=-102.0, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=600.0, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-150.0, pnl=448.0, expiry="2026-10-17")
+    [card] = position_groups(Books(conn)["OPT"].campaigns, orders(conn, "OPT"), marks={})
+    got = [(e["kind"], None if e["return_pct"] is None else round(e["return_pct"], 2))
+           for e in map(event_data, card.events)]
+    assert got == [("open", None), ("roll", round(-10200 / 399, 2)),
+                   ("close", round(44800 / 599, 2))]
+
+
 def test_an_estimated_reversal_marks_only_the_position_it_closed(conn):
     """Long 2, SELL 3 in one `C;O` fill whose close the journal priced from the
     fills. The estimate is the closing half's, all of whose P&L it is, so the
