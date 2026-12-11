@@ -1553,7 +1553,7 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
 .tlist tbody tr.lrow.open:hover{background:var(--bg2)}
 /* The roll count beside a position's name. `stroke:currentColor`, as on the rail
    glyphs, so the arrow takes the count's colour and names none of its own. */
-.rolls{display:inline-flex;align-items:center;gap:.2em;margin-left:var(--s2);
+.rolls{display:inline-flex;align-items:center;gap:var(--s0);margin-left:var(--s2);
   color:var(--dim);font-size:var(--t2);font-variant-numeric:tabular-nums;
   vertical-align:baseline;cursor:help}
 .rollico{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:2;
