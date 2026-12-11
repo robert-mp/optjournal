@@ -50,7 +50,7 @@ def _demo(root: Path) -> tuple[Path, Path]:
 
 
 #: What the demo's watchlist asks for its quotes and ranks, answered offline.
-_OFFLINE = replace(Feeds.offline(), iv_rank=lambda symbol: None)
+_OFFLINE = replace(Feeds.offline(), ranks=lambda symbols: {})
 
 
 @pytest.fixture(scope="module")
@@ -701,7 +701,7 @@ def test_the_watchlist_draws_an_iv_rank_column_only_once_a_rank_is_in(
     The daily reading beside it is labelled "bx daily", since a bare "daily" over
     -39.0 reads as a percentage change.
     """
-    from optjournal import iv
+    from optjournal import tasty
     db, archive = _demo(tmp_path)
 
     def headers() -> list[str]:
@@ -710,15 +710,17 @@ def test_the_watchlist_draws_an_iv_rank_column_only_once_a_rank_is_in(
         return [re.sub(r"<[^>]+>|[⇅↑↓]", "", cell).strip() for cell in
                 re.findall(r'<th[^>]*>(.*?)</th>', markup.split('class="wtab"')[1], re.S)]
 
-    answer: list[iv.IvRank | None] = [None]
-    # Both loads ask CBOE: the second must not reuse the first's "not carried".
+    answer: list[tasty.IvRank | None] = [None]
+
+    def ranks(symbols):
+        return {symbol: answer[0] for symbol in symbols} if answer[0] else {}
+
+    # Both loads ask tastytrade: the second must not reuse the first's "no rank".
     monkeypatch.setattr(watchlist, "IV_RANK_MAX_AGE_S", 0)
     with web.serve_ephemeral(db_path=db, archive_dir=archive,
-                             feeds=replace(Feeds.offline(),
-                                           iv_rank=lambda symbol: answer[0])) as base:
+                             feeds=replace(Feeds.offline(), ranks=ranks)) as base:
         unranked = headers()
-        answer[0] = iv.IvRank(iv30=40.0, low=20.0, high=60.0, rank=50.0,
-                              as_of="2026-10-15 10:00:00")
+        answer[0] = tasty.IvRank(rank=50.0, iv_index=40.0, as_of=1796914123)
         ranked = headers()
     assert "bx daily" in unranked and "daily" not in unranked
     assert "ivr" not in unranked, f"a column with no rank in it was drawn: {unranked}"

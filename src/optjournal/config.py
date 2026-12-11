@@ -345,6 +345,7 @@ RefusalKind = Literal[
     "stale",             # a card or a write-up the statements since the page loaded changed
     "stopping",          # a run or a restart asked for once the server has begun to stop
     "symbol",            # a watchlist symbol that is no symbol
+    "tastytrade",        # credentials that cannot be tastytrade's, or that it refused
     "tiles",             # a dashboard arrangement the grid cannot show
     "token",             # a value that cannot be a Flex token
     "written",           # a link that would leave a write-up showing on no card

@@ -134,14 +134,14 @@ def test_a_status_every_feed_means_alike_is_raised_by_its_name(monkeypatch, code
 def _feeds():
     from datetime import date
 
-    from optjournal import earnings, feeds, iv, marketdata
+    from optjournal import earnings, feeds, marketdata, tasty
 
     return {
         "yahoo bars": lambda: marketdata.fetch_bars("SPY", bar_size="1d", start=1, end=2),
         "yahoo quote": lambda: marketdata.fetch_quote("SPY"),
         "forexfactory": feeds.fetch_calendar_week,
         "nasdaq calendar": lambda: feeds.fetch_calendar_day(date(2026, 10, 21)),
-        "cboe": lambda: iv.fetch_iv_rank("SPY"),
+        "tastytrade": lambda: tasty.exchange(tasty.Credentials("secret", "refresh")),
         "nasdaq earnings": lambda: earnings.fetch_earnings("SPY"),
     }
 

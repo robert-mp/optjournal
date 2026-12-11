@@ -15,7 +15,7 @@ import {PRICE_TIERS, alertState, bxDirection, bxStrong, earningsSoon, histBars,
 import {ago, dayLabel, esc, etDay, icon, lastClose, num, plural, shortDay, signedNum, signedPct, strike,
   utcStamp}
   from './format.js';
-import {$, S, api, jobDoes, once, pending} from './state.js';
+import {$, S, STALE, api, jobDoes, once, pending} from './state.js';
 
 /* Watchlist: a table of watched symbols, six columns or seven once an IV rank has
  * arrived, with the open row's detail in a drawer beneath it.
@@ -65,9 +65,9 @@ export const W={
      STARTED; see quotesDue. */
   quotes:null,quotesAt:null,wqat:0,
   /* IV ranks, from the SAME reply as the quotes, and the whole reply rather than
-     just its ranks: `{ranks, unranked, ranks_failed}`. The two lists are what let
-     a dash say WHICH absence it is -- not fetched, CBOE's none, or failed -- and
-     those have three different remedies. Null until a fetch has happened: null
+     just its ranks: `{ranks, unranked, ranks_failed, setup}`. The rest is what
+     lets a dash say WHICH absence it is -- not fetched, no working credentials,
+     tastytrade's none, or failed -- and those have different remedies. Null until a fetch has happened: null
      means "never asked" and an empty `ranks` means "asked, and nothing came
      back", which the empty-state prose distinguishes. */
   ivr:null};
@@ -108,13 +108,14 @@ const wivrLabel=(wr,key)=>({upper:'above '+num(wr.ivr_high,0),
 
 /* One symbol's IV rank, and WHY it is absent when it is.
  *
- * Three absences, told apart, because they have three different remedies and a
- * single dash would send the reader looking for the wrong one. Not fetched yet is a
- * button press away; CBOE's answer that it has none is nothing to fix; a failed
- * request is worth retrying. `/api/quotes` returns the three separately for exactly
- * this (`watchlist._iv_ranks`, which refuses to collapse the last two because a
- * server having a bad minute would otherwise render as "this symbol has no options",
- * a false statement about the reader's own watchlist).
+ * Four absences, told apart, because they have different remedies and a single
+ * dash would send the reader looking for the wrong one. Not fetched yet is a
+ * button press away; no working tastytrade credentials is a trip to Settings, and
+ * the server's sentence says which trip; tastytrade's answer that it has none is
+ * nothing to fix; a failed request is worth retrying. `/api/quotes` returns them
+ * separately for exactly this (`watchlist._iv_ranks`, which keeps a failure apart
+ * from an answer because a server having a bad minute would otherwise render as
+ * "this symbol has no options", a false statement about the reader's own watchlist).
  *
  * Absent until the tab's first quotes reply, like the company name and for the same
  * reason: a rank costs `WatchRules.ivr_cost`, so `/api/state` never carries one. */
@@ -123,11 +124,12 @@ const ivrWhy=sym=>{
   const wr=S.state.watch_rules;
   if(!W.ivr) return `no IV rank yet: it arrives with the quotes, which this tab asks `
     +`for as it opens and every ${QUOTES_EVERY_MIN} minutes. It costs ${wr.ivr_cost}, so only an open `
-    +'Watchlist spends them';
+    +'Watchlist asks';
+  if(W.ivr.unranked.includes(sym)) return 'tastytrade has no IV rank for '+sym
+    +'. Nothing to fix';
+  if(W.ivr.setup) return W.ivr.setup;
   if(W.ivr.ranks_failed.includes(sym)) return 'the IV rank request for '+sym
     +' failed. Press Refresh prices to try again';
-  if(W.ivr.unranked.includes(sym)) return 'CBOE has no IV rank for '+sym+': it does not '
-    +'carry it, quotes no implied vol for it, or its implied vol was flat all year. Nothing to fix';
   return 'no IV rank for '+sym;
 };
 
@@ -427,9 +429,10 @@ function watchFilters(){
  * the button's click bubbles to that same handler exactly once.
  *
  * The IV rank column is drawn only once some symbol has a rank. Ranks are not in
- * the payload: `/api/quotes` asks CBOE for them (`WatchRules.ivr_cost`), and until
- * that reply lands, or if every request fails, the column would be all dashes. The
- * drawer still says which absence a symbol has. */
+ * the payload: `/api/quotes` asks tastytrade for them (`WatchRules.ivr_cost`), and
+ * until that reply lands, or if the request fails or no credentials are saved, the
+ * column would be all dashes. The drawer still says which absence a symbol has,
+ * and the header says when Settings is where the fix is. */
 function watchTable(rows,open){
   const qs=W.quotes||{};
   const wr=S.state.watch_rules;
@@ -630,10 +633,9 @@ function watchDetail(w){
   const vol=sec('volatility',
     `<div class="wvolrow">${wring(w,wr)}<div>
       ${kv('ivr · iv rank, 1y',ivr?num(ivr.rank,1):wdash(ivrWhy(w.symbol)),
-        ivr?`implied vol is ${num(ivr.iv30,1)}%, ${num(ivr.rank,1)}% of the way from `
-          +`this year's low, ${num(ivr.low,1)}%, to its high, ${num(ivr.high,1)}%. `
-          +`${wr.ivr_source}, as of ${`${shortDay(ivr.as_of)} ${
-            String(ivr.as_of).slice(11,16)}`.trim()}`:ivrWhy(w.symbol))}
+        ivr?`${ivr.iv_index==null?'':`implied vol is ${num(ivr.iv_index,1)}%. `}`
+          +`${wr.ivr_source}${ivr.as_of==null||W.quotesAt==null?'':`, updated ${
+            ago(Math.max(0,W.quotesAt-ivr.as_of))}`}`:ivrWhy(w.symbol))}
       ${kv('realised vol',w.realised_vol==null?wdash(w.realised_vol_why)
         :num(w.realised_vol,1)+'%',
         'annualised from the stored daily closes: what the stock DID, where IV '
@@ -699,7 +701,8 @@ export function watchlist(){
     <div class="wtitle"><h2>Watchlist</h2><span class="pill warn gap">BETA</span>
       <button id="wquote" class="btn wrefresh${asking?' busy':''}" title="Refresh prices and IV ranks"
         aria-label="Refresh prices and IV ranks"${asking?' disabled':''}>${wicon('refresh')}</button>${
-        quoteNote()}</div>
+        quoteNote()}${W.ivr&&W.ivr.setup?`<button class="btn sm" data-settings
+          title="${esc(W.ivr.setup)}">IV rank: connect tastytrade</button>`:''}</div>
     <div class="wshow fig dim">${ws.length?`${watchRows().length} of ${ws.length}`:''}</div>
   </div>`;
   if(!ws.length) return `<div class="card">${header}${watchFilters()}
@@ -759,7 +762,8 @@ function quoteNote(){
    nothing more. Refresh is the way to ask sooner. */
 const QUOTES_EVERY_MIN=5;
 function quotesDue(){
-  return !!S.state&&S.state.watchlist.length>0&&Date.now()-W.wqat>=QUOTES_EVERY_MIN*60000;
+  return !!S.state&&S.state.watchlist.length>0
+    &&(STALE.has('quotes')||Date.now()-W.wqat>=QUOTES_EVERY_MIN*60000);
 }
 
 /* A removed symbol's quote and rank must not outlive it: a re-add would draw them
@@ -770,7 +774,7 @@ function forget(symbol){
   if(W.quotes) W.quotes=drop(W.quotes);
   const not=l=>l.filter(k=>k!==symbol);
   if(W.ivr) W.ivr={ranks:drop(W.ivr.ranks),unranked:not(W.ivr.unranked),
-    ranks_failed:not(W.ivr.ranks_failed)};
+    ranks_failed:not(W.ivr.ranks_failed),setup:W.ivr.setup};
 }
 
 /* The symbols removed, and not watched again, since the quotes ask out started: its
@@ -822,6 +826,7 @@ const WATCH_ADD='watch-add';
 export function loadQuotes(announce,ctx){
   return once(QUOTE_ASK,ctx.draw,async()=>{
     W.wqat=Date.now();
+    STALE.delete('quotes');
     removedWhileAsking.clear();
     const qres=await api('/api/quotes');
     /* A refusal leaves the quotes and ranks in hand, and says why: wiping them would
@@ -832,7 +837,8 @@ export function loadQuotes(announce,ctx){
       /* Set even when `ranks` is empty, because the OBJECT is the signal: null means
          never asked and `{}` means asked-and-nothing-came-back, and `ivrWhy` words
          a dash differently for each. */
-      W.ivr={ranks:qres.ranks,unranked:qres.unranked,ranks_failed:qres.ranks_failed};
+      W.ivr={ranks:qres.ranks,unranked:qres.unranked,ranks_failed:qres.ranks_failed,
+        setup:qres.ranks_setup??null};
       removedWhileAsking.forEach(forget);
       if(qres.earnings_asked) await ctx.load();
       if(qres.failed.length)

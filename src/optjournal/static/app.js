@@ -1057,6 +1057,9 @@ const SHELL_ACTIONS={
     '#restartgo':()=>bannerPost('/api/restart',null,'Could not restart: ',
       ()=>'Restarting. The page reloads by itself.'),
     '#collectfix':()=>{shell.settings=true; draw();},
+    /* A view's own way to where a thing is set: the Watchlist's, to the
+       tastytrade credentials its IV ranks wait on. */
+    'data-settings':()=>{shell.settings=true; draw();},
     '#cog':()=>{shell.settings=!shell.settings; draw();},
     /* The edition chip IS the theme control. `draw()` without a push, because
        recolouring is an adjustment to the view you are on rather than a

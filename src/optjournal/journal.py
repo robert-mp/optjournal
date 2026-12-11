@@ -11,7 +11,7 @@ So this module is deliberately dull. Text, three small enumerations, and a key.
 No greeks, no probability, no percent-of-net-liquidation -- the reference
 implementation asks a reader to TYPE all of those at entry, and a typed number
 that the app could compute is a number that will disagree with the app. What is
-computable stays computed (`iv.rank` for IV rank, `campaigns` for the grouping,
+computable stays computed or fetched (`tasty` for IV rank, `campaigns` for the grouping,
 `stats` for the outcome); what is not computable is what lives here.
 
 KEYED ON A FILL. The unit a reader journals is the DECISION (a strangle is one

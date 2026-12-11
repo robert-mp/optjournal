@@ -730,7 +730,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules, *, watch: str, bar
         # would read silence here as "no such figure exists".
         _wrapped(
             f"ivr, the IMPLIED vol rank the Watchlist tab shows, is not here: it is "
-            f"CBOE's figure and costs {rules['ivr_cost']}, and this report reads "
+            f"tastytrade's figure and costs {rules['ivr_cost']}, and this report reads "
             f"only the journal"
         ),
         _wrapped(f"bx is {rules['params']}; the weekly arm reads ISO weeks, "

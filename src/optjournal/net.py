@@ -1,11 +1,12 @@
 """One GET for the public feeds and the updater, and the one family of ways it
 fails.
 
-Yahoo, CBOE, Nasdaq and ForexFactory are asked through `get_json`, and
+Yahoo, tastytrade, Nasdaq and ForexFactory are asked through `get_json`, and
 GitHub and IBKR's Flex Web Service through `get`, so the timeout, the headers and
-the list of transport failures are written once. Every caller fails with a
+the list of transport failures are written once. tastytrade's token exchange is
+the one POST (`post_json`), over the same request. Every caller fails with a
 `FetchError`, which carries the HTTP status for a caller to read its provider's
-own (a 403 for a symbol CBOE does not carry), and two statuses that every feed
+own (a 401 for an access token tastytrade no longer takes), and two statuses that every feed
 means the same way have a name: `NotFound` and `RateLimited`. A reply a feed's
 reader cannot read is `Malformed`. So a caller catches one type.
 """
@@ -108,10 +109,32 @@ def get(url: str, *, what: str, headers: Mapping[str, str] = HEADERS,
     read as the feed failing) inside a block that holds what no request may
     wait under (`locks.holding`).
     """
+    return _ask(urllib.request.Request(url, headers=dict(headers)), what=what,
+                limit=limit, timeout_s=timeout_s, within_s=within_s)
+
+
+def post_json(url: str, payload: Mapping[str, Any], *, what: str,
+              headers: Mapping[str, str] = HEADERS) -> Any:
+    """The JSON `url` answers `payload` with, sent as JSON. `get`'s bounds and
+    its one family of failures, so a caller that reads a provider's own status
+    (a 400 for credentials it refuses) reads it off the same `FetchError`. The
+    body sent is in no message."""
+    request = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), method="POST",
+        headers={**headers, "Content-Type": "application/json"})
+    body = _ask(request, what=what, limit=None, timeout_s=TIMEOUT_S, within_s=None)
+    try:
+        return json.loads(body)
+    except ValueError as exc:
+        raise FetchError(f"{what}: {type(exc).__name__}: {exc}") from exc
+
+
+def _ask(request: urllib.request.Request, *, what: str, limit: int | None,
+         timeout_s: float, within_s: float | None) -> bytes:
+    """`request`'s body, as `get` bounds it and fails."""
     if (held := HELD.get()) is not None:
         raise RuntimeError(f"{what}: a request made while holding {held}, which it "
                            "would hold for as long as it takes")
-    request = urllib.request.Request(url, headers=dict(headers))
     within = timeout_s if within_s is None else within_s
     answer: list[bytes | Exception] = []
     asking = threading.Thread(target=_read, args=(request, limit, timeout_s, within, answer),
@@ -164,9 +187,9 @@ def _read(request: urllib.request.Request, limit: int | None, timeout_s: float,
         answer.append(exc)
 
 
-def get_json(url: str, *, what: str) -> Any:
+def get_json(url: str, *, what: str, headers: Mapping[str, str] = HEADERS) -> Any:
     """`url`'s JSON. Every failure is a `FetchError` whose message starts `what: `."""
-    body = get(url, what=what)
+    body = get(url, what=what, headers=headers)
     try:
         return json.loads(body)
     except ValueError as exc:
