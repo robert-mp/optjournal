@@ -40,9 +40,9 @@ export const T={
 const NO_PRICE='no price yet';
 const NO_PRICE_WHY='The newest statement has no price for a contract this position '
   +'holds, usually because it opened after that statement. The next one prices it.';
-const RETURN_WHY='On a closed position, the realised P&L as a share of the premium '
-  +'its opening fills took in or paid, a roll\'s new contracts included. Blank '
-  +'where the opening is not on record.';
+const RETURN_WHY='On a closed position, the realised P&L as a share of the net credit '
+  +'it took in (or the net debit it paid): the opening plus what each roll netted. '
+  +'Blank where the opening is not on record, or the rolls left no credit.';
 /* The Trades list's three views, [T.tshow, label]. */
 const TSHOW=[['all','All'],['open','Open'],['closed','Closed']];
 function tradeDates(lc){

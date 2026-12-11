@@ -783,10 +783,11 @@ def test_a_closed_card_returns_its_pnl_over_the_premium_it_opened_with(conn):
                               "2026-10-01 10:00:00": None}
 
 
-def test_a_rolled_card_returns_its_pnl_over_every_premium_it_put_on(conn):
+def test_a_rolled_card_returns_its_pnl_over_the_net_credit_it_took_in(conn):
     """Sold for 400, rolled out for a 500 credit in one order that paid 300 to
-    close the first (booking -100), then bought back for 100 (booking 400): 300
-    over the 900 its two openings took in."""
+    close the first (booking -100), so the roll netted 200, then bought back for
+    100 (booking 400): 300 over the 600 of credit it took in, not over 900, which
+    would count the credit that paid for the buyback as premium too."""
     _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
          proceeds=400.0, pnl=None, expiry="2026-09-19")
     _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
@@ -795,7 +796,21 @@ def test_a_rolled_card_returns_its_pnl_over_every_premium_it_put_on(conn):
          proceeds=500.0, pnl=None, expiry="2026-10-17")
     _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
          proceeds=-100.0, pnl=400.0, expiry="2026-10-17")
-    assert _returns(conn) == {"2026-09-02 10:00:00": round(100 * 300 / 900, 2)}
+    assert _returns(conn) == {"2026-09-02 10:00:00": 50.0}
+
+
+def test_a_card_rolled_past_its_credit_has_no_return(conn):
+    """Sold for 400, rolled for a 600 debit: no credit is left to measure a
+    return on, so none is shown rather than a percentage of a debit."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=400.0, pnl=None, expiry="2026-09-19")
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-1500.0, pnl=-1100.0, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=900.0, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-100.0, pnl=800.0, expiry="2026-10-17")
+    assert _returns(conn) == {"2026-09-02 10:00:00": None}
 
 
 def test_a_card_through_zero_returns_on_its_own_half_of_the_fill(conn):

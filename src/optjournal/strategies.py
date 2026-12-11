@@ -234,18 +234,27 @@ class Card:
 
     @property
     def premium(self) -> Money | None:
-        """What its opening fills took in or paid, net: positive for a credit,
-        negative for a debit. Every opening fill counts, a roll's new contracts
-        too, so a rolled position is measured against all it put on.
+        """The net credit it took in, or the net debit it paid: its openings'
+        cash plus each roll's whole cash, the buyback with the new sale. So a
+        roll adds only what it netted, and the credit that paid for its buyback
+        is not counted as premium twice. Positive for a credit, negative for a
+        debit; before commission, which the P&L is net of.
 
-        None when its opening fill is not on record: a position opened before the
-        archive began. A fill that went through zero needs no exception, since a
-        card's legs carry only their own half of it (`position_groups`).
+        None when its opening fill is not on record (a position opened before the
+        archive began), or when the rolls netted it past zero against its opening:
+        then no credit, or no debit, is left to measure against. A fill that went
+        through zero needs no exception, since a card's legs carry only their own
+        half of it (`position_groups`).
         """
         if self.opened_at is None:
             return None
-        opening = [leg.proceeds for leg in self.legs if ibkr.opens(leg.open_close)]
-        return Money.charged(opening) if opening else None
+        cash = [leg.proceeds for event in self.events if event.kind != "close"
+                for leg in event.legs]
+        net = Money.charged(cash)
+        first = Money.charged(leg.proceeds for leg in self.opening.legs)
+        if not cash or net.base * first.base <= 0:
+            return None
+        return net
 
     @property
     def return_pct(self) -> float | None:
