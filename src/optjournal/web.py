@@ -53,11 +53,18 @@ from pathlib import Path
 from types import EllipsisType
 from typing import Any, Literal, NotRequired, TypedDict
 
-from optjournal import cards, clock, config, install, journal, updates, watchlist
+from optjournal import cards, clock, config, install, journal, tasty, updates, watchlist
 from optjournal import settings as prefs
 from optjournal.barplan import fetch_requests, fetch_watch_bars
 from optjournal.collection import reader_fix, set_up_then
-from optjournal.config import QUERY_ID_ENV, Home, RefusalKind, Refused, cannot_restart
+from optjournal.config import (
+    QUERY_ID_ENV,
+    Home,
+    RefusalKind,
+    Refused,
+    cannot_relaunch,
+    cannot_restart,
+)
 from optjournal.db import is_busy, open_journal, probe_accounts, write
 from optjournal.envelope import APP, HOST, PROBE_PATH, READY_LINE
 from optjournal.feeds import Feeds
@@ -261,7 +268,8 @@ _STATUS: dict[Kind | RefusalKind, int] = {
     "alert": 400, "confirm_query_id": 400, "current": 409, "date": 400, "demo": 400,
     "host": 403, "journal": 400, "keyring": 503, "link": 400, "newer": 500,
     "older": 500, "period": 400, "query_id": 400, "refused": 409, "relocate": 400, "settings": 409,
-    "stale": 409, "stopping": 503, "symbol": 400, "tiles": 400, "token": 400, "written": 409,
+    "stale": 409, "stopping": 503, "symbol": 400, "tastytrade": 400, "tiles": 400,
+    "token": 400, "written": 409,
 }
 
 
@@ -382,6 +390,9 @@ class Route[B]:
     #: Whether an answer `ok` restarts this server once it is sent. Refused before
     #: the handler runs where nothing would start it again (`cannot_restart`).
     restarts: bool = False
+    #: Whether that restart has to be the launcher's, which swaps files in between
+    #: two runs: an update and a journal import (`cannot_relaunch`).
+    relaunches: bool = False
 
 
 class BadBody(Exception):
@@ -550,6 +561,95 @@ def _token_write(req: Request[str]) -> tuple[int, TokenStatus | Refusal]:
                 "confirm it works.")
     return 200, {"ok": True, "present": True, "account": account,
                  "message": f"Token stored in the OS keyring{then}"}
+
+
+class TastyStatus(TypedDict):
+    """Whether tastytrade credentials are stored, never either value (`GET` and
+    `POST /api/settings/tastytrade`)."""
+
+    ok: Literal[True]
+    present: bool
+    account: str
+    message: str
+
+
+#: How large a tastytrade credentials POST may be: two values of up to
+#: `tasty.SECRET_MAX_LEN` each, which is past a route's default.
+TASTY_BODY_LIMIT = 4 * tasty.SECRET_MAX_LEN
+
+
+def _tasty_status(req: Request[None]) -> tuple[int, TastyStatus | Refusal]:
+    """Whether tastytrade credentials are in the OS keyring. On demand, bounded.
+
+    `_token_status`'s answers: stored, missing, or a refusal of kind `unreadable`
+    where the keyring could not be read, which is not "missing". Presence only:
+    neither value is returned by any endpoint, and whether tastytrade still
+    accepts them is answered by the Watchlist's next refresh.
+    """
+    account = tasty.keyring_account()
+    try:
+        tasty.read_credentials(timeout_s=KEYRING_CHECK_TIMEOUT_S)
+    except tasty.CredentialsMissing as exc:
+        return 200, {"ok": True, "present": False, "account": account,
+                     "message": str(exc)}
+    except tasty.CredentialsUnreadable as exc:
+        log.warning("keyring unreadable: %s", exc)
+        return refuse("unreadable", str(exc))
+    return 200, {"ok": True, "present": True, "account": account,
+                 "message": "credentials are stored for this account"}
+
+
+def _tasty_pair(body: dict[str, Any]) -> tasty.Credentials:
+    """`POST /api/settings/tastytrade`'s body: the client secret and the refresh
+    token, stripped, each one that can be stored (`tasty.secret_problem`)."""
+    pair = {}
+    for key, what in (("client_secret", "client secret"),
+                      ("refresh_token", "refresh token")):
+        pair[key] = _text(body, key).strip()
+        if problem := tasty.secret_problem(pair[key], what):
+            raise BadBody("tastytrade", f"{problem}. Nothing was stored.")
+    return tasty.Credentials(**pair)
+
+
+def _tasty_write(req: Request[tasty.Credentials]) -> tuple[int, TastyStatus | Refusal]:
+    """Store tastytrade's client secret and refresh token from the settings page.
+
+    `_token_write`'s trade, for the same reasons: `Origin` is checked before any
+    route, the fields are `type=password` and cleared on success, and no endpoint
+    returns either value. Neither is logged, and no message here quotes one.
+
+    CHECKED BEFORE IT IS STORED, which the Flex token cannot be: exchanging the
+    pair for an access token costs nothing and spends no budget. A pair
+    tastytrade refuses is not stored, so a bad paste cannot replace a working
+    one. A pair it could not be asked about (offline) is stored, and the reply
+    says it is unchecked.
+    """
+    feeds, creds = req.cfg.feeds, req.body
+    checked = True
+    try:
+        feeds.tasty_exchange(creds)
+    except tasty.CredentialsRefused:
+        return refuse("tastytrade",
+                      "tastytrade refused that client secret and refresh token, so "
+                      "nothing was stored. Copy both again: the secret from the "
+                      "OAuth client, the refresh token from its grant.")
+    except tasty.FetchError as exc:
+        log.warning("could not check tastytrade credentials: %s", exc)
+        checked = False
+    try:
+        account = tasty.write_credentials(creds, timeout_s=KEYRING_SAVE_TIMEOUT_S)
+    except tasty.CredentialsUnreadable as exc:
+        log.warning("the tastytrade credentials were not stored: %s", exc)
+        return refuse("keyring", f"{exc}. Nothing was stored.")
+    # Answers held from before these credentials, tastytrade's none among them,
+    # are asked again on the next refresh.
+    feeds.iv_ranks.clear()
+    log.info("stored tastytrade credentials for account %s", account)
+    return 200, {"ok": True, "present": True, "account": account,
+                 "message": ("tastytrade accepted them, and they are in the OS keyring."
+                             if checked else
+                             "Stored in the OS keyring, but tastytrade could not be "
+                             "reached to check them: the Watchlist's next refresh will.")}
 
 
 #: What a save that asked for the first collection (`_collect_now`) started.
@@ -1096,6 +1196,7 @@ GET_ROUTES: dict[str, Route[Any]] = {
     "/api/state": Route(_state, _nothing),
     "/api/pulse": Route(_pulse, _nothing),
     "/api/settings/token": Route(_token_status, _nothing),
+    "/api/settings/tastytrade": Route(_tasty_status, _nothing),
     "/api/quotes": Route(_quotes, _nothing),
     "/api/jobs/run": Route(_job_status, _nothing),
     "/api/update": Route(_update_check, _nothing),
@@ -1110,8 +1211,9 @@ POST_ROUTES: dict[str, Route[Any]] = {
     "/api/odte/refresh": Route(_odte_refresh, _nothing),
     "/api/settings": Route(_settings_write, _settings),
     "/api/settings/token": Route(_token_write, _token),
-    "/api/update": Route(_update_apply, _nothing, restarts=True),
-    "/api/install/import": Route(_import_journal, _source, restarts=True),
+    "/api/settings/tastytrade": Route(_tasty_write, _tasty_pair, limit=TASTY_BODY_LIMIT),
+    "/api/update": Route(_update_apply, _nothing, restarts=True, relaunches=True),
+    "/api/install/import": Route(_import_journal, _source, restarts=True, relaunches=True),
     "/api/restart": Route(_restarting, _nothing, restarts=True),
 }
 
@@ -1220,9 +1322,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 # The page, its assets and the companion stay reachable from a link.
                 # Everything under /api/ is guarded like a write, because several
                 # reads do work a page elsewhere could trigger with an `<img src>`:
-                # /api/quotes spends Yahoo, CBOE and Nasdaq requests and writes the
-                # journal, /api/settings/token wakes the keyring, /api/update reaches
-                # GitHub.
+                # /api/quotes spends Yahoo, tastytrade and Nasdaq requests and writes
+                # the journal, the two settings checks wake the keyring, /api/update
+                # reaches GitHub.
                 if not path.startswith("/api/"):
                     self._document(path)
                 elif self._from_this_site():
@@ -1264,7 +1366,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json(*body)
             return
         try:
-            if route.restarts and (why := cannot_restart()) is not None:
+            if route.restarts and (why := (cannot_relaunch() if route.relaunches
+                                           else cannot_restart())) is not None:
                 raise Refused("refused", why)
             if route.restarts and (stop := self.cfg.stopping.reason) is not None:
                 raise Refused("stopping", _REFUSED_WHILE[stop])

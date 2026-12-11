@@ -1,7 +1,7 @@
 """The public feeds one server asks, as one value: each fetcher, and what it
 keeps between asks.
 
-`Feeds()` reaches Yahoo, CBOE, Nasdaq and ForexFactory; `Feeds.offline()` refuses
+`Feeds()` reaches Yahoo, tastytrade, Nasdaq and ForexFactory; `Feeds.offline()` refuses
 every fetch with the `FetchError` a dead network raises, so a server that must
 reach nothing (the suite's, a page rendered for checking) is built that way rather
 than patched into it. A leaf over the feed leaves.
@@ -9,15 +9,22 @@ than patched into it. A leaf over the feed leaves.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import NoReturn
 
 from optjournal.earnings import Earnings, fetch_earnings
-from optjournal.iv import IvRank, fetch_iv_rank
 from optjournal.marketdata import Bar, Quote, fetch_bars, fetch_quote, fx_quote
 from optjournal.net import FetchError, get_json
+from optjournal.tasty import (
+    Credentials,
+    EarningsReport,
+    IvRank,
+    exchange,
+    fetch_ranks,
+    fetch_reports,
+)
 
 _FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 _NASDAQ_URL = "https://api.nasdaq.com/api/calendar/economicevents?date={day}"
@@ -61,15 +68,24 @@ class Feeds:
     fx: Callable[[str, str], Quote] = fx_quote
     #: `marketdata.fetch_bars`'s signature: a symbol, then `bar_size`, `start`, `end`.
     bars: Callable[..., list[Bar]] = fetch_bars
-    iv_rank: Callable[[str], IvRank | None] = fetch_iv_rank
+    #: `tasty.fetch_ranks`: tastytrade's IV rank for each symbol that has one,
+    #: in one request, with the reader's own credentials.
+    ranks: Callable[[Iterable[str]], dict[str, IvRank]] = fetch_ranks
+    #: `tasty.exchange`: whether tastytrade accepts a client secret and refresh
+    #: token, asked before a pair is stored.
+    tasty_exchange: Callable[[Credentials], tuple[str, float]] = exchange
     earnings: Callable[[str], Earnings | None] = fetch_earnings
+    #: `tasty.fetch_reports`: the earnings report tastytrade lists for each symbol
+    #: that has one, in one request, for a symbol Nasdaq has no date for.
+    reports: Callable[[Iterable[str]], dict[str, EarningsReport]] = fetch_reports
     calendar_week: Callable[[], object] = fetch_calendar_week
     calendar_day: Callable[[date], object] = fetch_calendar_day
-    #: CBOE's answers by symbol, with the epoch second each came
-    #: (`watchlist.IV_RANK_MAX_AGE_S`).
+    #: tastytrade's answers by symbol, a rank or none, with the epoch second each
+    #: came (`watchlist.IV_RANK_MAX_AGE_S`).
     iv_ranks: dict[str, tuple[float, IvRank | None]] = field(default_factory=dict)
 
     @classmethod
     def offline(cls) -> Feeds:
-        return cls(quote=_offline, fx=_offline, bars=_offline, iv_rank=_offline,
-                   earnings=_offline, calendar_week=_offline, calendar_day=_offline)
+        return cls(quote=_offline, fx=_offline, bars=_offline, ranks=_offline,
+                   tasty_exchange=_offline, earnings=_offline, reports=_offline,
+                   calendar_week=_offline, calendar_day=_offline)

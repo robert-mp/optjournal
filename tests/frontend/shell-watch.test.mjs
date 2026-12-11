@@ -30,7 +30,7 @@ const RULES = JSON.parse(readFileSync(new URL("./watch-rules.json", import.meta.
 const PRICES = { job: "bars_daily", role: "prices", label: "daily prices",
   schedule: "Tuesday to Saturday at 12:30 Dublin time, after the statement sync" };
 const UNQUOTED = { ok: true, quotes: {}, failed: [], earnings_asked: 0, asked_at: 0, ranks: {},
-  unranked: [], ranks_failed: [] };
+  unranked: [], ranks_failed: [], ranks_setup: null };
 
 const watched = ["DELL"];
 /* The quotes ask held until `quoted(reply)`, or answered at once with `quotes`. */

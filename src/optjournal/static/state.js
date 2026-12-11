@@ -73,6 +73,11 @@ export async function once(key,draw,send){
   /* A draw that throws still sends the write and hands the key back. */
   try{try{draw();}finally{await send();}}finally{pending.delete(key); draw();}
 }
+/* What one view holds from the server that another's write has made stale, by
+   name: the writer adds it, and the holder asks again and takes it out. Views do
+   not import each other, so this is where Settings tells the Watchlist that the
+   credentials its IV ranks are read with have changed (`'quotes'`). */
+export const STALE=new Set();
 /* The key a run the page asked for is out under, by its job's jobs-block row `j`. */
 export const JOBRUN=j=>'job:'+j.job;
 

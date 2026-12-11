@@ -235,8 +235,8 @@ def rank(series: list[float]) -> Rank | None:
 def min_max_rank(now: float, low: float, high: float) -> float | None:
     """Where `now` sits from `low` (0) to `high` (100); None for a degenerate range.
 
-    The one rank rule, held by `rank` here and by `iv.rank` for CBOE's implied
-    vol. A range of nothing (`high == low`) has no position in it: see `rank`.
+    The one rank rule, held by `rank` here. A range of nothing (`high == low`)
+    has no position in it: see `rank`.
     """
     if high == low:
         return None

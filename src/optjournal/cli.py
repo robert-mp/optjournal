@@ -40,6 +40,7 @@ from optjournal.config import (
     Refused,
     current_version,
     default_home,
+    restarts_itself,
 )
 from optjournal.costs import broker_costs_data, build_costs
 from optjournal.db import SCHEMA_VERSION, is_busy, open_journal, read, write
@@ -537,7 +538,33 @@ def cmd_serve(args) -> int:
     except BindFailed as exc:
         print(f"\n{exc}", file=sys.stderr)
         return EXIT_ERROR
+    if restart and restarts_itself():
+        _start_again()
     return EXIT_RESTART if restart else EXIT_OK
+
+
+def _start_again() -> None:
+    """Replace this process with the command it was started as. Does not return.
+
+    For a `serve` the launcher does not run (`config.restarts_itself`), so the
+    page's Restart now works from a shell and under launchd too: `serve` has
+    stopped its scheduler and closed its listener by now, so the new process
+    binds the same port and loads the code on disk. The same process id, so
+    whatever is waiting on this one, a shell, `uv run` or launchd, keeps waiting
+    on the new one.
+
+    `sys.orig_argv` and not `sys.argv`: under `python -m` the latter holds the
+    module's file, and running that as a script puts the package's own folder at
+    the head of the import path.
+
+    Flushed first, because `exec` runs no exit handler and would drop whatever
+    the log and the two streams still hold.
+    """
+    print("\nRestarting optjournal...\n")
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, *sys.orig_argv[1:]])  # noqa: S606
 
 
 def cmd_prepare(_args) -> int:

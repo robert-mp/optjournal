@@ -291,14 +291,36 @@ def supervised() -> bool:
     return bool(os.environ.get(SUPERVISED_ENV))
 
 
-def cannot_restart() -> str | None:
-    """Why this process cannot restart itself, or None when it can: only the
-    launcher starts it again (`supervised`). The one check, and the one sentence,
-    that every restart the page asks for and the update banner answer with."""
+def cannot_relaunch() -> str | None:
+    """Why the launcher will not start this process again, or None when it will
+    (`supervised`). What an update and a journal import need, since the launcher
+    swaps files in between two runs, and the sentence they are refused with."""
     if supervised():
         return None
     return ("this optjournal was not opened with its Start file, so nothing would start it "
             "again.")
+
+
+#: Whether a process here can replace itself with another and stay the same
+#: process to whatever waits on it. Not on Windows, where `exec` starts a second
+#: process that the console no longer holds.
+REPLACES_ITSELF = os.name == "posix"
+
+
+def restarts_itself() -> bool:
+    """Whether a `serve` asked to restart starts itself again: one the launcher
+    did not start, where it can replace itself with the command it was started as
+    (`cli.cmd_serve`, `REPLACES_ITSELF`), so a shell or launchd keeps waiting on
+    the same process."""
+    return not supervised() and REPLACES_ITSELF
+
+
+def cannot_restart() -> str | None:
+    """Why this process cannot be restarted onto the code on disk, or None when
+    it can: the launcher starts it again, or it starts itself (`restarts_itself`).
+    The one check, and the one sentence, that the page's Restart now answers
+    with."""
+    return None if restarts_itself() else cannot_relaunch()
 
 
 #: Which refusal a `Refused` is: what the page tells refusals apart by, and what
@@ -323,6 +345,7 @@ RefusalKind = Literal[
     "stale",             # a card or a write-up the statements since the page loaded changed
     "stopping",          # a run or a restart asked for once the server has begun to stop
     "symbol",            # a watchlist symbol that is no symbol
+    "tastytrade",        # credentials that cannot be tastytrade's, or that it refused
     "tiles",             # a dashboard arrangement the grid cannot show
     "token",             # a value that cannot be a Flex token
     "written",           # a link that would leave a write-up showing on no card

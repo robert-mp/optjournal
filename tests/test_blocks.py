@@ -1261,6 +1261,23 @@ def test_the_fetched_date_says_whether_it_was_announced(conn, confirmed, source)
     assert row["earnings_in_days"] == 27
 
 
+@pytest.mark.parametrize(("cols", "feed"), [
+    ({"earnings_next": "2026-10-28", "earnings_feed": "tastytrade"}, "tastytrade"),
+    ({"earnings_next": "2026-10-28", "earnings_feed": "nasdaq"}, "nasdaq"),
+    # Fetched before the column existed, when Nasdaq was the only feed.
+    ({"earnings_next": "2026-10-28"}, "nasdaq"),
+    # A typed date is the reader's, whatever a feed stored beside it.
+    ({"earnings_on": "2026-11-05", "earnings_next": "2026-10-28",
+      "earnings_feed": "tastytrade"}, None),
+    ({}, None),
+])
+def test_the_date_in_force_names_the_feed_it_came_from(conn, cols, feed):
+    """The tab prints whose date it is, and either feed can hold it."""
+    _watch_earnings(conn, "BBB", **cols)
+    row = watchlist_data(conn, [], now=datetime(2026, 10, 1, 16, 0, tzinfo=UTC))[0]
+    assert row["earnings_feed"] == feed
+
+
 def test_no_date_anywhere_is_a_null_source(conn):
     """A fund. Absent rather than 'estimated for never'."""
     _watch_earnings(conn, "CCC")

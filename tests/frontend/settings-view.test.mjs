@@ -11,7 +11,7 @@ import { afterEach, beforeEach, mock, test } from "node:test";
 
 import { render } from "./dom.mjs";
 import { setClock } from "../../src/optjournal/static/format.js";
-import { S } from "../../src/optjournal/static/state.js";
+import { S, STALE } from "../../src/optjournal/static/state.js";
 import { P, settingsPanel, settingsView } from "../../src/optjournal/static/settings-view.js";
 
 const NOW = Date.parse("2026-10-21T18:00:00Z") / 1000;
@@ -40,7 +40,9 @@ beforeEach(() => {
   loads = 0; notes = []; posted = [];
   ctx.load = async () => { loads++; draw(); };
   ctx.note = (said, kind) => notes.push([kind, said]);
-  Object.assign(P, { advOpen: false, tiledraft: null, tiledrag: null, held: {}, token: null });
+  Object.assign(P, { advOpen: false, tiledraft: null, tiledrag: null, held: {}, token: null,
+    tasty: null });
+  STALE.clear();
   S.state = {
     dev: false, version: "0.5.4", db: "/j/journal.db", archive: "/j/raw", generated_at: "now",
     statements: [], sync: { last_fetch: null, cooldown_s: 900, cooldown_ends: null },
@@ -119,6 +121,70 @@ test("what Save said of the token holds until the field is typed into", async ()
   one("#tok").value = "a";
   await one("#tok").fire("input");
   assert.equal(one("#tokmsg").textContent, "");
+});
+
+test("tastytrade credentials are sent as a pair, cleared once stored, and the Watchlist is told", async () => {
+  const release = hold();
+  one("#ttsecret").value = " a-secret ";
+  one("#ttrefresh").value = "a-refresh-token\n";
+  const saving = one("#ttsave").fire("click");
+  draw();
+  assert.deepEqual([one("#ttsave").disabled, one("#ttmsg").textContent],
+    [true, "asking tastytrade..."]);
+  await one("#ttsave").fire("click");
+  release({ ok: true, present: true, account: "reader", message: "tastytrade accepted them." });
+  await saving;
+  assert.deepEqual(posted, [["/api/settings/tastytrade",
+    { client_secret: "a-secret", refresh_token: "a-refresh-token" }]]);
+  /* Neither secret is left in a field in a tab left open. */
+  assert.deepEqual([one("#ttsecret").value, one("#ttrefresh").value], ["", ""]);
+  assert.match(one("#ttcheck").parentElement.textContent, /stored for reader/);
+  assert.deepEqual(notes, [["ok", "tastytrade: tastytrade accepted them."]]);
+  assert.ok(STALE.has("quotes"), "the Watchlist is not told to ask for its ranks again");
+});
+
+test("a pair tastytrade refuses keeps both fields and the server's sentence", async () => {
+  const release = hold();
+  one("#ttsecret").value = "a-secret";
+  one("#ttrefresh").value = "a-refresh-token";
+  const saving = one("#ttsave").fire("click");
+  release({ ok: false, kind: "tastytrade", message: "tastytrade refused that pair." });
+  await saving;
+  later();
+  draw();
+  assert.equal(one("#ttmsg").textContent, "tastytrade refused that pair.");
+  assert.deepEqual([P.tasty, STALE.has("quotes"), notes], [null, false, []]);
+  one("#ttsecret").value = "another";
+  await one("#ttsecret").fire("input");
+  assert.equal(one("#ttmsg").textContent, "", "typing ends what the last save said");
+});
+
+test("Save with one tastytrade field empty asks for both and sends nothing", async () => {
+  hold();
+  one("#ttsecret").value = "a-secret";
+  await one("#ttsave").fire("click");
+  draw();
+  assert.deepEqual([one("#ttmsg").textContent, posted],
+    ["paste the client secret and the refresh token first", []]);
+});
+
+test("the tastytrade fields are masked and render no value, and the line says what a check found", async () => {
+  for (const id of ["#ttsecret", "#ttrefresh"]) {
+    const field = one(id);
+    assert.deepEqual([field.getAttribute("type"), field.getAttribute("autocomplete"),
+      field.getAttribute("value")], ["password", "off", null]);
+  }
+  const line = () => one("#ttcheck").parentElement.textContent.replace(/\s+/g, " ");
+  assert.match(line(), /not checked/);
+  for (const [reply, said] of [
+    [{ ok: true, present: false, account: "reader", message: "none" }, /missing \(paste both above\)/],
+    [{ ok: true, present: true, account: "reader", message: "stored" }, /stored for reader/],
+    [{ ok: false, kind: "unreadable", message: "the keyring did not answer." },
+      /unreadable the keyring did not answer\./]]) {
+    globalThis.fetch = async () => ({ ok: true, json: async () => reply });
+    await one("#ttcheck").fire("click");
+    assert.match(line(), said);
+  }
 });
 
 test("what Save said of the token goes when Settings closes", async () => {

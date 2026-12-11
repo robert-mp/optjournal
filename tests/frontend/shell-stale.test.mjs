@@ -12,7 +12,9 @@ serve((method, path) => (path === "/api/state" ? payload
     clock: PAYLOAD.clock, collection: {} }
   : path === "/api/restart" ? new Promise((done) => { restart = done; }) : undefined));
 await boot();
-const RESTART = /^Bitácora was updated while it was running, so the figures on this page may be from the old version\. Close its window and open Start optjournal again\. Restart now$/;
+/* Where the server can restart, the button is the whole instruction: the banner
+   does not also ask for by hand what the button does. */
+const RESTART = /^Bitácora was updated while it was running, so the figures on this page may be from the old version\. Restart it to load the new one\. Restart now$/;
 
 test("a stale server's payload raises the restart banner, with its button", () => {
   assert.match(text("#hold"), RESTART);
@@ -65,11 +67,11 @@ for (const [stamp, said, sent] of [["5", "says its code changed", { ...PAYLOAD, 
   });
 }
 
-test("the banner and a restart that does not come back both say the server's own remedy", async () => {
+test("a restart that does not come back says the server's own remedy, which the banner left to its button", async () => {
   const remedy = "Stop optjournal serve and start it again.";
   payload = { ...STALE, stamp: "7", install: { ...STALE.install, remedy } };
   await advance(60000);
-  assert.equal(text("#hold"), `${SAYS} ${remedy} Restart now`);
+  assert.equal(text("#hold"), `${SAYS} Restart it to load the new one. Restart now`);
   const pressed = press("#restartgo");
   await advance(100);
   restart({ ok: true, boot: "b", wait_s: 3 });

@@ -68,6 +68,7 @@ function event(shape, kind = "open", over = {}) {
 function lc(anchor, status, over = {}) {
   return {
     underlying: "GOOG", label: "Short put", status, anchor, links: [], link_candidates: [],
+    rolls: 0,
     opened_at: "2026-09-24 10:00:00", closed_at: status === "closed" ? "2026-10-09 15:00:00" : null,
     realized_pnl: status === "closed" ? money(100) : null, unrealized: null,
     pnl_estimated: false, events: [], ...over,
@@ -138,6 +139,27 @@ test("an open row's card and the empty row span every column the header draws", 
   assert.equal(Number(one("tr.ldrawer td").getAttribute("colspan")), cols);
   show([lc("a", "open")], { tsearch: "ZZZ" });
   assert.equal(Number(one("td.empty").getAttribute("colspan")), cols);
+});
+
+test("a rolled position says how often beside its name, and a plain one says nothing", () => {
+  show([lc("1", "closed", { rolls: 3 }), lc("2", "open", { rolls: 1 }),
+    lc("3", "open", { rolls: 2 }), lc("4", "closed")]);
+  const said = Object.fromEntries($$("tr[data-topen]").map((tr) => {
+    const mark = tr.querySelector(".rolls");
+    return [tr.dataset.topen, mark && [text(mark), mark.getAttribute("aria-label"),
+      mark.getAttribute("title")]];
+  }));
+  /* "so far" while it is open, since it can roll again. The sentence is the
+     tooltip and the accessible name alike. */
+  assert.deepEqual(said, {
+    1: ["3", "Rolled 3 times", "Rolled 3 times"],
+    2: ["1", "Rolled once so far", "Rolled once so far"],
+    3: ["2", "Rolled twice so far", "Rolled twice so far"],
+    4: null,
+  });
+  const first = (anchor) => text($$("tr[data-topen]").find((tr) =>
+    tr.dataset.topen === anchor).querySelectorAll("td")[0]);
+  assert.deepEqual([first("1"), first("4")], ["▸ GOOG 3", "▸ GOOG"]);
 });
 
 test("an empty list names the trade type in view, whichever the control chose", () => {

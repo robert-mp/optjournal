@@ -12,7 +12,7 @@ import { beforeEach, test } from "node:test";
 import { fieldIds, render } from "./dom.mjs";
 import { meterKnob } from "../../src/optjournal/static/watch.js";
 import { setClock } from "../../src/optjournal/static/format.js";
-import { S } from "../../src/optjournal/static/state.js";
+import { S, STALE } from "../../src/optjournal/static/state.js";
 import { W, loadQuotes, watchView, watchlist } from "../../src/optjournal/static/watch-view.js";
 
 const NOW = Date.parse("2026-10-21T18:00:00Z");
@@ -32,7 +32,7 @@ function row(symbol, over = {}) {
     rv_rank_windows: 130, rv_rank_band: "lower", rv_rank_absent: null, rv_rank_why: null,
     alert_above: null, alert_below: null,
     bx_recent: [8, 10, 9, 11, 12.3], bx_recent_why: null, earnings_date: null, earnings_source: null,
-    earnings_timing: null, earnings_on: null, earnings_in_days: null,
+    earnings_timing: null, earnings_feed: null, earnings_on: null, earnings_in_days: null,
     earnings_when: null, options: [],
     held: false, ...over,
   };
@@ -53,7 +53,7 @@ const PRICES = { job: "bars_daily", role: "prices", label: "daily prices",
 let doc, draws, loads, notes, posts, reply, quoted;
 /* What `/api/quotes` answers when nothing was quoted. */
 const UNQUOTED = { ok: true, quotes: {}, failed: [], earnings_asked: 0, asked_at: 0, ranks: {},
-  unranked: [], ranks_failed: [] };
+  unranked: [], ranks_failed: [], ranks_setup: null };
 const ctx = { draw: () => draw() };
 function draw() { draws++; doc = render(watchlist(), { actions: [watchView.actions], ctx }); }
 function show(rows, view = {}) {
@@ -305,14 +305,15 @@ test("the earnings filter hides only the symbols reporting within 28 days", () =
   }
 });
 
+/* As `/api/quotes` sends them: tastytrade's rank, the level it places and when
+   tastytrade last updated it, three hours before the page's clock. */
 const RANKED = {
-  ranks: { NVDA: { rank: 42.5, iv30: 38.2, low: 30.1, high: 55.4, band: "upper",
-    as_of: "2026-10-20 16:00:00" } },
-  unranked: ["ZZZ"], ranks_failed: ["SPY"],
+  ranks: { NVDA: { rank: 42.5, iv_index: 38.2, band: "upper", as_of: NOW / 1000 - 3 * 3600 } },
+  unranked: ["ZZZ"], ranks_failed: ["SPY"], setup: null,
 };
 
 test("an IV rank chip is offered only once some symbol has a rank to filter on", () => {
-  const none = { ranks: {}, unranked: [], ranks_failed: ["NVDA", "SPY"] };
+  const none = { ranks: {}, unranked: [], ranks_failed: ["NVDA", "SPY"], setup: null };
   for (const ivr of [null, none]) {
     show([row("NVDA"), row("SPY")], { ivr });
     for (const chip of $$("[data-wivr]")) {
@@ -340,15 +341,21 @@ test("an IV rank chip and the sentence naming what it hides word its band alike"
   }
 });
 
-test("every implied vol on the tab says whose it is, with its range and its age", () => {
-  show([row("NVDA")], { wsym: "NVDA", ivr: RANKED });
+test("every implied vol on the tab says whose it is, with its level and its age", () => {
+  show([row("NVDA")], { wsym: "NVDA", ivr: RANKED, quotes: {}, quotesAt: NOW / 1000 });
   const html = watchlist();
-  const source = "CBOE's own 30-day implied vol, ranked between the high and low of that "
-    + "same series over the trailing year. tastytrade's formula, CBOE's numbers, delayed";
+  const source = RULES.ivr_source;
+  assert.match(source, /^tastytrade's own IV rank/);
   assert.equal(html.split(source).length - 1, 3, "the header, the tile and the filter caption");
   const tile = $$(".wkl").find((el) => el.textContent === "ivr · iv rank, 1y");
-  assert.equal(tile.getAttribute("title"), "implied vol is 38.2%, 42.5% of the way from "
-    + "this year's low, 30.1%, to its high, 55.4%. " + source + ", as of 20 Oct 16:00");
+  /* The level and the age travel with the rank. tastytrade sends no year's low or
+     high, so the tile does not claim one. */
+  assert.equal(tile.getAttribute("title"), "implied vol is 38.2%. " + source
+    + ", updated 3h ago");
+  show([row("NVDA")], { wsym: "NVDA", quotes: {}, quotesAt: NOW / 1000,
+    ivr: { ...RANKED, ranks: { NVDA: { rank: 42.5, iv_index: null, band: "upper", as_of: null } } } });
+  assert.equal($$(".wkl").find((el) => el.textContent === "ivr · iv rank, 1y")
+    .getAttribute("title"), source, "a rank sent with no level and no stamp claims neither");
   const realised = $$(".wkl").find((el) => el.textContent === "realised vol");
   assert.match(realised.getAttribute("title"), /40\.0 of 100 against its own year, 20\.0% to 60\.0% over 130 windows/);
 });
@@ -359,14 +366,50 @@ test("the ring's dash says which absence it is, and the tile passes no verdict",
     return $$(".wkf .dim")[0].getAttribute("title");
   };
   assert.equal(why("NVDA", null), "no IV rank yet: it arrives with the quotes, which this "
-    + "tab asks for as it opens and every 5 minutes. It costs two requests per symbol, "
-    + "so only an open Watchlist spends them");
-  assert.equal(why("ZZZ", RANKED), "CBOE has no IV rank for ZZZ: it does not carry it, quotes "
-    + "no implied vol for it, or its implied vol was flat all year. Nothing to fix");
+    + "tab asks for as it opens and every 5 minutes. It costs a request to tastytrade, "
+    + "so only an open Watchlist asks");
+  assert.equal(why("ZZZ", RANKED), "tastytrade has no IV rank for ZZZ. Nothing to fix");
+  /* No working credentials: the server's own sentence, which names Settings, and
+     no "try again", which would change nothing. tastytrade's none still says so. */
+  const unset = { ranks: {}, unranked: ["ZZZ"], ranks_failed: [],
+    setup: "no tastytrade credentials are stored: add them in Settings" };
+  assert.equal(why("NVDA", unset), unset.setup);
+  assert.equal(why("ZZZ", unset), "tastytrade has no IV rank for ZZZ. Nothing to fix");
   assert.equal(why("SPY", RANKED), "the IV rank request for SPY failed. Press Refresh "
     + "prices to try again");
   show([row("NVDA")], { wsym: "NVDA", ivr: RANKED });
   assert.doesNotMatch(watchlist(), /[Ee]levated|favou?red/);
+});
+
+test("a watchlist whose ranks wait on credentials says so in its header, with the way to Settings", () => {
+  const setup = "no tastytrade credentials are stored: add the client secret and the "
+    + "refresh token in Settings";
+  show([row("NVDA")], { ivr: { ranks: {}, unranked: [], ranks_failed: [], setup } });
+  const way = one("button[data-settings]");
+  assert.deepEqual([way.textContent, way.getAttribute("title")],
+    ["IV rank: connect tastytrade", setup]);
+  /* None once the credentials work, and none before anything was asked. */
+  for (const ivr of [null, RANKED]) {
+    show([row("NVDA")], { ivr });
+    assert.equal(one("button[data-settings]"), null);
+  }
+});
+
+test("an earnings date tastytrade listed says so, in the server's words, and Nasdaq's still names Zacks", () => {
+  const dated = (symbol, source, feed, over = {}) => row(symbol, { earnings_date: "2026-11-04",
+    earnings_in_days: 14, earnings_when: "14d", earnings_source: source, earnings_feed: feed,
+    ...over });
+  show([dated("A", CONFIRMED, "tastytrade", { earnings_timing: "after close" }),
+    dated("B", ESTIMATED, "tastytrade"), dated("C", CONFIRMED, "nasdaq"),
+    dated("D", ESTIMATED, "nasdaq")]);
+  const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].children[0]);
+  assert.deepEqual(cells.map((c) => [c.textContent, c.getAttribute("title")]), [
+    ["14d", `4 Nov after close, ${RULES.earnings_listed.confirmed}`],
+    ["~14d", `4 Nov, ${RULES.earnings_listed.estimated}`],
+    ["14d", `4 Nov, ${RULES.earnings_said.confirmed}`],
+    ["~14d", `4 Nov, ${RULES.earnings_said.estimated}`]]);
+  assert.match(RULES.earnings_listed.estimated, /tastytrade.*may be an estimate/);
+  assert.doesNotMatch(RULES.earnings_listed.confirmed + RULES.earnings_listed.estimated, /Zacks/);
 });
 
 test("exactly one row is open, and its drawer is the row under it", () => {
@@ -595,19 +638,30 @@ test("a redraw while quotes are out draws Refresh busy, and a press then asks no
   assert.deepEqual([posts.map((p) => p.path), refresh()], [["/api/quotes"], [false, false]]);
 });
 
+test("credentials saved in Settings make the quotes due at once, until they are asked", async () => {
+  show([row("NVDA")], { wqat: NOW });
+  const [poll] = watchView.polls;
+  assert.equal(poll.due(), false, "asked a moment ago");
+  STALE.add("quotes");
+  assert.equal(poll.due(), true);
+  quoted = { ...UNQUOTED, asked_at: NOW / 1000 };
+  await poll.run(ctx);
+  assert.deepEqual([STALE.has("quotes"), poll.due()], [false, false]);
+});
+
 test("a quote reply sets the prices and the ranks, and says what failed", async () => {
   show([row("NVDA"), row("SPY")], { wqat: 0 });
   quoted = { ok: true, quotes: { NVDA: { price: 1, at: 1 } }, earnings_asked: 0, failed: ["SPY"],
     asked_at: NOW / 1000, ranks: {}, unranked: [], ranks_failed: [] };
   await loadQuotes(true, ctx);
   assert.deepEqual([W.quotesAt, W.ivr, W.wqat],
-    [NOW / 1000, { ranks: {}, unranked: [], ranks_failed: [] }, NOW]);
+    [NOW / 1000, { ranks: {}, unranked: [], ranks_failed: [], setup: null }, NOW]);
   assert.deepEqual(notes, [["warn", "No quote for SPY"]]);
 });
 
 test("a refused quote ask keeps the quotes and ranks in hand and says the server's sentence", async () => {
   const quotes = { NVDA: { price: 201.5, at: NOW / 1000 - 60 } };
-  const ivr = { ranks: { NVDA: { rank: 42 } }, unranked: [], ranks_failed: [] };
+  const ivr = { ranks: { NVDA: { rank: 42 } }, unranked: [], ranks_failed: [], setup: null };
   show([row("NVDA")], { wqat: 0, quotes, quotesAt: NOW / 1000 - 60, ivr });
   globalThis.fetch = async () => ({ ok: false, status: 503,
     json: async () => ({ ok: false, kind: "locked", message: "the journal is locked by another writer; try again in a moment." }) });
@@ -654,8 +708,8 @@ test("with quotes in hand, only a new watch asks for them again: a save or a rem
 test("a removed symbol that is watched again draws no quote while its ask is out", async () => {
   const wq = { price: 201.5, at: NOW / 1000 - 60, name: "NVIDIA Corp" };
   const reply0 = { quotes: { NVDA: wq },
-    ranks: { NVDA: { rank: 61.5, iv30: 40, low: 20, high: 70, as_of: "2026-12-04T20:00" } },
-    unranked: ["NVDA"], ranks_failed: ["NVDA"] };
+    ranks: { NVDA: { rank: 61.5, iv_index: 40, as_of: NOW / 1000 - 3600 } },
+    unranked: ["NVDA"], ranks_failed: ["NVDA"], setup: null };
   show([row("NVDA")], { wsym: "NVDA", quotes: reply0.quotes, quotesAt: NOW / 1000 - 60,
     ivr: reply0, wqat: NOW - 60000 });
   assert.ok(drawn().includes("61.5"), "the rank is drawn before the removal");
@@ -687,19 +741,20 @@ test("a removed symbol that is watched again draws no quote while its ask is out
   await adding;
   assert.ok(!text.includes("201.50") && !text.includes("NVIDIA")
     && !text.includes("61.5") && stale, text);
-  assert.ok(!/request for NVDA failed|CBOE has no IV rank/.test(why), why);
+  assert.ok(!/request for NVDA failed|tastytrade has no IV rank/.test(why), why);
   assert.equal(reloaded.length, 2);
   assert.ok(reloaded.every((t) => !t.includes("61.5")), "a reload drew the removed symbol's old rank");
 });
 
 /* Four watched symbols' quotes and ranks, NVDA ranked beside SPY, QQQ with no rank
-   from CBOE and AMD's rank request failed. */
+   at tastytrade and AMD's rank request failed. */
 const PRICE = { NVDA: 201.5, SPY: 580.1, QQQ: 495.2, AMD: 160.3 };
 const FOUR = Object.keys(PRICE);
 const quotesOf = (symbols) => Object.fromEntries(symbols.map((s) => [s, { price: PRICE[s], at: NOW / 1000 - 60 }]));
 const ranksOf = (symbols) => ({ ranks: Object.fromEntries(symbols.filter((s) => s === "NVDA" || s === "SPY")
-  .map((s) => [s, { rank: 50, iv30: 30, low: 20, high: 40, as_of: "2026-10-20T20:00" }])),
-unranked: symbols.filter((s) => s === "QQQ"), ranks_failed: symbols.filter((s) => s === "AMD") });
+  .map((s) => [s, { rank: 50, iv_index: 30, as_of: NOW / 1000 - 3600 }])),
+unranked: symbols.filter((s) => s === "QQQ"), ranks_failed: symbols.filter((s) => s === "AMD"),
+setup: null });
 
 test("a removal forgets the removed symbol's quote and rank and leaves every other symbol's", async () => {
   show(FOUR.map((s) => row(s)), { wsym: "NVDA", quotes: quotesOf(FOUR), quotesAt: NOW / 1000 - 60,

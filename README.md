@@ -115,7 +115,11 @@ tracked files stop it before it touches the network (untracked files, such as th
 then migrates the journal with the new code, or, while optjournal is running,
 leaves the migration to the restart it asks for.
 
-Restart a running `serve` afterwards; the command says so.
+Restart a running `serve` afterwards; the command says so, and so does the page,
+in a banner with a **Restart now** button. Opened with its Start file, the
+launcher starts optjournal again; a `serve` run from a shell or under launchd
+starts itself again in place, as the same process (macOS and Linux; run by hand on
+Windows it has to be stopped and started).
 
 ## Commands
 
@@ -153,6 +157,7 @@ optjournal friction --month 2026-08       one month (or a year: 2026)
 | Flex token | OS keyring | `optjournal setup`, or Settings in the page |
 | Flex Query ID | `.optjournal.json` | `optjournal setup`, or Settings in the page |
 | Confirms Query ID | `.optjournal.json` | Settings in the page, or `$OPTJOURNAL_CONFIRM_QUERY_ID`, which outranks it. Optional |
+| tastytrade client secret and refresh token | OS keyring | Settings in the page. Optional: the Watchlist's IV rank and earnings dates |
 | Database, archive, settings | the journal's home (below) | `--db` / `--archive`, `$OPTJOURNAL_HOME` |
 
 The query id can also come from `--query-id` or `$OPTJOURNAL_QUERY_ID`. The
@@ -166,6 +171,22 @@ if that already holds a journal, so a git clone that keeps its journal beside th
 code works untouched. Otherwise it is the per-user folder, which is where a
 download's journal lives (`$XDG_DATA_HOME/optjournal`, else
 `~/.local/share/optjournal`, on Linux).
+
+### The Watchlist's IV rank and earnings dates
+
+The IV rank on the Watchlist is tastytrade's own figure, the one their platform
+shows, read from their API with your account. It is optional: without it the
+column is not drawn. Connected, tastytrade is also the second source for an
+earnings date: Nasdaq is asked first, because it says whether a date is announced
+or estimated, and tastytrade fills in a symbol Nasdaq has no date for. A date you
+typed outranks both. To connect it, on tastytrade's website go to Manage → My
+Profile → API → OAuth Applications and create an OAuth client with the **read**
+scope only: the journal never places an order. The redirect URI can be any
+address on localhost, since a personal grant never uses it. Save the client
+secret it shows once, then use Manage → Create Grant on that client for the
+refresh token, and paste both into Settings. Saving asks tastytrade whether it
+accepts them and stores nothing it refuses. To cut the journal off, delete the
+grant there.
 
 ## Publishing an update
 
@@ -231,7 +252,8 @@ Nothing is uploaded. What lives on disk:
   copies of itself in `snapshots/`, taken before a migration and after a sync
   that brought new fills or cash rows.
 - The Flex token lives in the OS keyring only. It is never a file in this tree
-  and never printed.
+  and never printed. The tastytrade client secret and refresh token are kept
+  the same way.
 
 ## Development
 

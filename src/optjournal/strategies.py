@@ -213,6 +213,14 @@ class Card:
         return [leg for event in self.events for leg in event.legs]
 
     @property
+    def rolls(self) -> int:
+        """How many times the position was rolled: its roll events, and each hand
+        link, which is a roll placed too far apart for the window to read as one
+        (`campaigns.Campaign.links`)."""
+        return (sum(event.kind == "roll" for event in self.events)
+                + len(self.campaign.links))
+
+    @property
     def money(self) -> FillMoney:
         """Charged from the same leaf rows again, through every event's orders."""
         return fill_money(self.legs)
@@ -423,6 +431,7 @@ class LifecycleData(TypedDict):
     filed: str | None
     links: list[list[str]]
     link_candidates: list[str]
+    rolls: int
     realized_pnl: MoneyData | None
     pnl_estimated: bool
     unrealized: MoneyData | None
@@ -472,6 +481,9 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         "links": [list(pair) for pair in camp.links],
         # The anchors of the cards a link from this one would be accepted with.
         "link_candidates": candidates.get(card.anchor, []),
+        # How many times it was rolled, so the Trades row says so without the
+        # card being opened (`Card.rolls`).
+        "rolls": card.rolls,
         "realized_pnl": payload_of(card.realized_pnl),
         "pnl_estimated": card.money.realized_pnl.estimated,
         "unrealized": payload_of(card.unrealized),

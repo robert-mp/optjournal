@@ -4,7 +4,8 @@
    not someone configuring. */
 
 import {ago, esc, infoTip, plural, serverNow, shortDay} from './format.js';
-import {$, JOBRUN, S, TILE_LABELS, api, cooldownLeft, jobFor, once, pending, tileKeys} from './state.js';
+import {$, JOBRUN, S, STALE, TILE_LABELS, api, cooldownLeft, jobFor, once, pending, tileKeys}
+  from './state.js';
 
 /* The panel's own state: whether Advanced is open (see the `#adv` toggle), the
    tile chooser's draft and the row being dragged, and the status words a redraw
@@ -14,7 +15,21 @@ export const P={advOpen:false,tiledraft:null,tiledrag:null,held:{},
      button, or a save's reply). Never on the payload: a keyring read takes
      seconds (measured in keychain.py), so it is asked for by a button, and the
      answer stands across reloads until the reader asks again. Null until then. */
-  token:null};
+  token:null,
+  /* The same, for the tastytrade credentials the Watchlist's IV rank is read
+     with, as `/api/settings/tastytrade` last answered. */
+  tasty:null};
+
+/* Whether tastytrade credentials are stored, in words, as the token's line says
+   it: presence only, and null is nobody having asked yet. */
+function tastyLine(tok){
+  return tok===null?`<span class="dim2">not checked</span>`
+    :tok.present===true
+      ?`<span class="pos">stored</span> <span class="dim">for ${esc(tok.account)}</span>`
+    :tok.present===false
+      ?`<span class="neg">missing</span> <span class="dim">(paste both above)</span>`
+    :`<span class="neg">unreadable</span> <span class="dim">${esc(tok.message)}</span>`;
+}
 
 export function settingsPanel(){
   const st=S.state, se=st.settings;
@@ -41,8 +56,9 @@ export function settingsPanel(){
   return `<div class="card">
     <div class="crow"><div><h2>Settings</h2>
       <div class="sub">Stored beside the journal in <code>.optjournal.json</code>,
-      so they survive a restart. The Flex <b>token</b> is the exception: it goes to
-      the OS keyring, and this page can replace it but never read it back.
+      so they survive a restart. The Flex <b>token</b> and the tastytrade
+      credentials are the exception: they go to the OS keyring, and this page can
+      replace them but never read them back.
       </div></div></div>
 
     <h2 class="sub3">IBKR connection</h2>
@@ -96,6 +112,37 @@ export function settingsPanel(){
      it was given, and only a real fetch can say whether IBKR still accepts it. A
      save says when that fetch comes, and the dot on the Sync button says how it
      went.`
+    )}</div>
+
+    <h2 class="sub3 mt-s7">tastytrade connection</h2>
+    <div class="setrow">
+      <label class="flabel" for="ttsecret">Client secret</label>
+      <input id="ttsecret" class="tin mono" type="password" autocomplete="off"
+        placeholder="paste to replace">
+    </div>
+    <div class="setrow mt-s6">
+      <label class="flabel" for="ttrefresh">Refresh token</label>
+      <input id="ttrefresh" class="tin mono" type="password" autocomplete="off"
+        placeholder="paste to replace">
+      <button class="setbtn" id="ttsave"${pending.has('tasty')?' disabled':''}>Save</button>
+      <span id="ttmsg" class="dim">${pending.has('tasty')?'asking tastytrade...'
+        :esc(heldNote('ttmsg'))}</span>
+    </div>
+    <div class="setrow">
+      <span class="flabel"></span>
+      <span>${tastyLine(P.tasty)}</span>
+      <button class="setbtn" id="ttcheck"${pending.has('tasty-check')?' disabled':''}>Check keyring</button>
+      <span class="dim">presence only, and never the values</span>
+    </div>
+    <div class="note">Optional. The Watchlist's <b>IV rank</b> is tastytrade's own
+    figure, and it is read with these.${infoTip(
+    `On tastytrade's website, under Manage → My Profile → API → OAuth Applications,
+     create an OAuth client with the <b>read</b> scope only: this journal never
+     places an order. Its client secret is shown once.
+     <br><br>Then <b>Manage → Create Grant</b> on that client shows the refresh
+     token.
+     <br><br>Saving asks tastytrade whether it accepts the pair, and stores
+     nothing it refuses. To cut the journal off, delete the grant there.`
     )}</div>
 
     ${tileChooser()}
@@ -367,7 +414,8 @@ function moveTile(key,to,ctx){
 const edited=(el,ev,ctx)=>{if(unhold(el.id+'msg')) ctx.draw();};
 
 /* The panel behind the cog, which the shell draws above any tab while it is open. */
-export const settingsView={render:settingsPanel,preserve:()=>['qid','cqid','tok'],actions:{
+export const settingsView={render:settingsPanel,
+  preserve:()=>['qid','cqid','tok','ttsecret','ttrefresh'],actions:{
   change:{'data-tilecheck':(el,ev,ctx)=>{
     P.tiledraft=tileDraft().map(dr=>dr.key===el.dataset.tilecheck?{...dr,on:el.checked}:dr);
     ctx.draw();}},
@@ -386,7 +434,9 @@ export const settingsView={render:settingsPanel,preserve:()=>['qid','cqid','tok'
      `TICK_MS`) while collection runs, and the details it points the reader to are
      in here. */
   toggle:{'#adv':el=>{P.advOpen=el.open;}},
-  input:{'#tok':edited,'#qid':edited,'#cqid':edited},
+  input:{'#tok':edited,'#qid':edited,'#cqid':edited,
+    '#ttsecret':(el,ev,ctx)=>{if(unhold('ttmsg')) ctx.draw();},
+    '#ttrefresh':(el,ev,ctx)=>{if(unhold('ttmsg')) ctx.draw();}},
   click:{
     /* The cog's press while the panel is open, the one that closes it: what the
        panel held goes with it. */
@@ -451,6 +501,40 @@ export const settingsView={render:settingsPanel,preserve:()=>['qid','cqid','tok'
        again meanwhile. The answer is held in the panel's state so the next redraw
        still shows it, and never persisted, because a keyring can change under a
        running server. */
+    '#ttsave':(el,ev,ctx)=>{
+      const fields=[$('#ttsecret'),$('#ttrefresh')];
+      const [client_secret,refresh_token]=fields.map(f=>f.value.trim());
+      if(!client_secret||!refresh_token){
+        holdNote('ttmsg','paste the client secret and the refresh token first',Infinity);
+        return;
+      }
+      unhold('ttmsg');
+      return once('tasty',ctx.draw,async()=>{
+        /* Its own endpoint, like the Flex token's and for its reason: these go to
+           the OS keyring, not to the settings file. */
+        const tok=await api('/api/settings/tastytrade',
+          {method:'POST',body:{client_secret,refresh_token}});
+        /* The SERVER's message, held so no redraw wipes it, and the fields keep
+           what was pasted, so one stray character is fixed in place. */
+        if(!tok.ok){holdNote('ttmsg',tok.message,Infinity); return;}
+        /* CLEARED, so neither secret sits in a form field in a tab left open.
+           Kept where the reader corrected one while the save was out. */
+        [[client_secret,'#ttsecret'],[refresh_token,'#ttrefresh']].forEach(([sent,id])=>{
+          const field=$(id); if(field&&field.value.trim()===sent) field.value='';});
+        P.tasty=tok;
+        /* The ranks these were saved for: the Watchlist asks again at once where
+           it is open, and as it opens otherwise. */
+        STALE.add('quotes');
+        ctx.note('tastytrade: '+tok.message,'ok');
+      });
+    },
+    /* As `#tokcheck` below: a keyring read, out in the write map so a redraw does
+       not offer it again meanwhile. */
+    '#ttcheck':(el,ev,ctx)=>once('tasty-check',ctx.draw,async()=>{
+      const tok=await api('/api/settings/tastytrade');
+      if(tok.kind==='unreachable') ctx.note('Could not check the keyring: '+tok.message,'bad');
+      else P.tasty=tok;
+    }),
     '#tokcheck':(el,ev,ctx)=>once('token-check',ctx.draw,async()=>{
       const tok=await api('/api/settings/token');
       if(tok.kind==='unreachable') ctx.note('Could not check the keyring: '+tok.message,'bad');

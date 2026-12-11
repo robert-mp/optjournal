@@ -54,7 +54,7 @@ from optjournal.config import (
     Home,
     Refused,
     Swap,
-    cannot_restart,
+    cannot_relaunch,
     current_version,
     is_clone,
     project,
@@ -154,9 +154,9 @@ def latest_release() -> Release:
 
 def cannot_apply(root: Path) -> str | None:
     """Why this install cannot update itself from a release, or None: why no
-    release can be staged into it, or why the server cannot restart to swap one
-    in."""
-    return _cannot_stage(root) or cannot_restart()
+    release can be staged into it, or why no launcher would swap one in between
+    two runs."""
+    return _cannot_stage(root) or cannot_relaunch()
 
 
 def _cannot_stage(root: Path) -> str | None:

@@ -22,6 +22,10 @@ throttled, a 500) is a failure, and so is a reply that does not read as a date
 Nasdaq rather than Yahoo, whose endpoints this journal reaches carry no earnings
 date: the chart meta block has no earnings key, its ``events`` parameter serves
 dividends and splits, and ``quoteSummary`` answers 401.
+
+Not the only feed: for a symbol this one has no date for, or could not be asked
+about, tastytrade's is used where the reader has connected it
+(`tasty.fetch_reports`, `watchlist.refresh_earnings`).
 """
 
 from __future__ import annotations
@@ -46,7 +50,8 @@ class Earnings:
     day: str
     #: True when the company has announced it; False for Zacks' estimate.
     confirmed: bool
-    #: "before open", "after close", or None when the source does not say.
+    #: "before open", "during market hours", "after close", or None when the
+    #: source does not say.
     timing: str | None
 
 

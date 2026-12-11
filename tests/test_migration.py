@@ -91,6 +91,31 @@ def test_a_released_journal_opens_to_a_fresh_journals_schema(release, tmp_path):
     assert [c[1] for c in runs] == [*names, "cause", "gave_back"]
 
 
+def test_a_released_journal_keeps_its_earnings_dates_and_gains_their_feed(release, tmp_path):
+    """Version 27 adds `watchlist.earnings_feed`. A date fetched before it stays,
+    with no feed named, which the tab reads as Nasdaq's, the only feed there was.
+    A journal that already holds the column, as one a development copy opened
+    does, is left as it is."""
+    path = copied(release, tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("INSERT OR REPLACE INTO watchlist (symbol, added_at, earnings_next,"
+                     " earnings_confirmed) VALUES ('ZZZ', '2026-01-01', '2026-10-28', 1)")
+        conn.commit()
+    opened(path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT earnings_next, earnings_confirmed, earnings_feed"
+                            " FROM watchlist WHERE symbol = 'ZZZ'").fetchone() == (
+            "2026-10-28", 1, None)
+        conn.execute("UPDATE watchlist SET earnings_feed = 'tastytrade' WHERE symbol = 'ZZZ'")
+        conn.execute("DELETE FROM schema_version WHERE version = ?", (SCHEMA_VERSION,))
+        conn.commit()
+    opened(path)
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT earnings_feed FROM watchlist WHERE symbol = 'ZZZ'"
+                            ).fetchone() == ("tastytrade",)
+    assert stamp(path) == SCHEMA_VERSION
+
+
 def test_a_first_open_that_stopped_before_its_stamp_opens_to_a_fresh_journals_schema(
         tmp_path):
     """The schema script commits as it runs, so a first open that stops before its
@@ -650,6 +675,8 @@ VIEWS_BY_VERSION = {
 
 VIEWS_BY_VERSION[26] = {name: sql for name, sql in VIEWS_BY_VERSION[25].items()
                         if name != "current_option_positions"}
+# Version 27 adds a watchlist column and changes no view.
+VIEWS_BY_VERSION[27] = VIEWS_BY_VERSION[26]
 
 
 def test_the_live_views_are_the_views_of_the_current_schema_version():

@@ -36,10 +36,10 @@ from optjournal.db import open_journal, upsert
 from optjournal.db import write as unit
 from optjournal.earnings import Earnings
 from optjournal.feeds import Feeds
-from optjournal.iv import IvRank
 from optjournal.iv import band as iv_band
 from optjournal.net import FetchError
 from optjournal.outcome import plural
+from optjournal.tasty import CredentialsMissing, CredentialsRefused
 from optjournal.trend import bucket, bxtrender_short
 from optjournal.vol import (
     WEEK_SESSIONS,
@@ -67,6 +67,9 @@ SYMBOL_LENGTH = 24
 #: Whose a row's earnings date is (`WatchRow.earnings_source`).
 EarningsSource = Literal["typed", "confirmed", "estimated"]
 
+#: Which feed a fetched earnings date came from (`WatchRow.earnings_feed`).
+EarningsFeed = Literal["nasdaq", "tastytrade"]
+
 #: What an estimated earnings date is printed after, on the tab and in `optjournal
 #: watch`, so a guess never reads as a known date.
 EARNINGS_MARK = "~"
@@ -78,12 +81,21 @@ EARNINGS_SAID: dict[EarningsSource, str] = {
     "estimated": "estimated by Zacks from past reporting dates, not yet announced",
 }
 
+#: The same for a date tastytrade listed, which does not say which kind its date
+#: is (`tasty`): one with a release time is taken as announced, and one without
+#: says it may not be.
+EARNINGS_LISTED: dict[Literal["confirmed", "estimated"], str] = {
+    "confirmed": "listed by tastytrade with its release time",
+    "estimated": "listed by tastytrade with no release time yet, so it may be an estimate",
+}
+
 #: Whose earnings date a row counts down to, as the tab's two tips and `optjournal
-#: watch` say it: a recorded one wins over the fetched one (`watchlist_data`).
+#: watch` say it: a recorded one wins over a fetched one, and Nasdaq's over
+#: tastytrade's (`watchlist_data`, `refresh_earnings`).
 EARNINGS_WHOSE = (
     "Earnings dates are the ones you recorded, else the ones Nasdaq lists from Zacks, "
-    f"and {EARNINGS_MARK} marks Zacks' estimate from past reporting dates rather than a "
-    "date the company announced"
+    f"else the ones tastytrade lists, and {EARNINGS_MARK} marks an estimate rather than "
+    "a date the company announced"
 )
 
 #: The columns a write may set, in the order the upsert names them. A tuple
@@ -210,8 +222,8 @@ def symbols(conn: sqlite3.Connection) -> list[str]:
 #: per symbol per day is what that is worth.
 EARNINGS_MAX_AGE_S = 20 * 3600
 
-#: How long a fetched IV rank is reused. CBOE's quotes are delayed and its
-#: trailing-year bounds move once a day.
+#: How long a fetched IV rank is reused. tastytrade's figures move with the
+#: session, and the watchlist refreshes far more often than they change.
 IV_RANK_MAX_AGE_S = 15 * 60
 
 #: Requests in flight at once on a quote refresh. Measured live on 2026-10-16,
@@ -227,6 +239,15 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     none, and an answered symbol is stamped as checked. A failed fetch keeps the
     stored date and its stale stamp, so the next refresh asks again rather than
     a dead endpoint staying silent behind it for a day.
+
+    NASDAQ FIRST, THEN TASTYTRADE FOR WHAT IS LEFT. Nasdaq says in words whether
+    a date is announced or estimated, which tastytrade's reply does not (`tasty`),
+    so it stays the first feed. The symbols it gave no date for, or could not be
+    asked about, go to tastytrade in one request, where the reader has connected
+    it. tastytrade lists the next report or the most recent one, so a date already
+    past is no answer; and its date counts as announced only when it carries a
+    release time, the one thing that set the announced dates apart in the reply
+    measured. `earnings_feed` keeps which answered.
 
     EVERY FETCH FIRST, THEN EVERY WRITE in one unit of work. A fetch can take up
     to `net.TIMEOUT_S`, and writing after each one would hold the journal's write
@@ -261,36 +282,54 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
             # Above debug: the reply counts only what was stored, so a dead endpoint
             # shows nowhere else.
             log.warning("earnings %s failed: %s", name, exc)
+    undated = [name for name in due if found.get(name) is None]
+    try:
+        listed = feeds.reports(undated) if undated else {}
+    except (CredentialsMissing, CredentialsRefused):
+        # Not connected: Nasdaq's answers stand alone, as they always did.
+        listed = {}
+    except FetchError as exc:
+        log.warning("tastytrade earnings for %s failed: %s", ", ".join(undated), exc)
+        listed = {}
+    today = clock.today(now).isoformat()
+    theirs: set[str] = set()
+    for name, report in listed.items():
+        if report.day >= today:
+            found[name] = Earnings(day=report.day, confirmed=report.timing is not None,
+                                   timing=report.timing)
+            theirs.add(name)
     with unit(db_path) as conn:
         for name, answer in found.items():
+            feed: EarningsFeed | None = (
+                None if answer is None else "tastytrade" if name in theirs else "nasdaq")
             conn.execute(
                 "UPDATE watchlist SET earnings_next = ?, earnings_confirmed = ?,"
-                " earnings_timing = ?, earnings_checked_at = ? WHERE symbol = ?",
+                " earnings_timing = ?, earnings_feed = ?, earnings_checked_at = ?"
+                " WHERE symbol = ?",
                 (answer.day if answer else None,
                  (1 if answer.confirmed else 0) if answer else None,
-                 answer.timing if answer else None,
+                 answer.timing if answer else None, feed,
                  stamp, name),
             )
     return len(found)
 
 
 class IvRankData(TypedDict):
-    """CBOE's IV rank for one symbol, with the bounds it was read against."""
+    """tastytrade's IV rank for one symbol, with the level it places."""
 
     rank: float
-    iv30: float
-    low: float
-    high: float
+    iv_index: float | None
     band: str | None
-    as_of: str
+    as_of: int | None
 
 
 class Ranked(TypedDict):
-    """The IV ranks asked, and the two absences told apart (`_iv_ranks`)."""
+    """The IV ranks asked, and why one is absent (`_iv_ranks`)."""
 
     ranks: dict[str, IvRankData]
     unranked: list[str]
     ranks_failed: list[str]
+    ranks_setup: str | None
 
 
 class QuoteData(TypedDict):
@@ -311,59 +350,59 @@ class QuoteReply(Ranked):
     asked_at: int
 
 
-def _iv_ranks(watched: list[str], feeds: Feeds, *, pool: ThreadPoolExecutor) -> Ranked:
-    """CBOE's IV rank per symbol, and the two absences told apart.
+def _iv_ranks(watched: list[str], feeds: Feeds) -> Ranked:
+    """tastytrade's IV rank per symbol, and why one is absent.
 
-    THREE OUTCOMES, not two. A symbol can rank; or CBOE can answer that it has no
-    rank for it, which is an ANSWER and belongs in `unranked`; or the request can
-    fail, which is a FAILURE and belongs in `ranks_failed`. Collapsing the last two
-    would let a server having a bad minute render as "this symbol has no options",
-    which is a false statement about the reader's own watchlist. `iv.fetch_iv_rank`
-    draws the same line one level down: None for CBOE's answer, raise for anything
-    else, a reply it cannot read included.
+    ONE request for every symbol whose answer is older than `IV_RANK_MAX_AGE_S`.
+    An answer, a rank or tastytrade's none, is kept in `feeds.iv_ranks` with the
+    time it was fetched (`clock.now`); a failure is not kept, so the next refresh
+    asks again, and a symbol answered earlier keeps its rank through it.
 
-    An answer, a rank or CBOE's none, is kept in `feeds.iv_ranks` for
-    `IV_RANK_MAX_AGE_S` with the time it was fetched (`clock.now`); a failure is
-    not kept, so the next refresh asks again.
+    THREE ABSENCES. `unranked` is tastytrade's answer: it has no rank for the
+    symbol. `ranks_failed` is a request that failed, kept apart so a server
+    having a bad minute does not render as "this symbol has no options", which is
+    a false statement about the reader's own watchlist. `ranks_setup` is a
+    sentence, set when no rank can come back until the reader saves tastytrade
+    credentials: none stored, or tastytrade refused them. It leaves `ranks_failed`
+    empty, since asking again would change nothing.
     """
     held = feeds.iv_ranks
-
-    def ask(name: str) -> IvRank | None:
-        kept = held.get(name)
-        if kept is not None and clock.now().timestamp() - kept[0] < IV_RANK_MAX_AGE_S:
-            return kept[1]
-        got = feeds.iv_rank(name)
-        held[name] = (clock.now().timestamp(), got)
-        return got
-
-    asked = {name: pool.submit(ask, name) for name in watched}
-    ranks: dict[str, IvRankData] = {}
-    unranked: list[str] = []
-    ranks_failed: list[str] = []
-    for name in watched:
+    now = clock.now().timestamp()
+    out: Ranked = {"ranks": {}, "unranked": [], "ranks_failed": [], "ranks_setup": None}
+    due = [name for name in watched
+           if name not in held or now - held[name][0] >= IV_RANK_MAX_AGE_S]
+    unanswered: set[str] = set()
+    if due:
         try:
-            got = asked[name].result()
+            got = feeds.ranks(due)
+        except (CredentialsMissing, CredentialsRefused) as exc:
+            out["ranks_setup"] = str(exc)
+            unanswered = set(due)
         except FetchError as exc:
-            log.debug("iv rank %s failed: %s", name, exc)
-            ranks_failed.append(name)
+            log.warning("tastytrade IV ranks failed: %s", exc)
+            unanswered = set(due)
+            out["ranks_failed"] = list(due)
+        else:
+            for name in due:
+                held[name] = (now, got.get(name))
+    for name in watched:
+        if name in unanswered:
             continue
-        if got is None:
-            unranked.append(name)
+        kept = held[name][1]
+        if kept is None:
+            out["unranked"].append(name)
             continue
-        ranks[name] = {
-            "rank": got.rank,
-            "iv30": got.iv30,
-            #: The bounds travel WITH the rank. The same 76.7 inside a two-point
-            #: year is a different fact from one inside a seventy-point year, and
-            #: without them on screen the figure cannot be reproduced or doubted.
-            "low": got.low,
-            "high": got.high,
-            "band": iv_band(got.rank),
-            #: CBOE's own stamp, not the moment of the fetch: outside market hours
-            #: this endpoint keeps serving the last session's reading.
-            "as_of": got.as_of,
+        out["ranks"][name] = {
+            "rank": kept.rank,
+            #: The level travels WITH the rank: a high rank on a modest implied
+            #: vol is a different fact from one on a high implied vol.
+            "iv_index": kept.iv_index,
+            "band": iv_band(kept.rank),
+            #: tastytrade's own stamp, not the moment of the fetch: outside
+            #: market hours it keeps serving the last session's reading.
+            "as_of": kept.as_of,
         }
-    return {"ranks": ranks, "unranked": unranked, "ranks_failed": ranks_failed}
+    return out
 
 
 def quotes(db_path: Path, feeds: Feeds) -> QuoteReply:
@@ -383,7 +422,8 @@ def quotes(db_path: Path, feeds: Feeds) -> QuoteReply:
     earnings_asked = refresh_earnings(db_path, watched, feeds)
     with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
         asked = {name: pool.submit(feeds.quote, name) for name in watched}
-        ranked = _iv_ranks(watched, feeds, pool=pool)
+        # On this thread while the pool fetches the quotes: one request.
+        ranked = _iv_ranks(watched, feeds)
     quoted: dict[str, QuoteData] = {}
     failed: list[str] = []
     for name in watched:
@@ -409,15 +449,15 @@ def quotes(db_path: Path, feeds: Feeds) -> QuoteReply:
         #: How many earnings dates were re-asked and stored; nonzero means the
         #: state payload's dates may have moved, so the page reloads it.
         "earnings_asked": earnings_asked,
-        #: IV ranks ride this reply, and they are the most expensive thing on
-        #: it: TWO requests per symbol, because CBOE serves the current implied
-        #: vol and its trailing-year bounds from two different paths, at most
-        #: once per `IV_RANK_MAX_AGE_S`. That is why nothing on the state
-        #: payload triggers it.
+        #: IV ranks ride this reply: one request to tastytrade for the whole
+        #: watchlist, with the reader's own credentials, at most once per
+        #: `IV_RANK_MAX_AGE_S`. That is why nothing on the state payload
+        #: triggers it.
         #:
         #: A SEPARATE KEY, not a field on each quote, and the reason is
         #: provenance rather than tidiness: a quote is Yahoo's and a rank is
-        #: CBOE's, and the page attributes each rank to CBOE (`iv.IVR_SOURCE`).
+        #: tastytrade's, and the page attributes each rank to them
+        #: (`iv.IVR_SOURCE`).
         #: Merging them into one per-symbol dict would put two sources under
         #: one name and make the attribution a thing the renderer has to
         #: remember rather than a thing the shape carries.
@@ -538,6 +578,7 @@ class WatchRules(TypedDict):
     earnings_whose: str
     earnings_mark: str
     earnings_said: dict[EarningsSource, str]
+    earnings_listed: dict[Literal["confirmed", "estimated"], str]
 
 
 class WatchOption(TypedDict):
@@ -584,6 +625,7 @@ class WatchRow(TypedDict):
     earnings_date: str | None
     earnings_source: EarningsSource | None
     earnings_timing: str | None
+    earnings_feed: EarningsFeed | None
     alert_above: float | None
     alert_below: float | None
     bx_recent: list[float | None]
@@ -614,10 +656,11 @@ def rules_data() -> WatchRules:
         "rank_bands": vol.RANK_BANDS_SOURCE.format(ivr_high=iv.IVR_HIGH),
         "ivr_bands": iv.IVR_BANDS_SOURCE,
         "ivr_source": iv.IVR_SOURCE,
-        "ivr_cost": f"{_said(iv.REQUESTS)} requests per symbol",
+        "ivr_cost": iv.IVR_COST,
         "earnings_whose": EARNINGS_WHOSE,
         "earnings_mark": EARNINGS_MARK,
         "earnings_said": EARNINGS_SAID,
+        "earnings_listed": EARNINGS_LISTED,
     }
 
 
@@ -632,7 +675,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
     screen.
 
     `realised_vol` is named for what it is: measured from stored closes (`vol.py`),
-    NOT implied. CBOE's implied vol arrives with the quotes (`quotes`), never here.
+    NOT implied. tastytrade's implied vol arrives with the quotes (`quotes`), never here.
     A column headed IV showing realised vol would be a well-formed number under a
     label that does not describe it.
 
@@ -681,7 +724,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
     """
     rows = conn.execute(
         "SELECT symbol, note, earnings_on, alert_above, alert_below, added_at,"
-        " earnings_next, earnings_confirmed, earnings_timing"
+        " earnings_next, earnings_confirmed, earnings_timing, earnings_feed"
         " FROM watchlist ORDER BY " + SORT.replace(":", " ")
     ).fetchall()
     # One ET day for the whole payload, so two rows of one response cannot land on
@@ -788,7 +831,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
             "bx_weekly_sessions": weekly[-1][2] if weekly else None,
             #: Today's realised vol as a MIN-MAX position inside its own trailing
             #: year, 0 to 100, with both bounds and the window count beside it. A
-            #: rank, not a percentile, and not CBOE's IV rank (`quotes`). See vol.py.
+            #: rank, not a percentile, and not tastytrade's IV rank (`quotes`). See vol.py.
             "rv_rank": placed.value if placed else None,
             #: The bounds the rank was measured against, and they answer exactly
             #: when it does. A low and a high off a dozen windows would read as a
@@ -824,6 +867,11 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
                                 else "confirmed" if row["earnings_confirmed"]
                                 else "estimated"),
             "earnings_timing": None if row["earnings_on"] else row["earnings_timing"],
+            #: Which feed the date in force came from, so the tab names it. None
+            #: for a typed date and for none. A date fetched before the column
+            #: was Nasdaq's.
+            "earnings_feed": (None if row["earnings_on"] or not row["earnings_next"]
+                              else row["earnings_feed"] or "nasdaq"),
             #: The reader's price alerts, verbatim. Crossed or not is the page's
             #: to say, against the price it is showing (`watch.alertState`).
             "alert_above": row["alert_above"],

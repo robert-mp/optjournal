@@ -262,6 +262,9 @@ def test_a_link_from_the_second_card_of_an_order_joins_that_card(tmp_path):
     assert [(lc["opened_at"][:10], lc["links"]) for lc in joined] == [
         ("2026-09-08", [["t:t3", "t:t5"]])]
     assert len(state["lifecycles"]) == 2
+    # Closed one day and re-opened the next is no roll event: the reader's link
+    # is what says it was one, so the row counts it.
+    assert sorted(lc["rolls"] for lc in state["lifecycles"]) == [0, 1]
 
 
 def test_one_order_allocated_to_two_accounts_is_two_rows(tmp_path):
