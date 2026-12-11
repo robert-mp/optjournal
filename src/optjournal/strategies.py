@@ -172,6 +172,43 @@ class Event:
         made nothing rather than one that has not finished."""
         return None if self.kind == "open" else self.money.realized_pnl
 
+    @property
+    def return_pct(self) -> float | None:
+        """What its closes booked, as a percentage of what the contracts they
+        closed were opened for (`_closed_return`); None for an opening."""
+        return None if self.kind == "open" else _closed_return(self.legs)
+
+
+def _closed_return(legs: Sequence[OrderLeg]) -> float | None:
+    """What closing `legs` booked, as a percentage of what the contracts they
+    closed were opened for, or None where they close nothing or state no P&L.
+
+    The opening amount is read back off IBKR's own figures rather than matched
+    to an earlier fill: a close's realised P&L is its proceeds, less its
+    commission, plus what the lots it closed were opened for, net of their own
+    commission. So it is exact for IBKR's FIFO lots, a partial close and a
+    contract opened before the archive began included. As charged when every
+    figure is in one currency; IBKR's base translation otherwise.
+    """
+    closing = [leg for leg in legs if ibkr.closes(leg.open_close)
+               and leg.realized_pnl is not None and leg.proceeds is not None]
+    if not closing:
+        return None
+
+    def parts(leg: OrderLeg) -> list[Money]:
+        return [m for m in (leg.realized_pnl, leg.proceeds, leg.commission) if m is not None]
+
+    currencies = {m.currency for leg in closing for m in parts(leg)}
+    native = len(currencies) == 1 and None not in currencies
+
+    def amount(m: Money | None) -> float:
+        return 0.0 if m is None else (m.native or 0.0) if native else m.base
+
+    pnl = sum(amount(leg.realized_pnl) for leg in closing)
+    opened = sum(amount(leg.realized_pnl) - amount(leg.proceeds) + amount(leg.commission)
+                 for leg in closing)
+    return None if abs(opened) < 0.005 else 100 * pnl / abs(opened)
+
 
 def _event(orders: Sequence[Order]) -> Event:
     legs = [leg for order in orders for leg in order.legs]
@@ -200,6 +237,9 @@ class Card:
     closed_at: str | None
     #: See `_unrealized`. None on a decided card.
     unrealized: Money | None
+    #: The report date of the statement `unrealized` is marked at, the oldest of
+    #: its rows' where they differ; None whenever `unrealized` is.
+    marked_on: str | None = None
 
     @property
     def opening(self) -> Event:
@@ -231,6 +271,59 @@ class Card:
         if not any(ibkr.closes(leg.open_close) for leg in self.legs):
             return None
         return self.money.realized_pnl
+
+    @property
+    def premium(self) -> Money | None:
+        """The net credit it took in, or the net debit it paid: its openings'
+        cash plus each roll's whole cash, the buyback with the new sale. So a
+        roll adds only what it netted, and the credit that paid for its buyback
+        is not counted as premium twice. Positive for a credit, negative for a
+        debit; before commission, which the P&L is net of.
+
+        None when its opening fill is not on record (a position opened before the
+        archive began), or when the rolls netted it past zero against its opening:
+        then no credit, or no debit, is left to measure against. A fill that went
+        through zero needs no exception, since a card's legs carry only their own
+        half of it (`position_groups`).
+        """
+        if self.opened_at is None:
+            return None
+        cash = [leg.proceeds for event in self.events if event.kind != "close"
+                for leg in event.legs]
+        net = Money.charged(cash)
+        first = Money.charged(leg.proceeds for leg in self.opening.legs)
+        if not cash or net.base * first.base <= 0:
+            return None
+        return net
+
+    @property
+    def return_pct(self) -> float | None:
+        """Its P&L as a percentage of its premium (`premium`). On a decided card,
+        what it realised. On an open one, what it has made so far: what its
+        closes and rolls realised plus the mark on what it still holds
+        (`unrealized`, as of `marked_on`), so a roll's booked gain is not read
+        apart from the loss on the contract it sold in its place.
+
+        As charged when the P&L and the premium are both in the one currency, so
+        a USD trade's return does not move with the EUR rate; IBKR's base
+        translation otherwise. None where either is not stated (an open card the
+        newest statement holds no mark for), or the premium nets to nothing (a
+        zero-cost spread has no base to measure against).
+        """
+        premium = self.premium
+        if self.is_decided:
+            pnl = self.realized_pnl
+        elif self.unrealized is None:
+            pnl = None
+        else:
+            pnl = Money.summed([self.realized_pnl or Money.restated(0.0), self.unrealized])
+        if pnl is None or premium is None:
+            return None
+        if pnl.native is not None and premium.native and pnl.currency == premium.currency:
+            return 100 * pnl.native / abs(premium.native)
+        if abs(premium.base) < 0.005:
+            return None
+        return 100 * pnl.base / abs(premium.base)
 
     @property
     def fill_ids(self) -> set[str]:
@@ -372,7 +465,8 @@ def position_groups(
             else first.opened_at,
             closed_at=max((str(e.closed_at) for e in eps if e.closed_at),
                           default=None) if decided else None,
-            unrealized=None if decided else _unrealized(held, marks),
+            unrealized=(uz := None if decided else _unrealized(held, marks)),
+            marked_on=None if uz is None else min(marks[p].report_date for p in held),
         ))
     out.sort(key=lambda card: card.opening.first_fill_at, reverse=True)
     return out
@@ -415,6 +509,7 @@ class EventData(TypedDict):
     first_fill_at: str
     realized_pnl: MoneyData | None
     pnl_estimated: bool
+    return_pct: float | None
     orders: list[OrderData]
 
 
@@ -434,7 +529,9 @@ class LifecycleData(TypedDict):
     rolls: int
     realized_pnl: MoneyData | None
     pnl_estimated: bool
+    return_pct: float | None
     unrealized: MoneyData | None
+    marked_on: str | None
     events: list[EventData]
 
 
@@ -453,6 +550,9 @@ def event_data(event: Event) -> EventData:
         # Whether `realized_pnl` holds a close the journal priced from the fills,
         # which the next statement replaces with IBKR's.
         "pnl_estimated": money.realized_pnl.estimated,
+        # What its closes booked over what the contracts they closed were opened
+        # for, in percent (`Event.return_pct`); null for an opening.
+        "return_pct": event.return_pct,
         "orders": [order_data(order) for order in event.orders],
     }
 
@@ -486,7 +586,11 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         "rolls": card.rolls,
         "realized_pnl": payload_of(card.realized_pnl),
         "pnl_estimated": card.money.realized_pnl.estimated,
+        # P&L over the net credit, in percent (`Card.return_pct`): realised on a
+        # closed card, realised plus the mark so far on an open one.
+        "return_pct": card.return_pct,
         "unrealized": payload_of(card.unrealized),
+        "marked_on": card.marked_on,
         "events": [event_data(event) for event in card.events],
     }
 

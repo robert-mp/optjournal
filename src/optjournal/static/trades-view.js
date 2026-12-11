@@ -2,7 +2,7 @@
    its events' legs, and the journal layer on that card, the one thing on this page
    no statement records. Also the Journal tab's review of what the write-ups say. */
 
-import {columns, esc, etDay, infoTip, openedDay, pct, plural, shortDay} from './format.js';
+import {columns, esc, etDay, infoTip, openedDay, pct, plural, shortDay, signedPct} from './format.js';
 import {estMark, legRow, provisionalBanner} from './components.js';
 import {R, REPLAY_ACTIONS, REPLAY_FIELDS, bindReplayControls, replayPanel, toggleReplay}
   from './replay-view.js';
@@ -40,6 +40,18 @@ export const T={
 const NO_PRICE='no price yet';
 const NO_PRICE_WHY='The newest statement has no price for a contract this position '
   +'holds, usually because it opened after that statement. The next one prices it.';
+const RETURN_WHY='The P&L as a share of the net credit the position took in (or the '
+  +'net debit it paid): the opening plus what each roll netted. On a closed position, '
+  +'what it realised. On an open one, so far: what its rolls and closes realised plus '
+  +'the newest statement\'s mark on what it still holds. Blank where the opening is '
+  +'not on record, the rolls left no credit, or an open position has no mark yet.';
+/* One roll's or close's own return, which the row's does not add up from. */
+const STEP_WHY='What this step booked, as a share of what the contracts it closed '
+  +'were sold (or bought) for. The row\'s Return is the whole position\'s, over its '
+  +'net credit, so the steps do not add up to it.';
+/* An open position's return, which moves until it closes. */
+const SO_FAR_WHY=day=>`So far, not final: realised plus the mark on what is still held, `
+  +`as the statement of ${shortDay(day)} priced it. It moves until the position closes.`;
 /* The Trades list's three views, [T.tshow, label]. */
 const TSHOW=[['all','All'],['open','Open'],['closed','Closed']];
 function tradeDates(lc){
@@ -95,12 +107,13 @@ export function trades(){
       <th>Dates</th><th class="n">Held</th>
       <th class="n" title="${esc('What IBKR booked on the position\'s fills, net of '
         +'commission. On an open position, what is booked so far.')}">Realised</th>
+      <th class="n" title="${esc(RETURN_WHY)}">Return</th>
       <th class="n" title="${esc('The contracts still held, as the newest statement '
         +'marked them.')}">Unrealised</th>
     </tr>`, cols=columns(head);
   const row=lc=>{
     const open=T.topen.has(lc.anchor), openLc=lc.status==='open', uz=lc.unrealized;
-    const real=signedMo(lc.realized_pnl), un=signedMo(uz);
+    const real=signedMo(lc.realized_pnl), un=signedMo(uz), ret=signedPct(lc.return_pct,0);
     return `<tr class="lrow${open?' open':''}" data-topen="${esc(lc.anchor)}" tabindex="0"
         aria-expanded="${open}">
       <td><span class="caret${open?' open':''}">▸</span> <b data-symbol>${esc(lc.underlying||'?')}</b>${
@@ -110,6 +123,9 @@ export function trades(){
       <td>${esc(tradeDates(lc))}</td>
       <td class="n">${esc(heldFor(lc))}</td>
       <td class="n">${estMark(lc.pnl_estimated)}<span class="${real.cls}">${real.text}</span></td>
+      <td class="n">${lc.return_pct==null?'':openLc
+        ?`<span class="sofar" title="${esc(SO_FAR_WHY(lc.marked_on))}">${ret.text}</span>`
+        :`${estMark(lc.pnl_estimated)}<span class="${ret.cls}">${ret.text}</span>`}</td>
       <td class="n ${un.cls}"${openLc&&!uz?` title="${esc(NO_PRICE_WHY)}"`:''}>${
         !openLc?'':uz?un.text:`— <span class="dim2">${NO_PRICE}</span>`}</td>
     </tr>${open?`<tr class="ldrawer"><td colspan="${cols}">${tradeCard(lc)}</td></tr>`:''}`;
@@ -157,12 +173,13 @@ function tradeCard(lc){
         :g.kind==='open'?'Opened':'Closed';
       /* The order ids are IBKR's handle, not the reader's, so they ride in the
          tooltip for matching against a statement rather than in the line. */
-      const ids=g.order_ids, gpnl=signedMo(g.realized_pnl);
+      const ids=g.order_ids, gpnl=signedMo(g.realized_pnl), gret=signedPct(g.return_pct,0);
       return `<div class="grp">
       <div class="gh"><span class="gl mono" title="${esc(ids.length?`order${ids.length>1?'s':''} ${
         ids.join(', ')}`:'no order id')}">${esc(shortDay(g.first_fill_at))} — ${esc(evl)}</span>
-        ${g.realized_pnl?`<span>${estMark(g.pnl_estimated)}<span class="fig ${gpnl.cls}">${
-          gpnl.text}</span></span>`:''}</div>
+        ${g.realized_pnl?`<span class="gfig">${g.return_pct==null?'':`<span class="pill fig gret ${
+          gret.cls}" title="${esc(STEP_WHY)}">${gret.text}</span>`}${estMark(g.pnl_estimated)}<span
+          class="fig ${gpnl.cls}">${gpnl.text}</span></span>`:''}</div>
       ${glegs.map(l=>legRow(l)).join('')}
     </div>`;}).join('')}
     ${journalRow(lc)}`;

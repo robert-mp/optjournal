@@ -4084,6 +4084,7 @@ def _lc(sym: str, status: str, opened: str, closed: str | None = None,
             "opened_at": opened + " 10:00:00",
             "closed_at": closed and closed + " 15:00:00", "holding_days": days,
             "realized_pnl": money if status == "closed" else None,
+            "return_pct": 40.0 if status == "closed" else None,
             "unrealized": unrealized, "anchor": f"{sym}@{opened}", "events": []}
 
 
@@ -4109,9 +4110,9 @@ def test_the_trades_list_is_one_row_per_position_open_ones_first():
         ("CRWD", "OPEN"), ("TSLA", "OPEN"),
         ("META", "CLOSED"), ("GOOG", "CLOSED"), ("SPX", "CLOSED")]
     by = {r[0].lstrip("▸ "): r for r in rows}
-    assert by["CRWD"][3:] == ["since 14 Oct", "1 day", "—", "— no price yet"]
+    assert by["CRWD"][3:] == ["since 14 Oct", "1 day", "—", "", "— no price yet"]
     assert by["TSLA"][3:5] == ["since 4 Apr '25", "559 days"]
-    assert by["GOOG"][3:] == ["24 Sep to 9 Oct", "15 days", "+€100.00", ""]
+    assert by["GOOG"][3:] == ["24 Sep to 9 Oct", "15 days", "+€100.00", "+40%", ""]
     assert by["SPX"][3:5] == ["28 Sep", "same day"]
 
 

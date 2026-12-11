@@ -179,6 +179,39 @@ test("a position opened before the archive is dated pre-archive, as optjournal h
   assert.deepEqual(dates, { 1: "pre-archive to 9 Oct", 2: "pre-archive", 3: "since 24 Sep" });
 });
 
+test("a closed row shows its return on the premium, signed; an open one or one with no premium, none", () => {
+  show([lc("1", "closed", { return_pct: 72.4 }), lc("2", "closed", { return_pct: -140 }),
+    lc("3", "closed", { return_pct: null }), lc("4", "open", { return_pct: null }),
+    lc("5", "closed", { return_pct: 12, pnl_estimated: true })]);
+  const col = $$("thead th").findIndex((th) => text(th) === "Return");
+  assert.ok(col > 0, "the header names the column");
+  const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
+  assert.deepEqual(["1", "2", "3", "4"].map((a) => text(cell(a))), ["+72%", "−140%", "", ""]);
+  assert.equal(cell("1").querySelector(".pos") !== null, true);
+  assert.equal(cell("2").querySelector(".neg") !== null, true);
+  assert.equal(text(cell("5")), "≈+12%", "an estimated P&L marks its return too");
+});
+
+test("an open row's return says it is so far and names the statement its mark is from", () => {
+  show([lc("1", "open", { return_pct: 45.2, marked_on: "2026-12-09", unrealized: money(-127) }),
+    lc("2", "open", { return_pct: null, marked_on: null })]);
+  const col = $$("thead th").findIndex((th) => text(th) === "Return");
+  const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
+  assert.equal(text(cell("1")), "+45%");
+  assert.match(cell("1").querySelector(".sofar").getAttribute("title"), /So far, not final.*9 Dec/);
+  assert.equal(text(cell("2")), "");
+});
+
+test("a roll's and a close's line carry their own return beside what they booked", () => {
+  show([lc("1", "closed", { events: [event("Short put"),
+    event("Short put", "roll", { realized_pnl: money(-585), return_pct: -84 }),
+    event("Short put", "close", { realized_pnl: money(597), return_pct: 61.8 })] })],
+  { topen: new Set(["1"]) });
+  assert.deepEqual($$(".grp .gh").map((h) => text(h).replace(/^.* — \S+ ?/, "")),
+    ["", "−84%−€585.00", "+62%+€597.00"]);
+  assert.deepEqual($$(".grp .gret").map((c) => c.className.split(" ").at(-1)), ["neg", "pos"]);
+});
+
 test("a row opens its card and closing it closes the replay and editors it held", () => {
   show([lc("7", "closed")], { journal: { entries: { 7: entry("7") } } });
   one("tr[data-topen]").fire("click");
