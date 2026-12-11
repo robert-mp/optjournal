@@ -27,6 +27,19 @@ payload. A grant with the ``read`` scope is all this needs, and all it should be
 given. Production only: tastytrade's sandbox answers 502 for this endpoint.
 
 ONE REQUEST FOR THE WHOLE WATCHLIST, where CBOE took two per symbol.
+
+THE SAME REPLY CARRIES EACH UNDERLYING'S EARNINGS REPORT: its expected date and,
+for some, when in the day it is released. Read here too (`fetch_reports`), as the
+watchlist's second source for an earnings date, behind Nasdaq. Second, because of
+what the live reply showed for 17 watched symbols on 2026-12-10:
+
+* Where both listed an upcoming date (9 symbols) the dates were identical.
+* tastytrade lists the next report OR the most recent one. Seven symbols that
+  had reported in the last seven weeks still carried that past date.
+* Its `estimated` flag was false on every row, a fund with no report included,
+  so it does not tell an announced date from a projected one. What did differ:
+  the two dates Nasdaq called announced carried a `time-of-day`, and the six it
+  called estimates carried none.
 """
 
 from __future__ import annotations
@@ -39,7 +52,7 @@ import time
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import keyring
@@ -125,6 +138,27 @@ class IvRank:
     #: When tastytrade last updated its implied-vol figures, as an epoch. Theirs,
     #: not the moment of the fetch. None when they sent no stamp.
     as_of: int | None
+
+
+#: tastytrade's `time-of-day` codes, in the words the watchlist prints for a
+#: release's timing (`earnings.Earnings.timing`).
+_TIME_OF_DAY = {"BTO": "before open", "DMT": "during market hours",
+                "AMC": "after close"}
+
+
+@dataclass(frozen=True)
+class EarningsReport:
+    """One symbol's earnings report as tastytrade lists it."""
+
+    #: The expected report date, an ISO day. tastytrade lists the NEXT report or
+    #: the most recent one, so this can be in the past: the caller, which knows
+    #: what today is, decides whether it is still a date to show.
+    day: str
+    #: "before open", "during market hours", "after close", or None when
+    #: tastytrade does not say. The only sign in the reply of how firm the date
+    #: is: see the module docstring. Its `estimated` flag is not carried, because
+    #: it was false on every row measured.
+    timing: str | None
 
 
 # --- the credential ------------------------------------------------------------
@@ -396,6 +430,32 @@ def parse_ranks(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str, I
     return out
 
 
+def parse_reports(payload: Any,
+                  asked: Mapping[str, Iterable[str]]) -> dict[str, EarningsReport]:
+    """Read each underlying's earnings report out of a `/market-metrics` reply.
+
+    Keyed like `parse_ranks`. A symbol is left out when tastytrade lists no
+    report for it (a fund), no readable date, or marks the report not `visible`,
+    which is its own word for one it does not show.
+    """
+    out: dict[str, EarningsReport] = {}
+    for item in _items(payload):
+        report = item.get("earnings")
+        if not isinstance(report, dict) or report.get("visible") is False:
+            continue
+        day = report.get("expected-report-date")
+        if not isinstance(day, str):
+            continue
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            continue
+        timing = _TIME_OF_DAY.get(str(report.get("time-of-day") or "").upper())
+        for symbol in _ours(item, asked):
+            out[symbol] = EarningsReport(day=day, timing=timing)
+    return out
+
+
 def _metrics(names: list[str]) -> Any:
     """One `/market-metrics` request for `names`, in tastytrade's spelling."""
     # Their documented form: commas as they are, a slash percent-encoded.
@@ -448,3 +508,11 @@ def fetch_ranks(symbols: Iterable[str]) -> dict[str, IvRank]:
     other `FetchError` when the request failed and is worth making again.
     """
     return _fetch(symbols, parse_ranks)
+
+
+def fetch_reports(symbols: Iterable[str]) -> dict[str, EarningsReport]:
+    """tastytrade's earnings report for each of `symbols` that has one listed.
+
+    The same request as `fetch_ranks`, and the same errors.
+    """
+    return _fetch(symbols, parse_reports)

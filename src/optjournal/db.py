@@ -1325,6 +1325,15 @@ def _one_option_book(conn: sqlite3.Connection) -> None:
     conn.execute("DROP VIEW IF EXISTS current_option_positions")
 
 
+def _earnings_feed(conn: sqlite3.Connection) -> None:
+    """Version 27: a fetched earnings date keeps which feed it came from in
+    `watchlist.earnings_feed`, "nasdaq" or "tastytrade", so the tab names it. Null
+    on a date fetched before, which was Nasdaq's. Run again, it finds the column."""
+    held = {r["name"] for r in conn.execute("PRAGMA table_info(watchlist)")}
+    if "earnings_feed" not in held:
+        conn.execute("ALTER TABLE watchlist ADD COLUMN earnings_feed TEXT")
+
+
 #: Every schema change, in order: the version a journal is stamped once the step
 #: has run, and the step. A released step is never edited, and reads and writes
 #: only what it spells itself, the baseline in the DDL constants above, which are
@@ -1339,6 +1348,7 @@ _STEPS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (24, _run_ledger),
     (25, _given_back),
     (26, _one_option_book),
+    (27, _earnings_feed),
 )
 SCHEMA_VERSION = _STEPS[-1][0]
 

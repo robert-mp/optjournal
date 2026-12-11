@@ -3003,7 +3003,8 @@ def _watched(symbol: str, **cols: Any) -> dict:
         "rv_rank_band": "lower", "rv_rank_absent": None, "rv_rank_why": None,
         "alert_above": None, "alert_below": None,
         "bx_recent": [8, 10, 9, 11, 12.3], "bx_recent_why": None, "earnings_date": None,
-        "earnings_source": None, "earnings_timing": None, "earnings_on": None,
+        "earnings_source": None, "earnings_timing": None, "earnings_feed": None,
+        "earnings_on": None,
         "earnings_in_days": None, "earnings_when": None, "options": [], "held": False,
         **cols,
     }
@@ -6957,6 +6958,96 @@ def test_the_earnings_refresh_holds_no_write_lock_while_it_asks_nasdaq(tmp_path)
     assert stored == 2
     assert rows == {"AAA": ("2026-10-28", True), "BBB": (None, False),
                     "CCC": ("2026-10-28", True)}
+
+
+def _earnings_rows(db: Path) -> dict[str, tuple]:
+    with open_journal(db) as conn:
+        return {r["symbol"]: (r["earnings_next"], r["earnings_confirmed"],
+                              r["earnings_timing"], r["earnings_feed"],
+                              bool(r["earnings_checked_at"]))
+                for r in conn.execute("SELECT * FROM watchlist")}
+
+
+def test_tastytrade_fills_in_the_earnings_dates_nasdaq_does_not_have(tmp_path, clock):
+    """Nasdaq is asked first, since it says whether a date is announced or
+    estimated. The symbols it has no date for, and the one it could not be asked
+    about, go to tastytrade in ONE request. tastytrade lists the next report or
+    the most recent one, so a date already past is no answer; one with a release
+    time is taken as announced and one without as an estimate. Each row keeps
+    which feed answered."""
+    from optjournal import earnings, tasty
+
+    clock["t"] = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+    ahead, gone = "2027-01-09", "2026-11-10"
+    symbols = ["DOWN", "FIRM", "FUND", "GONE", "LOOSE", "NASDAQ", "TODAY"]
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in symbols:
+            conn.execute("INSERT INTO watchlist (symbol, added_at, earnings_next,"
+                         " earnings_confirmed) VALUES (?, '2026-01-01', '2098-01-01', 1)",
+                         (symbol,))
+        conn.commit()
+    asked: list[list[str]] = []
+
+    def nasdaq(symbol):
+        if symbol == "DOWN":
+            raise FetchError("DOWN earnings: URLError")
+        return earnings.Earnings(day="2099-01-15", confirmed=False, timing=None) \
+            if symbol == "NASDAQ" else None
+
+    def theirs(symbols):
+        asked.append(sorted(symbols))
+        return {
+            "FIRM": tasty.EarningsReport(day=ahead, timing="after close"),
+            "LOOSE": tasty.EarningsReport(day=ahead, timing=None),
+            "GONE": tasty.EarningsReport(day=gone, timing="after close"),
+            # The ET day itself is still ahead: the report is today's.
+            "TODAY": tasty.EarningsReport(day="2026-12-10", timing="before open"),
+        }
+
+    stored = watchlist.refresh_earnings(
+        db, symbols, replace(Feeds.offline(), earnings=nasdaq, reports=theirs))
+    assert asked == [["DOWN", "FIRM", "FUND", "GONE", "LOOSE", "TODAY"]], (
+        "tastytrade is asked once, and not about a symbol Nasdaq dated")
+    assert stored == 6
+    assert _earnings_rows(db) == {
+        # Neither feed answered: the stored date stays, to be asked again.
+        "DOWN": ("2098-01-01", 1, None, None, False),
+        "FIRM": (ahead, 1, "after close", "tastytrade", True),
+        "FUND": (None, None, None, None, True),
+        "GONE": (None, None, None, None, True),
+        "LOOSE": (ahead, 0, None, "tastytrade", True),
+        "NASDAQ": ("2099-01-15", 0, None, "nasdaq", True),
+        "TODAY": ("2026-12-10", 1, "before open", "tastytrade", True),
+    }
+
+
+@pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused",
+                                     "FetchError"])
+def test_without_tastytrade_every_earnings_date_is_nasdaqs_as_before(tmp_path, problem):
+    """A reader with no tastytrade account, or tastytrade having a bad minute,
+    gets exactly what Nasdaq alone gave: its date where it has one, none where
+    it has none."""
+    from optjournal import earnings, tasty
+
+    def theirs(symbols):
+        raise getattr(tasty, problem)("not this time")
+
+    def nasdaq(symbol):
+        return None if symbol == "SPY" else earnings.Earnings(
+            day="2099-01-15", confirmed=True, timing="before open")
+
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in ("AMD", "SPY"):
+            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, 'x')",
+                         (symbol,))
+        conn.commit()
+    watchlist.refresh_earnings(
+        db, ["AMD", "SPY"], replace(Feeds.offline(), earnings=nasdaq, reports=theirs))
+    assert _earnings_rows(db) == {
+        "AMD": ("2099-01-15", 1, "before open", "nasdaq", True),
+        "SPY": (None, None, None, None, True)}
 
 
 def test_the_earnings_refresh_asks_nasdaq_for_its_symbols_side_by_side(tmp_path):

@@ -738,7 +738,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules, *, watch: str, bar
         # Unconditional: the column's provenance is stated whether it holds a date
         # or a dash.
         _wrapped(
-            f"earnings counts the days to a date. {rules['earnings_whose']}. Nasdaq's "
+            f"earnings counts the days to a date. {rules['earnings_whose']}. A feed's "
             f"are fetched when the Watchlist tab refreshes. A dash means neither is "
             f"stored: a fund has none. `{watch} NVDA --earnings 2026-08-27` "
             f"records one; the days beside it are counted from the ET trading day on "

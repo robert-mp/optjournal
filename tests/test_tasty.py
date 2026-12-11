@@ -180,6 +180,73 @@ def test_a_reply_with_no_items_is_a_failure_and_not_a_watchlist_with_no_ranks(pa
         parse_ranks(payload, {"SPY": ["SPY"]})
 
 
+# --- the earnings report in the same reply --------------------------------------
+
+
+def _reports(**earnings) -> dict:
+    return {"data": {"items": [{"symbol": symbol, **({"earnings": report}
+                                                     if report is not None else {})}
+                               for symbol, report in earnings.items()]}}
+
+
+def test_an_earnings_report_is_read_with_its_date_and_its_release_time():
+    """The date, and when in the day the report is released where tastytrade says,
+    in the words the watchlist prints, keyed as the watchlist spells the symbol.
+    The shapes are the live reply's, 2026-12-10: an announced report carries a
+    `time-of-day`, a projected one does not, and `estimated` is false on both, so
+    it is not read."""
+    payload = {"data": {"items": [
+        {"symbol": "ORCL", "earnings": {
+            "visible": True, "expected-report-date": "2026-12-14",
+            "estimated": False, "time-of-day": "AMC", "late-flag": 0,
+            "quarter-end-date": "2026-11-01", "actual-eps": "1.95"}},
+        {"symbol": "BRK/B", "earnings": {
+            "visible": True, "expected-report-date": "2027-02-27",
+            "estimated": False, "late-flag": 0}},
+        {"symbol": "MU", "earnings": {
+            "visible": True, "expected-report-date": "2026-12-17",
+            "estimated": False, "time-of-day": "DMT"}},
+        {"symbol": "AMD", "earnings": {
+            "visible": True, "expected-report-date": "2027-01-28",
+            "time-of-day": "BTO"}},
+    ]}}
+    got = tasty.parse_reports(payload, {
+        "ORCL": ["ORCL"], "BRK/B": ["BRK.B"], "MU": ["MU"], "AMD": ["AMD"]})
+    assert got["ORCL"] == tasty.EarningsReport(day="2026-12-14", timing="after close")
+    assert got["BRK.B"] == tasty.EarningsReport(day="2027-02-27", timing=None)
+    assert (got["MU"].timing, got["AMD"].timing) == ("during market hours", "before open")
+
+
+@pytest.mark.parametrize("report", [
+    None,                                              # no report object at all
+    {},                                                # a report with no date
+    {"expected-report-date": None},
+    {"expected-report-date": "soon"},
+    {"expected-report-date": 20261214},
+    # A fund, as the live reply sends SPY.
+    {"estimated": False, "late-flag": 0, "visible": False},
+    # tastytrade's own word for a report it does not show.
+    {"visible": False, "expected-report-date": "2026-12-14"},
+])
+def test_a_report_with_no_usable_date_is_no_report(report):
+    assert tasty.parse_reports(_reports(SPY=report), {"SPY": ["SPY"]}) == {}
+
+
+def test_a_release_time_code_nobody_knows_is_no_release_time():
+    got = tasty.parse_reports(
+        _reports(AMD={"expected-report-date": "2027-01-28", "time-of-day": "???"}),
+        {"AMD": ["AMD"]})
+    assert got["AMD"].timing is None
+
+
+def test_earnings_ride_the_same_request_as_the_ranks(stored, tastytrade, monkeypatch):
+    """One `/market-metrics` request per ask, with the token already in hand."""
+    fetch_ranks(["SPY"])
+    monkeypatch.setattr(tasty, "parse_reports", lambda payload, asked: {"SPY": "read"})
+    assert tasty.fetch_reports(["SPY"]) == {"SPY": "read"}
+    assert (tastytrade.exchanges(), len(tastytrade.asks())) == (1, 2)
+
+
 # --- the fetch -----------------------------------------------------------------
 
 

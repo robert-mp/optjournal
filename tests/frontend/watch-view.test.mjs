@@ -32,7 +32,7 @@ function row(symbol, over = {}) {
     rv_rank_windows: 130, rv_rank_band: "lower", rv_rank_absent: null, rv_rank_why: null,
     alert_above: null, alert_below: null,
     bx_recent: [8, 10, 9, 11, 12.3], bx_recent_why: null, earnings_date: null, earnings_source: null,
-    earnings_timing: null, earnings_on: null, earnings_in_days: null,
+    earnings_timing: null, earnings_feed: null, earnings_on: null, earnings_in_days: null,
     earnings_when: null, options: [],
     held: false, ...over,
   };
@@ -393,6 +393,23 @@ test("a watchlist whose ranks wait on credentials says so in its header, with th
     show([row("NVDA")], { ivr });
     assert.equal(one("button[data-settings]"), null);
   }
+});
+
+test("an earnings date tastytrade listed says so, in the server's words, and Nasdaq's still names Zacks", () => {
+  const dated = (symbol, source, feed, over = {}) => row(symbol, { earnings_date: "2026-11-04",
+    earnings_in_days: 14, earnings_when: "14d", earnings_source: source, earnings_feed: feed,
+    ...over });
+  show([dated("A", CONFIRMED, "tastytrade", { earnings_timing: "after close" }),
+    dated("B", ESTIMATED, "tastytrade"), dated("C", CONFIRMED, "nasdaq"),
+    dated("D", ESTIMATED, "nasdaq")]);
+  const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].children[0]);
+  assert.deepEqual(cells.map((c) => [c.textContent, c.getAttribute("title")]), [
+    ["14d", `4 Nov after close, ${RULES.earnings_listed.confirmed}`],
+    ["~14d", `4 Nov, ${RULES.earnings_listed.estimated}`],
+    ["14d", `4 Nov, ${RULES.earnings_said.confirmed}`],
+    ["~14d", `4 Nov, ${RULES.earnings_said.estimated}`]]);
+  assert.match(RULES.earnings_listed.estimated, /tastytrade.*may be an estimate/);
+  assert.doesNotMatch(RULES.earnings_listed.confirmed + RULES.earnings_listed.estimated, /Zacks/);
 });
 
 test("exactly one row is open, and its drawer is the row under it", () => {

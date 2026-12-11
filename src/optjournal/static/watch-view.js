@@ -226,12 +226,15 @@ function watchSort(rows){
 /* The earnings cell: the countdown IAG prints ("36d"), with the date and whose it
    is in its title. A past date says so rather than counting backwards, and an
    empty cell means no date is known, never none due, so its dash says why. */
-/* Whose date it is, in the server's words, for the title and the drawer. An
-   estimate says it is one: Zacks derives it from past reporting dates and it moves
-   when the company announces. */
-const wearnWhose=w=>S.state.watch_rules.earnings_said[w.earnings_source];
-/* The day, with the feed's before open or after close on an announced one: when
-   on that day the company reports. */
+/* Whose date it is, in the server's words, for the title and the drawer: the
+   reader's, Nasdaq's, or tastytrade's where Nasdaq had none. An estimate says it
+   is one: it moves when the company announces. */
+const wearnWhose=w=>{
+  const wr=S.state.watch_rules;
+  return (w.earnings_feed==='tastytrade'?wr.earnings_listed:wr.earnings_said)[w.earnings_source];
+};
+/* The day, with the feed's word for when in it on an announced one: when on that
+   day the company reports. */
 const wearnDay=w=>`${shortDay(w.earnings_date)}${
   w.earnings_source==='confirmed'&&w.earnings_timing?' '+w.earnings_timing:''}`;
 /* What an estimated date is printed after, so a guessed one never reads as known. */

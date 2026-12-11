@@ -67,6 +67,9 @@ SYMBOL_LENGTH = 24
 #: Whose a row's earnings date is (`WatchRow.earnings_source`).
 EarningsSource = Literal["typed", "confirmed", "estimated"]
 
+#: Which feed a fetched earnings date came from (`WatchRow.earnings_feed`).
+EarningsFeed = Literal["nasdaq", "tastytrade"]
+
 #: What an estimated earnings date is printed after, on the tab and in `optjournal
 #: watch`, so a guess never reads as a known date.
 EARNINGS_MARK = "~"
@@ -78,12 +81,21 @@ EARNINGS_SAID: dict[EarningsSource, str] = {
     "estimated": "estimated by Zacks from past reporting dates, not yet announced",
 }
 
+#: The same for a date tastytrade listed, which does not say which kind its date
+#: is (`tasty`): one with a release time is taken as announced, and one without
+#: says it may not be.
+EARNINGS_LISTED: dict[Literal["confirmed", "estimated"], str] = {
+    "confirmed": "listed by tastytrade with its release time",
+    "estimated": "listed by tastytrade with no release time yet, so it may be an estimate",
+}
+
 #: Whose earnings date a row counts down to, as the tab's two tips and `optjournal
-#: watch` say it: a recorded one wins over the fetched one (`watchlist_data`).
+#: watch` say it: a recorded one wins over a fetched one, and Nasdaq's over
+#: tastytrade's (`watchlist_data`, `refresh_earnings`).
 EARNINGS_WHOSE = (
     "Earnings dates are the ones you recorded, else the ones Nasdaq lists from Zacks, "
-    f"and {EARNINGS_MARK} marks Zacks' estimate from past reporting dates rather than a "
-    "date the company announced"
+    f"else the ones tastytrade lists, and {EARNINGS_MARK} marks an estimate rather than "
+    "a date the company announced"
 )
 
 #: The columns a write may set, in the order the upsert names them. A tuple
@@ -228,6 +240,15 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     stored date and its stale stamp, so the next refresh asks again rather than
     a dead endpoint staying silent behind it for a day.
 
+    NASDAQ FIRST, THEN TASTYTRADE FOR WHAT IS LEFT. Nasdaq says in words whether
+    a date is announced or estimated, which tastytrade's reply does not (`tasty`),
+    so it stays the first feed. The symbols it gave no date for, or could not be
+    asked about, go to tastytrade in one request, where the reader has connected
+    it. tastytrade lists the next report or the most recent one, so a date already
+    past is no answer; and its date counts as announced only when it carries a
+    release time, the one thing that set the announced dates apart in the reply
+    measured. `earnings_feed` keeps which answered.
+
     EVERY FETCH FIRST, THEN EVERY WRITE in one unit of work. A fetch can take up
     to `net.TIMEOUT_S`, and writing after each one would hold the journal's write
     lock across the next, so a watchlist save made meanwhile would wait out the
@@ -261,14 +282,33 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
             # Above debug: the reply counts only what was stored, so a dead endpoint
             # shows nowhere else.
             log.warning("earnings %s failed: %s", name, exc)
+    undated = [name for name in due if found.get(name) is None]
+    try:
+        listed = feeds.reports(undated) if undated else {}
+    except (CredentialsMissing, CredentialsRefused):
+        # Not connected: Nasdaq's answers stand alone, as they always did.
+        listed = {}
+    except FetchError as exc:
+        log.warning("tastytrade earnings for %s failed: %s", ", ".join(undated), exc)
+        listed = {}
+    today = clock.today(now).isoformat()
+    theirs: set[str] = set()
+    for name, report in listed.items():
+        if report.day >= today:
+            found[name] = Earnings(day=report.day, confirmed=report.timing is not None,
+                                   timing=report.timing)
+            theirs.add(name)
     with unit(db_path) as conn:
         for name, answer in found.items():
+            feed: EarningsFeed | None = (
+                None if answer is None else "tastytrade" if name in theirs else "nasdaq")
             conn.execute(
                 "UPDATE watchlist SET earnings_next = ?, earnings_confirmed = ?,"
-                " earnings_timing = ?, earnings_checked_at = ? WHERE symbol = ?",
+                " earnings_timing = ?, earnings_feed = ?, earnings_checked_at = ?"
+                " WHERE symbol = ?",
                 (answer.day if answer else None,
                  (1 if answer.confirmed else 0) if answer else None,
-                 answer.timing if answer else None,
+                 answer.timing if answer else None, feed,
                  stamp, name),
             )
     return len(found)
@@ -538,6 +578,7 @@ class WatchRules(TypedDict):
     earnings_whose: str
     earnings_mark: str
     earnings_said: dict[EarningsSource, str]
+    earnings_listed: dict[Literal["confirmed", "estimated"], str]
 
 
 class WatchOption(TypedDict):
@@ -584,6 +625,7 @@ class WatchRow(TypedDict):
     earnings_date: str | None
     earnings_source: EarningsSource | None
     earnings_timing: str | None
+    earnings_feed: EarningsFeed | None
     alert_above: float | None
     alert_below: float | None
     bx_recent: list[float | None]
@@ -618,6 +660,7 @@ def rules_data() -> WatchRules:
         "earnings_whose": EARNINGS_WHOSE,
         "earnings_mark": EARNINGS_MARK,
         "earnings_said": EARNINGS_SAID,
+        "earnings_listed": EARNINGS_LISTED,
     }
 
 
@@ -681,7 +724,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
     """
     rows = conn.execute(
         "SELECT symbol, note, earnings_on, alert_above, alert_below, added_at,"
-        " earnings_next, earnings_confirmed, earnings_timing"
+        " earnings_next, earnings_confirmed, earnings_timing, earnings_feed"
         " FROM watchlist ORDER BY " + SORT.replace(":", " ")
     ).fetchall()
     # One ET day for the whole payload, so two rows of one response cannot land on
@@ -824,6 +867,11 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
                                 else "confirmed" if row["earnings_confirmed"]
                                 else "estimated"),
             "earnings_timing": None if row["earnings_on"] else row["earnings_timing"],
+            #: Which feed the date in force came from, so the tab names it. None
+            #: for a typed date and for none. A date fetched before the column
+            #: was Nasdaq's.
+            "earnings_feed": (None if row["earnings_on"] or not row["earnings_next"]
+                              else row["earnings_feed"] or "nasdaq"),
             #: The reader's price alerts, verbatim. Crossed or not is the page's
             #: to say, against the price it is showing (`watch.alertState`).
             "alert_above": row["alert_above"],
