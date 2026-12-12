@@ -36,7 +36,7 @@ Deliberately NOT normalised: the amounts are as the broker stated them. Base
 conversions (`proceeds * rate`, the commission-currency rule) are the journal's
 arithmetic, so `ingest` computes them -- a broker reports what it charged, not how
 this journal chooses to translate it. `raw` carries the source's own dict for the
-`raw` column, so a field can be promoted to a real column later without a refetch.
+`raw` column, which keeps it as provenance beside the row.
 """
 
 from __future__ import annotations

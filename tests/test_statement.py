@@ -498,6 +498,29 @@ def test_a_number_that_does_not_parse_refuses_the_statement(
         assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(("attribute", "value", "column", "stored"), [
+    ("markPrice", "N/A", "mark_price", None),
+    ("markPrice", "1,234.50", "mark_price", 1234.5),
+    ("openDateTime", "0", "open_date_time", None),
+    ("openDateTime", "N/A", "open_date_time", None),
+])
+def test_what_ibkr_writes_for_no_figure_or_a_large_one_is_read_not_refused(
+        tmp_path, conn, attribute, value, column, stored):
+    """IBKR writes "N/A" for a figure it has none for, "0" or "N/A" for a date it
+    has none for, and a figure in the thousands with its commas. Each is read as
+    what it says, so the statement is stored, not refused as unreadable."""
+    text = DEMO_STATEMENT.read_text(encoding="utf-8")
+    row = re.search(r'<OpenPosition [^>]*conid="985393011"[^>]*>', text).group(0)
+    stated = re.search(rf'\s{attribute}="[^"]*"', row).group(0)
+    path = tmp_path / DEMO_STATEMENT.name
+    path.write_text(text.replace(row, row.replace(stated, f' {attribute}="{value}"')),
+                    encoding="utf-8")
+
+    ingest_file(conn, path)
+    assert conn.execute(f"SELECT {column} FROM position_snapshots"
+                        " WHERE conid = '985393011'").fetchone()[0] == stored
+
+
 # --- a row missing a field its table requires is left out, and counted ---------
 
 

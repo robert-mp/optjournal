@@ -176,6 +176,8 @@ function parseInto(root, html, doc) {
     const pick = opts.find((o) => "selected" in o.attrs) ?? opts[0];
     if (!("value" in sel.attrs) && pick) sel.value = pick.attrs.value ?? pick.text.trim();
   }
+  /* A <textarea> holds its text, as a browser's does. */
+  for (const box of root.querySelectorAll("textarea")) box.value = box.text;
 }
 
 /* The ids of every field drawn: what the shell's preserver can carry across a

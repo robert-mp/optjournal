@@ -177,8 +177,9 @@ class Swap(enum.StrEnum):
 
 def swap_state(root: Path) -> Swap:
     """What the files at `root` say of an update from a release. `launcher/app.py`
-    cannot import this and keeps the twin, which also says the version staged,
-    and `tests/test_updates.py` holds the two to one answer."""
+    cannot import this and keeps the twin, which also says the version: the one
+    staged, or the one a half swap was putting in. `tests/test_updates.py` holds
+    the two to one answer."""
     staging = root / STAGING
     if not staging.exists():
         return Swap.NONE

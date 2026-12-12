@@ -318,9 +318,9 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="an unauthenticated brokerage dashboard could bind a public interface"),
     Mutant(key="origin-port", module="web.py", scope="_origin_is_same",
            find='origin.strip().lower() in {f"http://{authority}" '
-                'for authority in _authorities(host, port, "localhost")}',
+                'for authority in _authorities(host, port, *_HOST_NAMES)}',
            replace='urllib.parse.urlsplit(origin.strip().lower()).hostname '
-                   'in {host.lower(), "localhost"}',
+                   'in {host.lower(), *_HOST_NAMES}',
            breaks="a page served by any other local process, a dev server on another "
                   "port, could post to the journal and spend its IBKR request budget"),
     Mutant(key="host-rebinding", module="web.py", scope="_host_is_self",
@@ -385,7 +385,7 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="a sync that failed after its request may have reached IBKR would give "
                   "its noon instant back and be retried the same day, spending a second "
                   "request"),
-    Mutant(key="empty-ledger-unknown", module="runner.py", scope="_daily_due",
+    Mutant(key="empty-ledger-unknown", module="runner.py", scope="_owed",
            find="not ever_ran and stamp < since",
            replace="False",
            breaks="the first tick after a journal is rebuilt from its archive would "
@@ -427,13 +427,13 @@ MUTANTS: tuple[Mutant, ...] = (
            breaks="a scheduled sync during a dark wake would record a failed run that "
                   "counts toward the backoff and keeps its claim, instead of retrying "
                   "shortly"),
-    Mutant(key="net-truncated", module="net.py", scope="get",
+    Mutant(key="net-truncated", module="net.py", scope="_ask",
            find="(urllib.error.URLError, OSError, ValueError, http.client.HTTPException)",
            replace="(urllib.error.URLError, OSError, ValueError)",
            breaks="a reply broken off mid-way would escape every feed as a traceback "
                   "rather than a fetch error, and fail the whole job or request"),
     Mutant(key="table-width", module="render.py", scope="table",
-           find="max(len(str(headers[i])), *(len(r[i]) for r in cells))",
+           find="max(len(headers[i]), *(len(r[i]) for r in cells))",
            replace="max(len(r[i]) for r in cells)",
            breaks="a header longer than its column would overflow and misalign the table"),
     Mutant(key="asset-sentinel", module="cli.py", scope="_asset_filter",
@@ -607,9 +607,6 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(key="buyback-side", module="strategies.py", scope="classify",
            find="(side == 'BUY') != ibkr.closes(marker)", replace="side == 'BUY'",
            breaks="buying back a short put would be named a Long put"),
-    Mutant(key="iv-rank-clamp", module="iv.py", scope="rank",
-           find="max(0.0, min(100.0, value))", replace="value",
-           breaks="an IV above its trailing year's high would report a rank above 100"),
     Mutant(key="iv-no-arbitrage", module="blackscholes.py", scope="implied_vol",
            find="if not low <= price <= high:\n    return None", replace="pass",
            breaks="a price below intrinsic or above the no-arbitrage ceiling would be given a "

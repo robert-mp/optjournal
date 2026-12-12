@@ -441,8 +441,7 @@ function mount(root){
     const e=frame.events.find(ev=>ev.ts===h.ts);
     if(e) focus(e,h.resumes?()=>toggle():null);
   };
-  return {root, key:root.dataset.rpanel, stop, held, carry, toggle, scrubbed, respeed, jump,
-    dismiss};
+  return {key:root.dataset.rpanel, stop, held, carry, toggle, scrubbed, respeed, jump, dismiss};
 }
 
 /* What the panel's controls do, for the tabs that draw one (Trades, Holdings) to

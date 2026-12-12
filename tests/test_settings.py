@@ -127,6 +127,8 @@ def test_an_unknown_key_is_refused_at_the_call_site(tmp_path):
 @pytest.mark.parametrize(("values", "says"), [
     ({"query_id": "²³ abc"}, "is not a Flex query id"),
     ({"confirm_query_id": "١٢٣"}, "is not a Flex query id"),
+    ({"query_id": "12³"}, "is not a Flex query id"),
+    ({"confirm_query_id": "1" * (settings.QUERY_ID_LENGTH + 1)}, "is not a Flex query id"),
     ({"tiles": "net_pnl"}, "list"),
     ({"tiles": ["net_pnl", 3, "trades", "wins"]}, "list"),
     ({"tiles": ["net_pnl", "trades", "wins", "sharpe"]}, "unknown tile(s): sharpe"),
@@ -142,6 +144,14 @@ def test_a_value_the_page_would_refuse_is_refused_with_its_reason(tmp_path, valu
         settings.update(Home.at(tmp_path), **values)
     assert says in str(refused.value) and refused.value.kind in values
     assert settings.read(Home.at(tmp_path)).stored == {}, "a refused value was stored"
+
+
+def test_a_query_id_of_the_longest_length_is_stored(tmp_path):
+    """The bound refuses one digit past `QUERY_ID_LENGTH`, so an id of exactly that
+    many is the longest one stored."""
+    longest = "1" * settings.QUERY_ID_LENGTH
+    settings.update(Home.at(tmp_path), query_id=longest)
+    assert settings.read(Home.at(tmp_path)).stored == {"query_id": longest}
 
 
 def test_a_tile_list_the_grid_can_hold_is_stored_and_the_default_as_absence(tmp_path):

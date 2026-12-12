@@ -111,7 +111,7 @@ class Order:
 
     day: date
     legs: list[Leg]
-    label: str = ""
+    label: str
     time: str = "143005"
 
 

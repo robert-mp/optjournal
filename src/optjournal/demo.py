@@ -55,8 +55,6 @@ def _holds_real_statement(archive_dir: Path) -> Path | None:
     ``DEMO_ACCOUNT``. A file whose header cannot be read counts as real, since a
     torn or garbled real statement looks no different.
     """
-    if not archive_dir.is_dir():
-        return None
     for path in sorted(archive_dir.glob("*.xml")):
         try:
             if read_header(path).account_id == DEMO_ACCOUNT:
@@ -259,8 +257,8 @@ def write_demo_bars(conn) -> int:
     _assert_demo_database(conn)
     written = 0
     for contract in _option_contracts(conn):
-        underlying = UNDERLYING_CONID.get(str(contract["underlying_symbol"]))
-        strike, right = contract["strike"], str(contract["put_call"] or "")
+        underlying = UNDERLYING_CONID.get(contract["underlying_symbol"])
+        strike, right = contract["strike"], contract["put_call"] or ""
         if not underlying or strike is None or right not in ("P", "C"):
             continue
         spots = close_series(conn, underlying, bar_size=BarSize.DAILY)
@@ -282,7 +280,7 @@ def write_demo_bars(conn) -> int:
         if anchored is None:
             continue
         base_vol = implied_vol(
-            abs(float(anchor_price)), anchored[1], float(strike),
+            abs(anchor_price), anchored[1], strike,
             (expiry - anchor_at) / YEAR_S, right,
         )
         if base_vol is None:
@@ -303,20 +301,20 @@ def write_demo_bars(conn) -> int:
                 # series it charts instead of within a tolerance of it -- the
                 # jitter below would otherwise move the one bar whose value is
                 # not a model output at all.
-                close = round(abs(float(anchor_price)), 2)
+                close = round(abs(anchor_price), 2)
             else:
                 # Priced at the session's 16:00 close, which is when the replay
                 # model reads a daily option close as known, so the demo's vols
                 # solve back to the ones it was built from.
                 years = max(0.0, (expiry - session_close(stamp)) / YEAR_S)
                 price = bs_price(
-                    spot, float(strike), years, _session_vol(base_vol, day), right
+                    spot, strike, years, _session_vol(base_vol, day), right
                 )
                 close = round(max(0.01, price), 2)
             bars.append(Bar(ts=stamp, open=close, close=close))
         if bars:
             written += upsert_bars(
-                conn, conid=str(contract["conid"]), symbol=str(contract["symbol"]),
+                conn, conid=contract["conid"], symbol=contract["symbol"],
                 bar_size=BarSize.DAILY, source=SYNTHETIC_SOURCE, bars=bars,
             )
     return written

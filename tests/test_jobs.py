@@ -653,8 +653,8 @@ def test_bars_daily_runs_after_the_sync_whatever_order_the_registry_declares(
     """Ordering is a real happens-before edge, not a wall-clock guess or a tuple's
     order. `bars_daily` derives its manifest from the positions `sync` ingests, so
     a position opened yesterday is only in the manifest once the sync has landed.
-    The job says it runs after the sync, and a pass runs it after the sync even
-    with the registry reversed.
+    The job says it runs after the sync, and runs on the pass after the sync's
+    even with the registry reversed.
     """
     import dataclasses
     from zoneinfo import ZoneInfo
@@ -667,8 +667,62 @@ def test_bars_daily_runs_after_the_sync_whatever_order_the_registry_declares(
     for job in ("sync", "bars_daily"):
         add_run(conn, job, status="ok", started_at="2026-08-11T12:00:00+00:00")
     now = datetime(2026, 8, 12, 14, 0, tzinfo=ZoneInfo("Europe/Dublin"))
-    assert _pass(conn, ctx, now) == ["sync", "bars_daily"]
+    assert [_pass(conn, ctx, now), _pass(conn, ctx, now)] == [["sync"], ["bars_daily"]]
     assert ran == ["sync", "bars_daily"]
+
+
+def _only_sync_and_bars(monkeypatch, runs, *, reverse=False) -> None:
+    """The registry cut to the sync and the prices job, each running `runs`' stand-in."""
+    import dataclasses
+
+    registry = [job for job in jobs.JOBS if job.name in runs]
+    monkeypatch.setattr(jobs, "JOBS", tuple(
+        dataclasses.replace(job, run=runs[job.name])
+        for job in (reversed(registry) if reverse else registry)))
+
+
+def test_a_pass_runs_the_sync_before_the_prices_whatever_order_the_registry_declares(
+        conn, ctx, monkeypatch):
+    """A Monday's pass finds Saturday's instants of both open, and the hold is for
+    the day's own sync, so the order inside the pass is what puts the sync first."""
+    from zoneinfo import ZoneInfo
+
+    ran: list[str] = []
+    _only_sync_and_bars(monkeypatch, {
+        name: (lambda _x, name=name: (ran.append(name), jobs.Outcome("ok", "done"))[1])
+        for name in ("sync", "bars_daily")}, reverse=True)
+    for job in ("sync", "bars_daily"):
+        add_run(conn, job, status="ok", started_at="2026-08-11T12:00:00+00:00")
+    monday = datetime(2026, 8, 17, 9, 0, tzinfo=ZoneInfo("Europe/Dublin"))
+    assert _pass(conn, ctx, monday) == ["sync", "bars_daily"]
+    assert ran == ["sync", "bars_daily"]
+
+
+@pytest.mark.parametrize("stop", ["unconfigured", "no token"])
+def test_a_sync_that_cannot_land_does_not_hold_the_prices_job(conn, ctx, monkeypatch, stop):
+    """A journal with no query id, or no token, gets its prices: the sync keeps its
+    claim, so the prices job runs on the pass after it."""
+    from zoneinfo import ZoneInfo
+
+    from optjournal import keychain
+
+    ran: list[str] = []
+
+    def sync(_ctx):
+        ran.append("sync")
+        raise (jobs.NotConfigured("no query id") if stop == "unconfigured"
+               else keychain.TokenMissing("no token"))
+
+    def bars(_ctx):
+        ran.append("bars_daily")
+        return jobs.Outcome("ok", "prices")
+
+    _only_sync_and_bars(monkeypatch, {"sync": sync, "bars_daily": bars})
+    for job in ("sync", "bars_daily"):
+        add_run(conn, job, status="ok", started_at="2026-08-11T12:00:00+00:00")
+    wake = datetime(2026, 8, 12, 14, 0, tzinfo=ZoneInfo("Europe/Dublin"))
+    passes = [_pass(conn, ctx, wake + timedelta(minutes=m)) for m in (0, 1, 2)]
+    assert (passes, ran) == ([["sync"], ["bars_daily"], []], ["sync", "bars_daily"])
 
 
 def test_bars_daily_waits_for_a_sync_in_flight_elsewhere(conn):
@@ -693,6 +747,64 @@ def test_bars_daily_waits_for_a_sync_in_flight_elsewhere(conn):
                  " finished_at = '2026-08-12T13:00:00+00:00' WHERE status = 'running'")
     conn.commit()
     assert "bars_daily" in due()
+
+
+def test_bars_daily_waits_for_the_days_sync_to_land_not_only_to_end(
+        conn, ctx, clock, monkeypatch):
+    """A late wake's first pass finds noon's sync and 12:30's prices both open,
+    and the network not up yet: the sync gives its instant back. Run then, the
+    prices job would fetch yesterday's book and keep its claim, and nothing would
+    fetch the bars of what the sync's retry lands until the next day. So it waits
+    while the day's sync still owes a run, and runs on the pass after the retry
+    lands."""
+    import dataclasses
+    from zoneinfo import ZoneInfo
+
+    from optjournal import flex
+
+    stops = [flex.FlexUnreachable("IBKR could not be reached")]
+    ran: list[str] = []
+
+    def sync(_ctx):
+        ran.append("sync")
+        if stops:
+            raise stops.pop()
+        return jobs.Outcome("ok", "synced")
+
+    def bars(_ctx):
+        ran.append("bars_daily")
+        return jobs.Outcome("ok", "prices")
+
+    monkeypatch.setattr(jobs, "JOBS", tuple(
+        dataclasses.replace(job, run={"sync": sync, "bars_daily": bars}[job.name])
+        for job in jobs.JOBS if job.name in ("sync", "bars_daily")))
+    clock["t"] = datetime(2026, 8, 11, 12, 0, tzinfo=UTC)
+    for job in ("sync", "bars_daily"):
+        add_run(conn, job, status="ok")
+    wake = datetime(2026, 8, 12, 14, 0, tzinfo=ZoneInfo("Europe/Dublin"))   # a Wednesday
+    retry = wake + timedelta(seconds=runner.RETRY_BROKER_AFTER_S)
+    passes = []
+    for at in (wake, wake + timedelta(minutes=1), retry, retry + timedelta(minutes=1)):
+        clock["t"] = at
+        passes.append(_pass(conn, ctx, at))
+    assert (passes, ran) == ([["sync"], [], ["sync"], ["bars_daily"]],
+                             ["sync", "sync", "bars_daily"])
+
+
+def test_the_prices_job_waits_for_the_days_sync_only_while_a_run_of_it_is_owed():
+    """Once the day's sync owes no retry (backed off, its one attempt made) or the
+    day is over, the prices job runs on the book there is rather than lose its
+    own instant."""
+    from zoneinfo import ZoneInfo
+
+    dublin = ZoneInfo("Europe/Dublin")
+    noon = int(datetime(2026, 8, 12, 12, 0, tzinfo=dublin).timestamp())    # a Wednesday
+    owed = {"given_back": {"sync": {noon}}, "last_try": {"sync": noon + 3600}}
+    late = datetime(2026, 8, 12, 16, 0, tzinfo=dublin)
+    assert "bars_daily" not in _names(_due(late, **owed)), "premise: a retry is owed"
+    assert "bars_daily" in _names(_due(late, failures={"sync": ledger.FAILURE_BACKOFF},
+                                       **owed))
+    assert "bars_daily" in _names(_due(datetime(2026, 8, 13, 0, 30, tzinfo=dublin), **owed))
 
 
 def test_each_job_says_when_it_runs_from_its_own_schedule():
@@ -773,13 +885,14 @@ def _wait_for_rows(conn, n, seconds=5.0):
 
 
 def test_a_request_runs_on_the_next_pass_not_at_the_end_of_the_tick(
-    conn, tmp_path, monkeypatch
+    conn, tmp_path, monkeypatch, quiet_clock
 ):
     """A saved token must not wait out a 60 s tick to start collecting.
 
     The request lands AFTER the first tick, with the loop already waiting out its
     hour. One made before it would be taken by that tick whether or not anything
-    wakes the loop, and the test would pass without the wake."""
+    wakes the loop, and the test would pass without the wake. The clock stands
+    where the job is not due (`quiet_clock`), so the first tick is empty."""
     import time
 
     _only(monkeypatch, tmp_path / "home", "market")
@@ -799,18 +912,21 @@ def test_a_request_runs_on_the_next_pass_not_at_the_end_of_the_tick(
     assert [(r["job"], r["status"]) for r in rows] == [("market", "ok")]
 
 
-def test_a_request_is_pending_from_the_ask_until_its_run_has_ended(tmp_path, monkeypatch):
+def test_a_request_is_pending_from_the_ask_until_its_run_has_ended(tmp_path, monkeypatch,
+                                                                  quiet_clock):
     """A save that asks for collection answers before the loop wakes, so the
     request reads as pending from the ask until the pass that took it has run
-    it: a page that reads the collection status in between still follows it."""
+    it: a page that reads the collection status in between still follows it.
+    The clock stands where the job is not due (`quiet_clock`), so it runs once."""
     import threading
     import time
 
-    held, seen = threading.Event(), []
+    held, ran, seen = threading.Event(), threading.Event(), []
 
     def market(_ctx):
         seen.append(loop.requested)
-        held.wait(5)
+        ran.set()
+        held.wait()
         return jobs.Outcome("ok", "done")
 
     _only(monkeypatch, tmp_path / "home", "market")
@@ -822,35 +938,33 @@ def test_a_request_is_pending_from_the_ask_until_its_run_has_ended(tmp_path, mon
     queued = loop.requested
     loop.start()
     try:
-        deadline = time.monotonic() + 5
-        while not seen and time.monotonic() < deadline:
-            time.sleep(0.01)
+        ran.wait()
         held.set()
-        deadline = time.monotonic() + 5
-        while loop.requested and time.monotonic() < deadline:
+        # Until the pass that took it has run it: a request left pending after
+        # that holds this wait to the suite's hang bound.
+        while loop.requested:
             time.sleep(0.01)
-        after = loop.requested
     finally:
+        held.set()
         loop.stop()
-    assert (asked, queued, seen, after) == (False, True, [True], False)
+    assert (asked, queued, seen) == (False, True, [True])
 
 
-def test_the_heartbeat_beats_while_a_job_runs(conn, tmp_path, monkeypatch):
+def test_the_heartbeat_beats_while_a_job_runs(conn, tmp_path, monkeypatch, quiet_clock):
     """"The loop is alive" is stamped once a tick by a thread that runs no job, so
     a run that holds the loop for minutes (a year's statement, a history import)
-    does not read as a dead scheduler while it works."""
+    does not read as a dead scheduler while it works. The clock stands where the
+    job is not due (`quiet_clock`) and moves only as the run holds the loop."""
     import time
 
     from optjournal import clock
 
     seen: dict[str, int | None] = {}
-    real_now, ran_for = clock.now, [timedelta()]
-    monkeypatch.setattr(clock, "now", lambda: real_now() + ran_for[0])
 
     def market(_ctx):
         journal = connect_migrated(tmp_path / "j.db")
         seen["started"] = int(clock.now().timestamp())
-        ran_for[0] = timedelta(seconds=3)
+        quiet_clock["t"] += timedelta(seconds=3)
         deadline = time.monotonic() + 5
         while ((ledger.heartbeat_at(journal) or 0) < seen["started"] + 2
                and time.monotonic() < deadline):
@@ -1112,12 +1226,13 @@ def test_a_job_the_demo_refuses_is_logged_as_its_refusal_and_not_run(conn, ctx, 
 @pytest.mark.parametrize("statement", [None, "activity-20261002.xml",
                                        "confirm-20261002.xml"])
 def test_a_configured_journal_with_no_statement_collects_as_soon_as_it_starts(
-    conn, ctx, tmp_path, monkeypatch, statement
+    conn, ctx, tmp_path, monkeypatch, statement, quiet_clock
 ):
     """Set up from the CLI or the environment, or quit before the first sync
     finished: the first collection runs at start, in order. A journal that has
     an activity statement waits for its schedule; a same-day confirmation alone
-    is one day of fills, not coverage, so that journal still collects."""
+    is one day of fills, not coverage, so that journal still collects. The clock
+    stands where no job's instant is near (`quiet_clock`), so nothing else runs."""
     import time
 
     from conftest import add_statement
@@ -1186,7 +1301,6 @@ def test_a_token_refused_after_its_save_holds_the_first_collection_back(
     from optjournal.keychain import TokenRejected
 
     _only(monkeypatch, tmp_path / "home", "sync")
-    connect_migrated(ctx.home.journal).close()
     clock["t"] = datetime(2026, 10, 21, 18, tzinfo=UTC)
     settings.token_stored(ctx.home)
     clock["t"] += timedelta(minutes=1)
@@ -1284,34 +1398,50 @@ def test_a_second_runner_is_refused_rather_than_queued(conn, ctx, monkeypatch):
     THE ELAPSED TIME IS PART OF THE ASSERTION, because `timeout_s=1` instead of 0
     still raises `JobBusy`, one second later. A refusal that takes a second is not
     a refusal, it is a queue with a short patience: the browser holds a
-    connection, and a `sync` can take minutes (`flex.POLL_WORST_CASE_S`).
+    connection, and a `sync` can take minutes (`flex.POLL_WORST_CASE_S`). Timed
+    from the job lock's ask to its refusal, so the reads of the journal around
+    it, which a busy runner slows, are not counted as a wait.
     """
+    import contextlib
     import time
 
     from optjournal.jobs import Outcome
+    from optjournal.locks import LockTimeout
     from optjournal.runner import JobBusy, run_job
+
+    real_locked, refused_after = runner.locked, []
+
+    @contextlib.contextmanager
+    def timed(path, **kwargs):
+        asked = time.monotonic()
+        try:
+            with real_locked(path, **kwargs):
+                yield
+        except LockTimeout:
+            refused_after.append(time.monotonic() - asked)
+            raise
 
     def reentrant(_ctx):
         # A second runner, in this process, as when the page presses Run twice.
-        started = time.monotonic()
         with pytest.raises(JobBusy) as caught:
             run_job(jobs.job_by_name("market"), ctx=ctx)
-        waited = time.monotonic() - started
         assert caught.value.run_id is not None, (
             "a 409 must name the run already in flight, or the page has "
             "nothing to poll"
         )
-        # 100ms is two `locks._POLL_S` intervals: generous enough not to be
-        # flaky under load, tight enough that any real wait fails it.
-        assert waited < 0.1, (
-            f"the second runner WAITED {waited:.2f}s before being refused, so "
-            "the lock blocks and callers queue behind a job that can take "
-            "minutes instead of getting an immediate 409"
-        )
         return Outcome("ok")
 
+    monkeypatch.setattr(runner, "locked", timed)
     _stub(monkeypatch, "market", reentrant)
     run_job(jobs.job_by_name("market"), ctx=ctx)
+    # 100ms is two `locks._POLL_S` intervals: generous enough not to be
+    # flaky under load, tight enough that any real wait fails it.
+    assert len(refused_after) == 1, refused_after
+    assert refused_after[0] < 0.1, (
+        f"the second runner WAITED {refused_after[0]:.2f}s before being refused, so "
+        "the lock blocks and callers queue behind a job that can take "
+        "minutes instead of getting an immediate 409"
+    )
     assert conn.execute("SELECT COUNT(*) FROM job_runs").fetchone()[0] == 1, (
         "the refused runner still wrote a row"
     )
@@ -1672,27 +1802,33 @@ def test_a_dead_run_in_a_journal_a_newer_optjournal_stamps_meanwhile_is_logged_a
     assert conn.execute("SELECT status FROM job_runs").fetchone()["status"] == "running"
 
 
-@pytest.mark.parametrize(("changed", "archived", "new", "status", "said"), [
-    (True, 0, 3, "ok", "Synced: 3 new trades, 0 new cash rows."),
-    (False, 0, 0, "nothing", "Synced. Nothing new."),
-    (False, 1, 0, "ok", "Ingested 1 archived statement first. Not fetched: the cooldown."),
+@pytest.mark.parametrize(("changed", "archived", "new", "summary", "status", "said"), [
+    (True, 0, 3, "Synced: 3 new trades, 0 new cash rows.", "ok",
+     "Synced: 3 new trades, 0 new cash rows."),
+    (False, 0, 0, "Synced. Nothing new.", "nothing", "Synced. Nothing new."),
+    (False, 1, 0, "Not fetched: the cooldown.", "ok",
+     "Ingested 1 archived statement first. Not fetched: the cooldown."),
 ], ids=["changed", "unchanged", "archived"])
 def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, changed,
-                                                     archived, new, status, said):
+                                                     archived, new, summary, status, said):
     """The sync job runs the shared path, `sync_journal`, which owns the cooldown,
     the fetch lock and the stamp, and words its run from the reply: a change, or
     an archived statement its fold read though it brought nothing new, is `ok`,
     and anything else `nothing`, which is the distinction this ledger exists for
-    (an empty run is not a success), and the reply's sentence is its note.
-    Stubbed, because a real sync spends an IBKR request against a lockout budget."""
+    (an empty run is not a success), and its note says what the fold read, then
+    the fetch's sentence. Stubbed, because a real sync spends an IBKR request
+    against a lockout budget."""
 
+    folded = {"db": "journal.db", "unreadable": [], "totals": {}, "files": [
+        {"source_file": "activity-x.xml", "already_ingested": False, "warnings": []},
+    ]} if archived else None
     reply = {
         "changed": changed,
-        "summary": said,
+        "summary": summary,
         "new_trades": new,
         "new_cash": 0,
         "settled": 0,
-        "folded": None, "archived": archived, "reused_archive": False,
+        "folded": folded, "archived": archived, "reused_archive": False,
         # Present because the real reply carries them, and unread here.
         "new_trade_rows": [{"symbol": "SPY"}] * new,
         "warnings": [],
@@ -1706,8 +1842,8 @@ def test_the_sync_job_reads_the_result_it_was_handed(conn, ctx, monkeypatch, cha
         "success and a productive one is not silence"
     )
     assert row["detail"] == said, (
-        "the ledger keeps what the page says of the run, the reply's own sentence, "
-        "so a reply and a poll of its row say one thing"
+        "the ledger keeps what the page says of the run, the fold's clause and then the "
+        "fetch's sentence, so a reply and a poll of its row say one thing"
     )
 
 
@@ -2032,10 +2168,13 @@ def test_a_fresh_journal_runs_each_job_at_its_first_instant_after_start():
     # bars_daily (12:30); asked at 13:00, after all three.
     started = int(datetime(2026, 8, 12, 10, 0, tzinfo=dublin).timestamp())
     now = datetime(2026, 8, 12, 13, 0, tzinfo=dublin)
-    assert _names(_due(now, ever_ran=set(), since=started)) == [
-        "bars_daily", "market", "sync"], (
+    assert _names(_due(now, ever_ran=set(), since=started)) == ["market", "sync"], (
         "a fresh journal did not run the slots it watched arrive"
     )
+    # bars_daily's, once the sync it runs after has claimed today's.
+    sync = int(now.replace(hour=12).timestamp())
+    assert "bars_daily" in _names(_due(now, ever_ran={"sync"}, claimed={"sync": {sync}},
+                                       since=started))
     # Started at 12:15: market and sync were before it, bars_daily after it.
     started = int(datetime(2026, 8, 12, 12, 15, tzinfo=dublin).timestamp())
     assert _names(_due(now, ever_ran=set(), since=started)) == ["bars_daily"]
@@ -2101,9 +2240,9 @@ def test_a_claimed_instant_is_not_due_again():
     # After the US close, so only instant-claiming jobs are in play: a WINDOW job
     # claims no instant at all and is braked by `last_poll` instead.
     now = datetime(2026, 8, 12, 22, 0, tzinfo=ZoneInfo("Europe/Dublin"))
-    first = _due(now)
-    assert first, "premise: something is due at this clock"
-    claimed = {d.job.name: {d.fired_for} for d in first if d.fired_for is not None}
+    assert _due(now), "premise: something is due at this clock"
+    claimed = {job.name: {runner.open_instant(job, now, frozenset())} for job in jobs.JOBS
+               if isinstance(job.schedule, jobs.Daily)}
     assert _names(_due(now, claimed=claimed)) == [], (
         "an instant already recorded came back as due, so every tick would "
         "re-attempt work that has already happened"
@@ -2533,25 +2672,26 @@ def test_one_jobs_failure_does_not_stop_the_others(conn, ctx, monkeypatch):
     def fine(_x):
         return jobs.Outcome("ok", "still ran")
 
-    # `sync` fires at 12:00 Dublin and `bars_daily` at 12:30, in that order.
+    # `sync` fires at 12:00 Dublin and `market` at 11:00, and a pass runs the
+    # sync first: the registry's order.
     monkeypatch.setattr(jobs, "JOBS", tuple(
         dataclasses.replace(job, run=boom if job.name == "sync" else fine)
-        for job in jobs.JOBS if job.name in ("sync", "bars_daily")
+        for job in jobs.JOBS if job.name in ("sync", "market")
     ))
-    for job in ("sync", "bars_daily"):
+    for job in ("sync", "market"):
         conn.execute("INSERT INTO job_runs (job, started_at, status) VALUES"
                      " (?, '2026-08-11T12:00:00+00:00', 'ok')", (job,))
     conn.commit()
     now = datetime(2026, 8, 12, 13, 0, tzinfo=ZoneInfo("Europe/Dublin"))
 
     started = _pass(conn, ctx, now)
-    assert started == ["bars_daily"], (
-        f"expected the failing sync to be contained and bars_daily to run; got "
+    assert started == ["market"], (
+        f"expected the failing sync to be contained and market to run; got "
         f"{started}"
     )
     rows = {r["job"]: r["status"] for r in conn.execute(
         "SELECT job, status FROM job_runs WHERE fired_for IS NOT NULL")}
-    assert rows == {"sync": "failed", "bars_daily": "ok"}, (
+    assert rows == {"sync": "failed", "market": "ok"}, (
         "the failure was not recorded, or it stopped the tick"
     )
 
@@ -2846,12 +2986,20 @@ def test_the_loop_survives_a_tick_that_raises(tmp_path, monkeypatch):
     )
 
 
-def test_the_scheduler_stops_when_asked_and_does_not_wait_out_its_tick(tmp_path):
-    """Shutdown must not take a full tick, and the thread must actually be joined.
+def test_the_scheduler_stops_when_asked_and_does_not_wait_out_its_tick(tmp_path,
+                                                                     monkeypatch,
+                                                                     quiet_clock):
+    """Shutdown must not wait out a tick, and the thread must actually be joined.
 
-    A loop that ignores its stop signal for 60 seconds is indistinguishable from a
+    A loop that ignores its stop signal for a tick is indistinguishable from a
     hung one, and `serve` stops it on SIGTERM. `threading.Event.wait` is what
     makes the wait interruptible; a `time.sleep` would not be.
+
+    So the stop is sent while the loop waits for its next tick, an hour off, and
+    the loop must end long before it. The minute the stop is given covers the
+    loop's first migration of the new journal on a busy runner: what fails is a
+    loop still asleep after it, not a slow one. The clock stands where no job is
+    due (`quiet_clock`), so the tick runs none of the real ones.
     """
     import threading
     import time
@@ -2859,38 +3007,43 @@ def test_the_scheduler_stops_when_asked_and_does_not_wait_out_its_tick(tmp_path)
     from optjournal.jobs import Context
     from optjournal.scheduler import Scheduler
 
-    clock = Scheduler(
-        ctx=Context(Home(tmp_path / "s.db", tmp_path / "raw")),
-        tick_s=30,                       # far longer than the test may take
-    )
+    ticked = threading.Event()
+    real = scheduler.reconcile
+
+    def reconcile(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        finally:
+            ticked.set()
+
+    monkeypatch.setattr(scheduler, "reconcile", reconcile)
+    clock = Scheduler(ctx=Context(Home(tmp_path / "s.db", tmp_path / "raw")), tick_s=3600)
     before = set(threading.enumerate())
     clock.start()
     (thread,) = [t for t in threading.enumerate()
                  if t.name == "optjournal-scheduler" and t not in before]
-    time.sleep(0.2)                      # let it reach the wait
-    started = time.monotonic()
-    clock.stop(timeout=5)
-    elapsed = time.monotonic() - started
-    assert elapsed < 2, (
-        f"stop() took {elapsed:.1f}s, so it waited out the tick rather than "
-        "interrupting it -- SIGTERM would appear to hang"
-    )
+    assert ticked.wait(60), "premise: the loop's first tick ends"
+    time.sleep(0.2)                      # from the tick's end into its wait
+    clock.stop(timeout=60)
     # JOINED, not merely forgotten. Asserted on the THREAD rather than on the
     # attribute, because clearing `self._thread` without the `join` passes a
     # `_thread is None` check while leaving the loop running against a database
     # the next test is about to delete.
     assert not thread.is_alive(), (
-        "stop() returned while the loop thread was still running -- it was "
-        "abandoned rather than joined, so a tick can write to a journal the "
+        "stop() returned while the loop thread was still running: it waited out "
+        "the tick rather than interrupting it, so SIGTERM would appear to hang, or "
+        "it was abandoned rather than joined, so a tick can write to a journal the "
         "caller believes it has finished with"
     )
 
 
-def test_starting_a_running_scheduler_is_refused(tmp_path):
+def test_starting_a_running_scheduler_is_refused(tmp_path, quiet_clock):
     """Two loops on one journal would double every claim attempt.
 
     Not fatal (the file lock and the unique index would refuse the duplicates), but
-    it is a bug that presents as mysterious 409s, so it fails at the call.
+    it is a bug that presents as mysterious 409s, so it fails at the call. The
+    clock stands where no job is due (`quiet_clock`), so the tick runs none of the
+    real ones.
     """
     from optjournal.jobs import Context
     from optjournal.scheduler import Scheduler
@@ -2936,22 +3089,30 @@ def test_a_scheduler_whose_journal_will_not_open_says_why_and_lets_go_of_it(
         probe.close()
 
 
-def test_a_stop_sent_while_the_loop_is_starting_is_not_lost(tmp_path):
+def test_a_stop_sent_while_the_loop_is_starting_is_not_lost(tmp_path, quiet_clock):
     """The tick clears its wake event before taking requests, so a `stop()` landing
     just before that clear must still stop the loop rather than leave it asleep for
-    a whole tick. Stopped at once, many times."""
-    import time
+    a whole tick, here an hour. Stopped at once, many times, each loop with a
+    context of its own, so no loop starts already stopped.
+
+    The minute each stop is given covers a busy runner's first migration of the
+    new journal: what fails is a loop still asleep after it, not a slow one. The
+    clock stands where no job is due (`quiet_clock`), so a tick that gets ahead of
+    its stop runs none of the real ones."""
+    import threading
 
     from optjournal.jobs import Context
     from optjournal.scheduler import Scheduler
 
-    ctx = Context(Home(tmp_path / "s.db", tmp_path / "raw"))
+    home = Home(tmp_path / "s.db", tmp_path / "raw")
     for _ in range(20):
-        clock = Scheduler(ctx=ctx, tick_s=3600)
+        clock = Scheduler(ctx=Context(home), tick_s=3600)
+        before = set(threading.enumerate())
         clock.start()
-        started = time.monotonic()
-        clock.stop()
-        assert time.monotonic() - started < 2, "the stop waited out the tick"
+        (thread,) = [t for t in threading.enumerate()
+                     if t.name == "optjournal-scheduler" and t not in before]
+        clock.stop(timeout=60)
+        assert not thread.is_alive(), "the stop was lost: the loop sleeps out its tick"
 
 
 def test_the_loop_really_drives_a_job_once_and_then_stops(tmp_path, monkeypatch):

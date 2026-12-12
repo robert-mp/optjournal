@@ -149,10 +149,12 @@ def test_previous_journals_finds_other_downloads_but_not_empty_ones(tmp_path):
 
 
 @pytest.mark.parametrize("journal", [False, True], ids=["no-journal", "empty-journal"])
-def test_a_download_holding_statements_only_in_its_archive_is_offered(tmp_path, journal):
+def test_a_download_holding_statements_only_in_its_archive_is_offered_and_imported(
+        tmp_path, monkeypatch, journal):
     """A download is offered by the rule a home is kept by: `raw/` alone rebuilds
     a journal, so one whose journal was deleted to rebuild from `raw/`, or never
-    built, still holds the reader's statements. Newest first."""
+    built, still holds the reader's statements. Newest first. Chosen, it moves
+    into the home on the next start like any other."""
     old = tmp_path / "Downloads" / "optjournal-old"
     (old / "raw").mkdir(parents=True)
     (old / "raw" / "activity-x.xml").write_text("<x/>", encoding="utf-8")
@@ -164,9 +166,14 @@ def test_a_download_holding_statements_only_in_its_archive_is_offered(tmp_path, 
         for path in (download, download / "journal.db"):
             if path.exists():
                 os.utime(path, (when, when))
+    home = config.Home.at(tmp_path / "home")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
 
-    offered = install.previous_journals(config.Home.at(tmp_path / "home"), search_root=tmp_path)
-    assert offered == [newer, old]
+    assert install.previous_journals(home) == [newer, old]
+    install.choose_import(old, home)
+    done = install.prepare(home, code_dir=tmp_path / "code")
+    assert done == [f"imported {'journal.db, ' * journal}raw from {old}"]
+    assert (home.archive / "activity-x.xml").exists()
 
 
 def test_downloads_holding_a_journal_are_offered_newest_journal_first(tmp_path):
@@ -244,11 +251,16 @@ def test_prepare_carries_out_a_confirmed_import_once(tmp_path):
     assert not config.Home.at(home).pending_import.exists(), "the choice would replay"
 
 
-def test_prepare_moves_a_downloads_own_journal_home(tmp_path):
+@pytest.mark.parametrize("journal", [True, False], ids=["journal", "archive-only"])
+def test_prepare_moves_a_downloads_own_journal_home(tmp_path, journal):
+    """Its journal, or its archive alone, which rebuilds one."""
     code = _journal(tmp_path / "code")
+    if not journal:
+        (code / "journal.db").unlink()
     home = tmp_path / "home"
-    install.prepare(config.Home.at(home), code_dir=code)
-    assert (home / "journal.db").exists() and not (code / "journal.db").exists()
+    done = install.prepare(config.Home.at(home), code_dir=code)
+    assert done == [f"moved {'journal.db, ' * journal}raw from {code} to {home}"]
+    assert _names(home) == ["journal.db", "raw"][not journal:] and _names(code) == []
 
 
 def test_prepare_leaves_a_git_clones_journal_where_it_is(tmp_path):
@@ -548,6 +560,23 @@ def test_a_download_whose_journal_this_release_refuses_is_neither_offered_nor_mo
 
     assert done[0].startswith("import not done"), done
     assert (source / "journal.db").exists() and not home.journal.exists()
+
+
+@pytest.mark.parametrize("body", ["{not json", '["/somewhere"]', '{"source": 5}', "{}"],
+                         ids=["not json", "a list", "a number", "no source"])
+def test_a_pending_import_that_does_not_read_is_reported_not_raised(tmp_path, body):
+    """A choice file damaged into any shape is the import not done, said once by
+    this start and recorded for the next server, like a source that cannot be
+    imported."""
+    home = config.Home.at(tmp_path / "home")
+    home.root.mkdir()
+    home.pending_import.write_text(body, encoding="utf-8")
+
+    done = install.prepare(home, code_dir=tmp_path / "code")
+
+    assert done[0].startswith("import not done"), done
+    assert install.last_start(home).get("import_failed") == done[0]
+    assert not home.pending_import.exists()
 
 
 def test_a_download_whose_journal_does_not_read_is_not_offered(tmp_path):

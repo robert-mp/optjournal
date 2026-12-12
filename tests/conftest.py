@@ -132,6 +132,20 @@ def _hang_bound(request):
 
 
 @pytest.fixture(autouse=True, scope="session")
+def _one_locale():
+    """Every node the suite starts runs in one locale, whatever the host's.
+
+    The page prints numbers in the reader's locale (`toLocaleString(undefined,
+    ...)`), and the checks read English grouping and decimals. Node takes its
+    locale from `LC_ALL` on macOS and Linux, and each check starts node with this
+    process's environment.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("LC_ALL", "en_US.UTF-8")
+        yield
+
+
+@pytest.fixture(autouse=True, scope="session")
 def _isolated_settings_home(tmp_path_factory):
     """Point the default journal (`config.default_home`) at a scratch directory
     for the whole session.
@@ -556,6 +570,17 @@ def clock(monkeypatch) -> dict[str, datetime]:
     now = {"t": datetime(2026, 1, 1, tzinfo=UTC)}
     monkeypatch.setattr(wall, "now", lambda: now["t"].astimezone(UTC))
     return now
+
+
+@pytest.fixture
+def quiet_clock(clock) -> dict[str, datetime]:
+    """The wall clock stopped (`clock`) where no job's schedule is near: a
+    Wednesday at 09:00 in Dublin and 04:00 in New York, two hours before the
+    first daily instant and outside the US session. A scheduler started on a
+    journal with no runs then runs nothing by its schedule on its first pass,
+    whatever the hour the suite runs at."""
+    clock["t"] = datetime(2026, 10, 14, 8, 0, tzinfo=UTC)
+    return clock
 
 
 @pytest.fixture(autouse=True)

@@ -362,7 +362,7 @@ def prepare(home: Home, *, code_dir: Path | None = None) -> list[str]:
                 source = Path(json.loads(pending.read_text(encoding="utf-8"))["source"])
                 moved = relocate(source, home.root)
                 done.append(f"imported {', '.join(moved)} from {source}")
-            except (Refused, OSError, ValueError, KeyError) as exc:
+            except (Refused, OSError, ValueError, KeyError, TypeError) as exc:
                 done.append(f"import not done: {exc}")
                 failed["import_failed"] = done[-1]
             finally:

@@ -403,10 +403,9 @@ def test_saves_never_take_the_reads_past_one_call_over_the_cap(monkeypatch):
     reads never return keeps at most `KEYRING_MAX_PENDING + 1` threads through
     any number of saves."""
     release, calls = threading.Event(), []
-    store: dict[str, str] = {}
     monkeypatch.setattr(keychain.keyring, "get_password", _stuck(release, calls, then=None))
     monkeypatch.setattr(keychain.keyring, "set_password",
-                        lambda service, account, token: store.__setitem__(account, token))
+                        lambda service, account, token: None)
     monkeypatch.setattr(keychain, "KEYRING_TIMEOUT_S", 0.05)
     try:
         for i in range(8):
@@ -447,10 +446,9 @@ def test_the_cap_message_counts_the_calls_really_pending(monkeypatch):
     import time
 
     release, calls = threading.Event(), []
-    store: dict[str, str] = {}
     monkeypatch.setattr(keychain.keyring, "get_password", _stuck(release, calls, then=None))
     monkeypatch.setattr(keychain.keyring, "set_password",
-                        lambda service, account, token: store.__setitem__(account, token))
+                        lambda service, account, token: None)
     monkeypatch.setattr(keychain, "KEYRING_TIMEOUT_S", 0.05)    # stuck after 0.15s
     stuck_s = keychain.KEYRING_STUCK_AFTER_DEADLINES * keychain.KEYRING_TIMEOUT_S
     try:

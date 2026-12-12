@@ -14,9 +14,7 @@ persisted here:
 Why a file at all, beside two other channels for the query id. `--query-id`
 serves one command and `OPTJOURNAL_QUERY_ID` serves a shell that exported it,
 and neither survives the case this exists for: someone who installed the
-journal, entered their id once, and closed the terminal. The env variable in
-particular is a channel a launchd agent does NOT inherit, so a supervised
-`serve` sees only the file.
+journal, entered their id once, and closed the terminal.
 
 FAILS OPEN, ALWAYS. A damaged or unreadable settings file must never stop the
 journal reading itself: every value here has a working default, the data is in
@@ -61,9 +59,9 @@ log = logging.getLogger(__name__)
 #: The keys the settings page may write, in the order a save checks them.
 #:
 #: `dev` is not one of them. It is writable to the FILE (a hand edit, or
-#: `update(dev=True)`), but `web._settings_write` passes on these keys and nothing
-#: else, so the unauthenticated HTTP surface cannot turn dev mode on: it is set
-#: out-of-band (`Settings.dev`).
+#: `update(dev=True)`), but `web._settings` reads these keys from a save's body
+#: and nothing else, so the unauthenticated HTTP surface cannot turn dev mode on:
+#: it is set out-of-band (`Settings.dev`).
 PAGE_KEYS = ("query_id", "confirm_query_id", "tiles")
 
 #: The variable each query id is read from, the precedence's environment step.

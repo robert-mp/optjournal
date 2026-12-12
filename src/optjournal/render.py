@@ -8,6 +8,8 @@ and `render_watchlist` the rules.
 
 from __future__ import annotations
 
+import re
+import shlex
 import textwrap
 from collections.abc import Sequence
 from datetime import datetime
@@ -46,7 +48,7 @@ def table(
     """
     cells = [[("" if c is None else str(c)) for c in row] for row in rows]
     widths = [
-        max(len(str(headers[i])), *(len(r[i]) for r in cells))
+        max(len(headers[i]), *(len(r[i]) for r in cells))
         for i in range(len(headers))
     ]
 
@@ -60,7 +62,7 @@ def table(
             f"{v:{a(i)}{widths[i]}}" for i, v in enumerate(values)
         )
 
-    out = [line([str(h) for h in headers])]
+    out = [line(headers)]
     out.append(indent + "  ".join("-" * w for w in widths))
     out.extend(line(r) for r in cells)
     return "\n".join(out)
@@ -461,9 +463,10 @@ def render_demo(data: DemoData) -> str:
         f"  {data['option_bars']} synthetic option bar(s), priced off the stored"
         " underlying series"
         if data["option_bars"] else
-        "  0 synthetic option bars: no underlying series stored yet. Run"
-        f" `optjournal bars --db {data['db']} --archive {data['archive']}` for the real"
-        " NVDA/SPY history, then re-run this to price the options against it."
+        "  0 synthetic option bars: no underlying series stored yet. Run `"
+        + shlex.join(["optjournal", "bars", "--db", data["db"], "--archive", data["archive"]])
+        + "` for the real NVDA/SPY history, then re-run this to price the options"
+        " against it."
     ]
     out += [
         f"  {data['journalled']} write-up(s) seeded on the Trades tab"
@@ -484,9 +487,10 @@ def render_demo(data: DemoData) -> str:
         "expiry, an assignment, a 0DTE trade and a credited multi-fill order.",
         "",
         # The port after the real app's, so the demo serves beside it.
-        f"  optjournal {SERVE} "
-        + ("--demo" if defaults else f"--db {data['db']} --archive {data['archive']}")
-        + f" {PORT_FLAG} {DEFAULT_PORT + 1}",
+        "  " + shlex.join([
+            "optjournal", SERVE,
+            *(["--demo"] if defaults else ["--db", data["db"], "--archive", data["archive"]]),
+            PORT_FLAG, str(DEFAULT_PORT + 1)]),
     ]
     return "\n".join(out)
 
@@ -682,7 +686,7 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules, *, watch: str, bar
         # No countdown is a stored value `clock.parse_day` refuses, which only a
         # hand-edited journal holds. Printed verbatim rather than hidden: the reader
         # is the only one who can correct it, so they have to be able to see it.
-        return str(when) if row["earnings_when"] is None else f"{when} {row['earnings_when']}"
+        return when if row["earnings_when"] is None else f"{when} {row['earnings_when']}"
 
     body = [
         [
@@ -784,9 +788,15 @@ def _wrapped(text: str) -> str:
     when one of them changed. The other reports break their own literals by
     hand, which is correct for a sentence whose words live in the same line as
     the break.
+
+    A command in backticks is never broken, however long the journal's path in
+    it: the reader copies it from the line it is printed on.
     """
-    return textwrap.fill(text, width=78, initial_indent="  ", subsequent_indent="  ",
-                         break_on_hyphens=False)
+    # NUL is no whitespace to `textwrap`, so a command whose spaces are held as
+    # NULs fills as one word.
+    whole = re.sub(r"`[^`]*`", lambda command: command.group().replace(" ", "\0"), text)
+    return textwrap.fill(whole, width=78, initial_indent="  ", subsequent_indent="  ",
+                         break_on_hyphens=False, break_long_words=False).replace("\0", " ")
 
 
 def _num_or(value: Any) -> str:

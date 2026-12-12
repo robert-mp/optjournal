@@ -116,7 +116,7 @@ def symbol(text: str) -> str:
                             f"like BRK.B.")
 
 
-def fields(values: Mapping[str, Any]) -> dict[str, str | float | None]:
+def fields(values: Mapping[str, str | None]) -> dict[str, str | float | None]:
     """The `FIELDS` present in `values`, as they are stored, or `Refused`.
 
     Each is stripped first, so a field emptied to spaces clears rather than
@@ -130,7 +130,7 @@ def fields(values: Mapping[str, Any]) -> dict[str, str | float | None]:
     for column in FIELDS:
         if column not in values:
             continue
-        typed = str(values[column] or "").strip()
+        typed = (values[column] or "").strip()
         if column == "earnings_on" and typed and parse_day(typed) is None:
             raise Refused(
                 "date", f"{typed} is not a {DAY_FORM} date. A typed earnings date "
@@ -565,6 +565,7 @@ class WatchRules(TypedDict):
     day_form: str
     bx_low: float
     bx_high: float
+    bx_edges: str
     bx_bound: int
     bx_history_said: str
     ivr_high: float
@@ -645,6 +646,7 @@ def rules_data() -> WatchRules:
         "day_form": DAY_FORM,
         "bx_low": trend.BX_OVERSOLD,
         "bx_high": trend.BX_OVERBOUGHT,
+        "bx_edges": trend.band_edges(trend.BX_OVERSOLD, trend.BX_OVERBOUGHT),
         #: The arm is an RSI less `trend.CENTRE`, so it lives within this either side.
         "bx_bound": trend.CENTRE,
         #: How many readings a row's histogram draws, in words.
@@ -693,11 +695,10 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
     `vol`'s position of today's realised vol inside its own year, and every one of
     them is None below its own gate, never 0.0, which on a signed oscillator would
     read as a neutral measurement and on a rank as the quiet end of the year. What
-    makes a dash explainable rather than mute is the count beside it: `closes` for
-    the daily arm, `weeks` for the weekly one, `rv_rank_windows` for the rank, and
-    for the daily arm and the rank, which appear together, the reason beside each
-    (`bx_daily_absent`, `rv_rank_absent`) and the sentence every surface says it in
-    (`bx_daily_why`, `rv_rank_why`).
+    makes a dash explainable rather than mute is the sentence every surface says it
+    in, which states the count its gate reads (`bx_daily_why`, `bx_weekly_why`,
+    `rv_rank_why`), and for the daily arm and the rank, which appear together, the
+    reason beside each (`bx_daily_absent`, `rv_rank_absent`).
 
     The arithmetic is in two leaves (`vol`, `trend`) that import no journal shapes,
     and the two band labels, `bx_bucket` and `rv_rank_band`, come from those
@@ -789,8 +790,9 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
             "note": row["note"],
             "added_at": row["added_at"],
             "last": last,
-            #: Settled SESSIONS held: what the page prints to say WHY a figure is
-            #: missing, so it counts the same thing the figure was computed over.
+            #: Settled SESSIONS held, the count `realised_vol_why`, `bx_daily_why`
+            #: and `bx_recent_why` state, shipped beside them for `watch --json`. It
+            #: counts the same thing the figures were computed over.
             "closes": len(series),
             #: The ET trading day of the newest close used, so the page's stale
             #: marker names the session a stored close came from.
@@ -844,7 +846,7 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
             #: is the number that turns the rank's dash into a sentence.
             "rv_rank_windows": len(vol_series),
             #: The midpoint (`vol.RANK_MIDPOINT`) is the middle of THIS symbol's own
-            #: year, never IV rank's 30.
+            #: year, never IV rank's cut (`iv.IVR_HIGH`).
             "rv_rank_band": rank_band(placed.value if placed else None),
             #: Why `rv_rank` is None, as `vol.rank` judges it: "warming" below its
             #: window gate, "flat" for a year whose readings are one number, and

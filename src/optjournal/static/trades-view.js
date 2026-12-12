@@ -26,6 +26,15 @@ export const T={
      card's editor keeps it and reopening shows it. A save clears what it sent, and
      closing the card and agreeing to discard it clears all of it. */
   jdraft:{},
+  /* What each draft was typed over, by anchor (`draftFrom`): the row its card
+     showed as it began, and the card. A statement or a link can give a card
+     another row, or fold it into another card, while a draft waits, and the draft
+     goes with its row (`placeDrafts`). */
+  jfrom:{},
+  /* Drafts no card can take, each with what it was typed over: listed with their
+     text until the reader discards them, so text typed is neither lost nor saved
+     over another write-up. */
+  jstray:[],
   /* Which card's roll-link picker is open, by anchor. Not in the hash for the
      `jrnl` reason. */
   lnk:null,
@@ -92,7 +101,7 @@ export function trades(){
      every card drawn at once is too long to scan. Open positions lead, newest
      first, then closed ones by their close, and the search narrows by symbol. */
   const lcs=S.state.lifecycles;
-  if(!lcs.length) return `${orphanNotes()}${orphanLinks()}<div class="card"><div class="empty">No positions in ${
+  if(!lcs.length) return `${strayDrafts()}${orphanNotes()}${orphanLinks()}<div class="card"><div class="empty">No positions in ${
     esc(S.state.trade_type_label)}</div></div>`;
   const q=T.tsearch.trim().toUpperCase();
   const match=lc=>String(lc.underlying||'').toUpperCase().includes(q);
@@ -133,7 +142,7 @@ export function trades(){
   const none=`<tr><td colspan="${cols}" class="empty">No ${T.tshow==='all'?'':T.tshow+' '
     }position${q?` matches “${esc(q)}”`:''}. <button class="btn sm" data-tclear
     >Show all</button></td></tr>`;
-  return orphanNotes()+orphanLinks()+`<div class="card">
+  return strayDrafts()+orphanNotes()+orphanLinks()+`<div class="card">
     <div class="crow"><div class="seg" role="group" aria-label="Which positions">${
       TSHOW.map(([k,label])=>`<button data-tshow="${k}"
         aria-pressed="${T.tshow===k}">${label} <b>${
@@ -260,8 +269,84 @@ function jdirty(a){
    kept out of some browsers' back-forward cache. Run after every change to a draft. */
 const askToLeave=ev=>ev.preventDefault();
 function guardDrafts(){
-  if(Object.keys(T.jdraft).some(jdirty)) addEventListener('beforeunload',askToLeave);
+  if(T.jstray.length||Object.keys(T.jdraft).some(jdirty)) addEventListener('beforeunload',askToLeave);
   else removeEventListener('beforeunload',askToLeave);
+}
+
+/* The row a card shows, by its key, or null for none. */
+const showing=a=>{const je=JENTRY(a); return je?je.key:null;};
+const sameRow=(key,other)=>JSON.stringify(key)===JSON.stringify(other);
+/* What a draft is typed over as it begins, or begins again once nothing in it
+   differs from what is stored: the row its card shows, and the card as the list
+   names it and the trade type it is listed under, for a draft no card takes
+   (`strayDrafts`). */
+function draftFrom(a){
+  const lc=S.state.lifecycles.find(l=>l.anchor===a)||{};
+  return {key:showing(a),underlying:lc.underlying,label:lc.label,opened_at:lc.opened_at,
+    type:S.state.trade_type,type_label:S.state.trade_type_label};
+}
+/* Each draft on the card that shows the row it was typed over, as the payload in
+   hand has the cards: a statement or a link since it began can give its card
+   another row, or fold the card into another. A draft whose row no card shows, or
+   whose card shows another row now, is a stray, listed with its text and saved
+   nowhere: Save would write it over another write-up. A stray holding no value, one
+   that only emptied fields, is dropped: the list has no text of its to show. A draft whose card
+   has a write out stays: if it is typed over the row that write was sent over, it
+   is typed over the row the write makes (`wrote`), and a reload landing first
+   shows that row. */
+function placeDrafts(){
+  if(!Object.keys(T.jdraft).length&&!T.jstray.length) return;
+  for(const [a,draft] of Object.entries(T.jdraft)){
+    const from=T.jfrom[a];
+    if(pending.has(JWRITE(a))||sameRow(showing(a),from.key)) continue;
+    delete T.jdraft[a]; delete T.jfrom[a];
+    const to=from.key&&Object.keys(J().entries).find(b=>sameRow(showing(b),from.key));
+    if(to&&!(to in T.jdraft)){
+      T.jdraft[to]=draft; T.jfrom[to]=from;
+      if(T.topen.has(a)) T.topen.add(to);
+      if(T.jrnl===a) T.jrnl=to;
+    }else if(J().fields.some(jf=>draft[jf.name])) T.jstray.push({...from,anchor:a,draft});
+  }
+  /* A stray typed over no row is back in its card's editor once the card shows no
+     row again, while that editor is open and holds no draft of its own: Save there
+     writes over nothing, as it would have when the text was typed. One typed over a
+     row stays listed, since the row its key names may have been written since. */
+  T.jstray=T.jstray.filter(({anchor,draft,...from})=>{
+    if(from.key||T.jrnl!==anchor||anchor in T.jdraft||showing(anchor)!==null) return true;
+    T.jdraft[anchor]=draft; T.jfrom[anchor]=from;
+    return false;
+  });
+  guardDrafts();
+}
+
+/* Write-ups typed and not saved that no card in the list takes: the strays
+   (`placeDrafts`), and a draft whose card the list leaves out, as a statement since
+   it began or the trade type can. Each with its text, to copy, until discarded. A
+   draft the trade type leaves out names the type it was typed under, which shows
+   its card again with the draft in its editor. */
+function strayDrafts(){
+  const listed=new Set(S.state.lifecycles.map(lc=>lc.anchor));
+  const typedUnder=from=>from.type===S.state.trade_type?'':`
+      <div class="cap">Typed under ${esc(from.type_label)}: choose it again to bring back its
+        card, with this text in its editor.</div>`;
+  const rows=[...T.jstray.map((st,i)=>[st,st.draft,'',`data-jstray="${i}"`]),
+    ...Object.keys(T.jdraft).filter(a=>!listed.has(a)&&jdirty(a))
+      .map(a=>[T.jfrom[a],T.jdraft[a],typedUnder(T.jfrom[a]),`data-jdrop="${esc(a)}"`])];
+  if(!rows.length) return '';
+  return `<div class="card">
+    <div class="crow"><div><h2>Write-ups not saved${infoTip(
+      `Typed on a position whose write-up has changed since, where saving it would
+       write over another write-up, or on one the list below leaves out. It is kept
+       here, saved nowhere, until you save it on a card yourself or discard it.`)}</h2>
+      <div class="sub">${plural(rows.length,'draft')}, kept as typed. To keep a draft, copy
+        its text into a card's write-up and save it there.</div></div></div>
+    ${rows.map(([from,draft,back,drop])=>`<div class="note"><b>${esc(from.underlying||'?')}</b>
+      <span class="dim2 mono">${esc(from.label||'')} · opened ${esc(openedDay(from.opened_at))}</span>
+      ${J().fields.filter(jf=>draft[jf.name]).map(jf=>
+        `<div><span class="dim">${esc(jf.label)}:</span> ${esc(draft[jf.name])}</div>`
+      ).join('')}${back}
+      <button class="btn sm" ${drop}>Discard</button></div>`).join('')}
+  </div>`;
 }
 
 /* The badge on a card, and the button that opens the editor. */
@@ -398,8 +483,8 @@ function postLink(body,ctx){
    deleting a sentence intends. `shows` is the row this card shows, by the key it
    was sent with: the server edits that row in place, and refuses the write where
    it is no longer this card's, which a statement since this page loaded can do. `kept`
-   says what a failure leaves on screen. Answers the server's reply when the
-   write landed, else null. */
+   says what a failure leaves on screen. Answers the server's reply, with the row it
+   was sent over (`shows`), when the write landed, else null. */
 async function postJournal(anchor,values,kept,ctx){
   const je=JENTRY(anchor);
   const body={anchor,shows:je?je.key:null,...values};
@@ -410,14 +495,22 @@ async function postJournal(anchor,values,kept,ctx){
     ctx.note(`${jnres.message}${kept?' '+kept:''}`,'bad');
     return null;
   }
-  return jnres;
+  return {...jnres,shows:body.shows};
 }
 /* An entry a write answered, drawn at once over the payload it was written over, so
    the chips and an open form agree with what was stored before the reload lands: a
-   Save or a tap in between would otherwise act on the old entry. */
-function wrote(anchor,entry){
+   Save or a tap in between would otherwise act on the old entry. A draft on the card
+   typed over the row the write was sent over is now typed over the row it made.
+   Answers whether the card's draft, if it holds one, is typed over the row it made,
+   and so is the write's to settle: one a reload moved onto the card while the write
+   was out is typed over another row, and keeps all it holds. */
+function wrote(anchor,entry,shows){
   if(T.written.over!==S.state) T.written={over:S.state,entries:{}};
   T.written.entries[anchor]=entry;
+  if(!(anchor in T.jdraft)) return true;
+  const from=T.jfrom[anchor], made=entry?entry.key:null;
+  if(sameRow(from.key,shows)) T.jfrom[anchor]={...from,key:made};
+  return sameRow(T.jfrom[anchor].key,made);
 }
 
 /* ------------------------------------------------ journal review */
@@ -485,6 +578,7 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
     heal(){
       if(R.replay&&!S.state.replays[R.replay]) R.replay=null;
       if(R.replay&&S.tab==='trades') T.topen.add(R.replay);
+      placeDrafts();
     },
   },
   bind:bindReplayControls,
@@ -499,7 +593,7 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
         if(!T.topen.has(a)){T.topen.add(a); ctx.draw(); return;}
         if(jdirty(a)
            &&!confirm('Close this card? Its write-up has text that is not saved.')) return;
-        delete T.jdraft[a];
+        delete T.jdraft[a]; delete T.jfrom[a];
         guardDrafts();
         T.topen.delete(a);
         if(R.replay===a) R.replay=null;
@@ -518,6 +612,18 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
         S.state.lifecycles.find(lc=>lc.anchor===a).filed)},ctx),
       'data-lunlink':(el,ev,ctx)=>postLink({pair:el.dataset.lunlink.split('|'),unlink:true},ctx),
       'data-jopen':(el,ev,ctx)=>{const a=el.dataset.jopen; T.jrnl=T.jrnl===a?null:a; ctx.draw();},
+      /* A draft no card in the list takes, discarded: one the list leaves out, by
+         its card, and a stray, by its place in the list. */
+      'data-jdrop':(el,ev,ctx)=>{
+        if(!confirm('Discard this write-up? Its text is saved nowhere.')) return;
+        delete T.jdraft[el.dataset.jdrop]; delete T.jfrom[el.dataset.jdrop];
+        guardDrafts(); ctx.draw();
+      },
+      'data-jstray':(el,ev,ctx)=>{
+        if(!confirm('Discard this write-up? Its text is saved nowhere.')) return;
+        T.jstray.splice(Number(el.dataset.jstray),1);
+        guardDrafts(); ctx.draw();
+      },
       'data-jsave':(el,ev,ctx)=>{
         const anchor=el.dataset.jsave;
         /* Every field is one element with an id -- textarea or select -- so this
@@ -527,16 +633,17 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
         return once(JWRITE(anchor),ctx.draw,async()=>{
           const jnres=await postJournal(anchor,values,'Your text is still on screen.',ctx);
           if(!jnres) return;
-          wrote(anchor,jnres.entry);
           /* Only the text this save sent is saved: a field typed into while it was
              out keeps its draft, and the editor stays open on it. Closed otherwise,
              because the reader has finished the act. Reopening is one click and the
              badge above it now says what landed. */
-          const draft=T.jdraft[anchor]||{};
-          for(const name in values) if(draft[name]===values[name]) delete draft[name];
-          if(!Object.keys(draft).length){
-            delete T.jdraft[anchor];
-            if(T.jrnl===anchor) T.jrnl=null;
+          if(wrote(anchor,jnres.entry,jnres.shows)){
+            const draft=T.jdraft[anchor]||{};
+            for(const name in values) if(draft[name]===values[name]) delete draft[name];
+            if(!Object.keys(draft).length){
+              delete T.jdraft[anchor]; delete T.jfrom[anchor];
+              if(T.jrnl===anchor) T.jrnl=null;
+            }
           }
           guardDrafts();
           ctx.note(jnres.entry?'Written up.':'Entry deleted: every field was empty.','ok');
@@ -549,8 +656,8 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
         return once(JWRITE(anchor),ctx.draw,async()=>{
           const jnres=await postJournal(anchor,{exit_trigger:trigger},'',ctx);
           if(!jnres) return;
-          wrote(anchor,jnres.entry);
-          if(T.jdraft[anchor]) delete T.jdraft[anchor].exit_trigger;
+          if(wrote(anchor,jnres.entry,jnres.shows)&&T.jdraft[anchor])
+            delete T.jdraft[anchor].exit_trigger;
           guardDrafts();
           ctx.draw();
           await ctx.load();
@@ -559,7 +666,12 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
     },
     input:{...REPLAY_ACTIONS.input,
       '#tsearch':(el,ev,ctx)=>{T.tsearch=el.value; ctx.draw();},
-      'data-jdraft':el=>{(T.jdraft[el.dataset.subject]||={})[el.dataset.jdraft]=el.value; guardDrafts();},
+      'data-jdraft':el=>{
+        const a=el.dataset.subject;
+        if(!jdirty(a)) T.jfrom[a]=draftFrom(a);
+        (T.jdraft[a]||={})[el.dataset.jdraft]=el.value;
+        guardDrafts();
+      },
     },
     change:REPLAY_ACTIONS.change,
   }};

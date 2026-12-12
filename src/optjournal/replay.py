@@ -87,7 +87,7 @@ from optjournal.marketdata import (
     option_parts,
     window,
 )
-from optjournal.money import MoneyData, payload_of
+from optjournal.money import Money, MoneyData, payload_of
 from optjournal.stored import Fill, Snapshot, position_of
 from optjournal.strategies import Card, Event, Kind
 from optjournal.vol import TRADING_DAYS, realised_vol
@@ -123,6 +123,16 @@ class Basis:
     #: What a unit of it cost, or None where that is unknown, and then the replay
     #: models no P&L for its position (`modelled_marks`).
     price: float | None
+
+    @classmethod
+    def at_cost(cls, quantity: float, cost: Money | None, multiplier: float) -> Basis:
+        """`quantity` at what a unit of it cost, from what acquiring all of it cost
+        as IBKR signs a cost basis (a credit negative), and at no price where that
+        is unknown. That cost is the figure the Dashboard's open premium counts the
+        holding at (`history.Episode.premium`), so the chart and the Dashboard agree
+        on whether it is known."""
+        return cls(quantity, None if cost is None or cost.native is None
+                   else cost.native / (quantity * multiplier))
 
 
 @dataclass(frozen=True, slots=True)
@@ -930,7 +940,7 @@ def replay_bars(
     ``conids`` is `underlying_conids`, read once by the caller rather than once
     per card.
     """
-    conid = series_key((symbol or "").strip(), conids)
+    conid = series_key(symbol.strip(), conids)
     if not conid:
         return ReplaySeries(conid=None, bar_size=None)
     preferred = window(opened_at, closed_at, now)[0]
@@ -1095,15 +1105,15 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
                 entry = grouped.setdefault(i, {
                     "conid": conid,
                     "symbol": leg.symbol,
-                    "strike": float(leg.strike),
+                    "strike": leg.strike,
                     "right": leg.put_call or "",
                     "expiry": leg.expiry,
-                    "multiplier": float(leg.multiplier or 100.0),
+                    "multiplier": leg.multiplier or 100.0,
                     "fills": [],
                 })
                 stamp = epoch_et(share.first_fill_at)
                 if stamp is not None and share.avg_price is not None:
-                    entry["fills"].append((stamp, float(share.quantity), float(share.avg_price)))
+                    entry["fills"].append((stamp, float(share.quantity), share.avg_price))
     out: list[ReplayLeg] = []
     for i, entry in grouped.items():
         episode = card.episodes[i]
@@ -1114,8 +1124,7 @@ def _replay_legs(card: Card) -> list[ReplayLeg]:
             expiry=entry["expiry"], opened=epoch_et(episode.opened_at),
             closed=epoch_et(episode.closed_at) if episode.is_closed else None,
             sold=episode.sold,
-            basis=Basis(quantity, None if cost is None or cost.native is None
-                        else cost.native / (quantity * multiplier)) if quantity
+            basis=Basis.at_cost(quantity, cost, multiplier) if quantity
             else Basis(0.0, None) if episode.held_cost_unknown else None,
             multiplier=multiplier, fills=tuple(sorted(entry["fills"])),
             symbol=entry["symbol"],
@@ -1132,18 +1141,20 @@ def _snapshot_leg(snapshot: Snapshot) -> ReplayLeg:
 
     A `Basis` rather than a fill: a position reaching this path has no fills
     anywhere -- that is what makes it snapshot-only -- so it is held flat across
-    the window at the basis the snapshot states.
+    the window at the cost basis the snapshot states, the one its episode is
+    counted at (`history.Verdict.SNAPSHOT_ONLY`).
     """
+    multiplier = snapshot.multiplier or 100.0
     return ReplayLeg(
         conid=snapshot.conid,
-        strike=float(snapshot.strike or 0.0),
+        strike=snapshot.strike or 0.0,
         right=snapshot.put_call or "",
         expiry=snapshot.expiry or "",
         opened=None,
         closed=None,
         sold=snapshot.position < 0,
-        basis=Basis(float(snapshot.position), snapshot.cost_basis_price),
-        multiplier=float(snapshot.multiplier or 100.0),
+        basis=Basis.at_cost(float(snapshot.position), snapshot.cost_basis, multiplier),
+        multiplier=multiplier,
         symbol=snapshot.symbol,
     )
 

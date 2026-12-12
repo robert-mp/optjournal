@@ -29,7 +29,7 @@ import {$, S, STALE, api, jobDoes, once, pending} from './state.js';
  * `realised_vol` and `rv_rank` are REALISED, and every label here says so. This
  * journal computes no implied vol for a symbol it does not hold: that is solved
  * from an OPTION's own closes, and a watched name has none (see vol.py). The IV
- * rank is CBOE's, fetched with the quotes (iv.py). Its 30 (`iv.IVR_HIGH`) is the
+ * rank is CBOE's, fetched with the quotes (iv.py). Its cut (`iv.IVR_HIGH`) is the
  * reader's own screening line on implied vol, and no threshold here carries it
  * onto the realised rank, which would be a mislabel in a threshold rather than in
  * a value (`vol.RANK_BANDS_SOURCE`).
@@ -337,7 +337,7 @@ function wactive(){
 function wnorows(){
   const total=S.state.watchlist.length;
   const on=wactive();
-  return `Nothing matches: all ${plural(total,'watched symbol')} are hidden by `
+  return `Nothing matches: ${plural(total,'watched symbol')} hidden by `
     +`${on.join(' and ')||'the filter row'}`;
 }
 
@@ -383,9 +383,7 @@ function watchFilters(){
           aria-label="Watch the symbol you typed">+</button></form></div>
     <div class="wfgroups">
       <div><div class="flabel" title="${esc(
-        `The daily short arm, ${wr.bands}. ${wr.params}`)}">bxtrender ${
-        wr.bx_low===-wr.bx_high?`±${num(wr.bx_high,0)}`:`${num(wr.bx_low,0)}/+${num(wr.bx_high,0)}`
-        }</div>
+        `The daily short arm, ${wr.bands}. ${wr.params}`)}">bxtrender ${esc(wr.bx_edges)}</div>
         <div class="wtogs wbxtogs">${tog('wbx','low',W.wbx==='low',wicon('down'),
           `the daily short arm ${wbxLabel(wr,'low')}`,false,'wlow')}${
           tog('wbx','high',W.wbx==='high',wicon('up'),
@@ -657,7 +655,7 @@ function watchDetail(w){
   const bell=alertState(px.price,w.alert_above,w.alert_below);
   const opts=w.options.map(wo=>
     `<div class="mono wpos">${signedNum(wo.quantity,0).text} ${
-      wo.strike!=null?strike(wo.strike):''}${wo.put_call||''}${wo.expiry?
+      wo.strike!=null?strike(wo.strike):''}${esc(wo.put_call)}${wo.expiry?
       ` <span class="dim">${esc(dayLabel(wo.expiry,true))}</span>`:''}</div>`).join('');
   const mine=sec('yours',
     `${kv('earnings',w.earnings_date?`${esc(wearnMark(w))}${

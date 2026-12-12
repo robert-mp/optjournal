@@ -634,12 +634,11 @@ def _write(ctx):
         conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, ?)",
                      ("ZZZZ", "2026-12-01T00:00:00+00:00"))
         Path({started!r}).touch()
-        deadline = time.monotonic() + {sleep}
-        while not ({until}) and time.monotonic() < deadline:
+        while not ({until}):
             time.sleep(0.05)
     done = events.Refreshed(stored=1, error=None,
                             ahead=events.Ahead(stored=0, days=1, placing=events.MEASURED))
-    return jobs.Outcome(jobs.RunStatus.OK, jobs._refreshed(done, None), value=done)
+    return jobs.Outcome(jobs.RunStatus.OK, jobs._refreshed(done, None))
 
 clock.in_poll_window = lambda now: False
 jobs.JOBS = (
@@ -675,7 +674,11 @@ def test_a_restart_waits_for_a_run_the_page_started(tmp_path, monkeypatch, until
     page started is inside its write: the run ends at its next checkpoint, or
     is waited for when it has none, and only then does the server exit for the
     launcher, so the write lands, the run is recorded and the page gets its
-    reply."""
+    reply.
+
+    Ended at its checkpoint, the server exits before the write is released,
+    however long a busy runner takes: one whose stop did not reach the run
+    never exits, and the suite's hang bound fails it."""
     import contextlib
     import threading
 
@@ -685,8 +688,7 @@ def test_a_restart_waits_for_a_run_the_page_started(tmp_path, monkeypatch, until
     port = _free_port()
     proc = _python(_PAGE_RUN_SERVE.format(
         started=str(started), until=until.format(release=str(release)),
-        sleep=_SLOW_JOB_S, reply_s=reply_s, db=str(journal),
-        archive=str(journal.parent / "raw"), port=port))
+        reply_s=reply_s, db=str(journal), archive=str(journal.parent / "raw"), port=port))
     replies: list[tuple[int, dict]] = []
 
     def press_run() -> None:
@@ -700,12 +702,15 @@ def test_a_restart_waits_for_a_run_the_page_started(tmp_path, monkeypatch, until
         _wait_for(started, "the page's run never entered its write")
         status, reply = _post_restart(port)
         assert (status, reply["ok"]) == (202, True), reply
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=2)
+        if waits:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=2)
+        else:
+            proc.wait()
         serving = proc.poll() is None
         release.touch()
-        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
-        page.join(EXIT_BUDGET_S)
+        output = proc.communicate()[0]
+        page.join()
     finally:
         if proc.poll() is None:
             proc.kill()

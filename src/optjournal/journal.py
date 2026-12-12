@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TypedDict, cast
 
 from optjournal import clock
@@ -172,7 +172,7 @@ class Entry:
     updated_at: str
     #: The written fields, `FIELDS` keys to text. Absent keys were never written;
     #: a present key holding None was cleared.
-    values: dict[str, Any] = field(default_factory=dict)
+    values: dict[str, Any]
 
     def payload(self) -> EntryData:
         updated = clock.parse_stamp(self.updated_at)
@@ -344,7 +344,7 @@ def links(conn: sqlite3.Connection) -> list[tuple[str, str]]:
 
 def link_pair(a: str, b: str) -> tuple[str, str]:
     """A hand link's one spelling, lower key first (`fills.id_order`)."""
-    first, second = sorted((str(a), str(b)), key=id_order)
+    first, second = sorted((a, b), key=id_order)
     return first, second
 
 

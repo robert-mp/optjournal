@@ -77,18 +77,22 @@ export function scoped(query) {
         subset: cost.includes("0DTE") ? "0DTE" : null, is_subset: cost.includes("0DTE") } } };
 }
 
-/** Run what falls due in the next `ms`: each timer at its time, and the shell's
-    ticker (its one `setInterval`) every five seconds. */
+/** Run what falls due in the next `ms`: each timer at its time, and each interval
+    (the shell's ticker) at its own period, an interval first when both are due. */
 export async function advance(ms) {
   const end = clock.now + ms;
-  let tick = Math.floor(clock.now / 5000) * 5000 + 5000;
   for (;;) {
     for (let i = 0; i < 20; i++) await turn();
     const due = [...clock.timers].filter(([, t]) => t.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
-    const at = Math.min(due ? due[1].at : Infinity, tick);
-    if (at > end) { clock.now = end; for (let i = 0; i < 20; i++) await turn(); return; }
-    clock.now = at;
-    if (!due || tick <= due[1].at) { tick += 5000; clock.intervals.forEach((f) => f()); continue; }
+    const tick = clock.intervals.filter((iv) => iv.next <= end).sort((a, b) => a.next - b.next)[0];
+    if (!due && !tick) { clock.now = end; for (let i = 0; i < 20; i++) await turn(); return; }
+    if (tick && (!due || tick.next <= due[1].at)) {
+      clock.now = tick.next;
+      tick.next += tick.every;
+      tick.fn(...tick.args);
+      continue;
+    }
+    clock.now = due[1].at;
     clock.timers.delete(due[0]);
     due[1].fn(...due[1].args);
   }

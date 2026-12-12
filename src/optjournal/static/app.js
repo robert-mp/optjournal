@@ -34,8 +34,8 @@ const shell={update:null,previous:null,pulseAt:0,readAt:0,checkedAt:null,cooldow
      (`bannerPost`): one at a time, and every button that restarts is drawn from it
      (`restartButton`). */
   restart:null,
-  /* The collection status in force: the payload's, until a pulse answers a newer
-     one for the same data. */
+  /* The collection status in force: the newest payload's, which the banners drawn
+     with no payload in hand still read (`bareBanners`). */
   collection:{},
   /* What the newest payload says of the server's code, when it is not this page's
      release (`staleServerCheck`): the banner's words and whether it can restart. */
@@ -449,7 +449,9 @@ function bannerPost(path,body,failed,started){
 /* THE PAGE FOLLOWS THE SERVER. Collection runs by itself, so the data moves while
    the page sits open. Every minute while visible, and on coming back to the tab,
    the page asks `/api/pulse` (`state.pulse_state`). A moved `stamp` reloads
-   everything; a changed collection status alone redraws the dot and the banner.
+   everything, and so does a changed collection status: the status is derived from
+   the payload's scheduler block, which Settings draws and the banner sends the
+   reader to, so the two are read together. A status changes a few times a day.
 
    NOT A REFRESH BUTTON PER TAB: one payload feeds every tab, so each button would
    reload the same thing, and a button is something to remember to press. The
@@ -462,14 +464,13 @@ async function pulse(){
   /* A missed pulse is the next minute's to make up. */
   if(answer.ok===false||!S.state) return;
   setClock(answer.clock);
-  if(answer.stamp!==S.state.stamp){await keepPlace(load);return;}
-  shell.checkedAt=serverNow();
-  if(JSON.stringify(answer.collection)!==JSON.stringify(shell.collection)){
-    shell.collection=answer.collection;
-    await keepPlace(draw);
-  }else{
-    const fresh=$('#fresh'); if(fresh) fresh.textContent=freshNote();
+  if(answer.stamp!==S.state.stamp
+     ||JSON.stringify(answer.collection)!==JSON.stringify(shell.collection)){
+    await keepPlace(load);
+    return;
   }
+  shell.checkedAt=serverNow();
+  const fresh=$('#fresh'); if(fresh) fresh.textContent=freshNote();
 }
 
 /* ------------------------------------------------ one ticker

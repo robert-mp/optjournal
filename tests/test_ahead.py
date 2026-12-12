@@ -775,7 +775,7 @@ def test_the_market_tabs_default_view_is_the_rows_its_label_counts(tmp_path, clo
     text, _markup = _render(db, tmp_path, clock, "#tab=market")
 
     assert "Default (0)" in text
-    assert "No events match this filter. 2 of 2 stored events are hidden" in text
+    assert "No events match this filter. 2 of 2 stored events hidden by the filter" in text
     assert "German Prelim CPI" not in text
 
 

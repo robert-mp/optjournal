@@ -596,6 +596,10 @@ _SWAP_STATES = {
     "a half swap a restage was cut off over": (
         {".update-staging/src/x.py": "x", ".update-old-0.6.0/launcher/app.py": "old"},
         ("half", "0.6.0")),
+    "a half swap to a version with a part of two digits": (
+        {"pyproject.toml": '[project]\nname = "optjournal"\nversion = "0.9.0"\n',
+         ".update-staging/src/x.py": "x", ".update-old-0.10.0/launcher/app.py": "old"},
+        ("half", "0.10.0")),
     "old code a finished swap could not delete, beside an unpacking": (
         {"pyproject.toml": '[project]\nname = "optjournal"\nversion = "0.6.0"\n',
          ".update-staging/src/x.py": "x", ".update-old-0.6.0/launcher/app.py": "old"},

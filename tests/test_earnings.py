@@ -1,8 +1,7 @@
 """The earnings date parser, against replies captured from Nasdaq itself.
 
-Fixtures rather than a network call, the arrangement `test_bars` uses for
-`parse_chart`. The three shapes that matter were saved from the live endpoint on
-2026-09-29, and each is one branch of `parse_earnings`.
+Fixtures rather than a network call. The three shapes that matter were saved from
+the live endpoint on 2026-09-29, and each is one branch of `parse_earnings`.
 
 WHY THE THREE. A CONFIRMED date reads "is expected* to report earnings on
 10/01/2026 after market close". The company has announced it, and the sentence

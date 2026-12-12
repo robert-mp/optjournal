@@ -172,7 +172,7 @@ export function market(){
         The ${esc(jobDoes('calendar','fetches them'))}, or press <b>Refresh</b>
         above.</div>`
     : `<div class="empty">No events match this filter.
-        ${hidden} of ${plural(mk.total_events,'stored event')} are hidden. Widen a row
+        ${hidden} of ${plural(mk.total_events,'stored event')} hidden by the filter. Widen a row
         above, or press <b>All ${mk.total_events}</b>.</div>`;
 
   /* Held while the calendar's run is in flight, in its job row's words, and busy

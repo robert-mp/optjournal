@@ -201,12 +201,15 @@ def test_the_advice_under_a_report_names_the_journal_and_the_period_it_read(
         tmp_path, capsys):
     """Advice a reader runs as printed reads the journal the report read: the
     closes a watched symbol waits on are collected into that journal, and the
-    refunded charges are marked in that journal's report over the same period."""
+    refunded charges and withholdings are marked in that journal's report over the
+    same period."""
     db = tmp_path / "scratch.db"
     conn = connect_migrated(db)
     add_statement(conn)
     add_cash(conn, "f1", amount=-1.30, description="OPRA NP L1 FOR AUG 2026")
     add_cash(conn, "f2", amount=1.30, description="CANCEL[OPRA NP L1] FOR AUG 2026")
+    add_cash(conn, "w1", kind="Withholding Tax", symbol="KO", amount=-3.00)
+    add_cash(conn, "w2", kind="Withholding Tax", symbol="KO", amount=3.00)
     conn.commit()
     conn.close()
 
@@ -216,8 +219,10 @@ def test_the_advice_under_a_report_names_the_journal_and_the_period_it_read(
 
     assert main(["friction", "--month", "2026", "--db", str(db)]) == cli.EXIT_OK
     again = shlex.join(["optjournal", "friction", "--db", str(db), "--month", "2026"])
-    assert (f'  not listed: 1 charge refunded in full (marked "refunded" under `{again} '
-            f'--json`)') in capsys.readouterr().out.splitlines()
+    out = capsys.readouterr().out.splitlines()
+    for refunded in ("1 charge", "1 withholding"):
+        assert (f'  not listed: {refunded} refunded in full (marked "refunded" under '
+                f'`{again} --json`)') in out, out
 
 
 def test_advice_keeps_the_asset_scope_the_run_read_unless_it_sets_the_scope(tmp_path,
@@ -245,21 +250,38 @@ def test_advice_keeps_the_asset_scope_the_run_read_unless_it_sets_the_scope(tmp_
     assert f"No STK position history. Widen scope with `{widen}`." in capsys.readouterr().out
 
 
-def test_the_watchlists_own_advice_writes_to_the_journal_it_read(tmp_path, capsys,
-                                                                  monkeypatch):
+def test_the_watchlists_own_advice_writes_to_the_journal_it_read(tmp_path, capsys):
     """Each `optjournal watch` the watchlist advises names the journal it read, so
     run as printed it adds to that journal and not to the default one."""
-    monkeypatch.chdir(tmp_path)         # a `--db` short enough that no footnote wraps it
-    connect_migrated(tmp_path / "j.db").close()
-    watch = shlex.join(["optjournal", "watch", "--db", "j.db"])
+    db = str(tmp_path / "j.db")
+    watch = shlex.join(["optjournal", "watch", "--db", db])
 
-    assert main(["watch", "--db", "j.db"]) == cli.EXIT_OK
+    assert main(["watch", "--db", db]) == cli.EXIT_OK
     assert f"  (nothing watched -- `{watch} AAPL` adds a symbol)" in capsys.readouterr().out
-    assert main(["watch", "ZZZZ", "--db", "j.db"]) == cli.EXIT_OK
+    assert main(["watch", "ZZZZ", "--db", db]) == cli.EXIT_OK
     assert f"`{watch} NVDA --earnings 2026-08-27` records one" in " ".join(
         capsys.readouterr().out.split())
-    assert main(["watch", "--earnings", "2026-08-27", "--db", "j.db"]) == cli.EXIT_CONFIG
+    assert main(["watch", "--earnings", "2026-08-27", "--db", db]) == cli.EXIT_CONFIG
     assert f"`{watch} NVDA --earnings 2026-08-27`." in capsys.readouterr().err
+
+
+def test_the_command_a_watchlist_footnote_advises_is_printed_whole_to_be_pasted(
+        tmp_path, capsys):
+    """A footnote wraps at the report's width, but never inside a command it
+    advises, which the reader copies from the line it is printed on: a journal's
+    path longer than the line, or one with a space in it, stays on one line with
+    the rest of its command, however long that line is."""
+    db = tmp_path / "Application Support" / ("a-folder-name-longer-than-a-line-" * 2) / "j.db"
+    db.parent.mkdir(parents=True)
+
+    assert main(["watch", "ZZZZ", "--db", str(db)]) == cli.EXIT_OK
+    out = capsys.readouterr().out.splitlines()
+    advised = [match.group(1) for line in out
+               for match in re.finditer(r"`([^`]*--earnings[^`]*)`", line)]
+    assert len(advised) == 1, out
+    args = cli.build_parser().parse_args(shlex.split(advised[0])[1:])
+    assert (args.cmd, args.db, args.add, args.earnings) == (
+        "watch", db, ["NVDA"], "2026-08-27"), advised
 
 
 def test_a_history_of_a_journal_that_knows_no_base_names_none(tmp_path, capsys):
@@ -583,23 +605,29 @@ def test_a_journal_a_newer_optjournal_stamped_is_refused_in_one_line(tmp_path):
         f"the updated code serves it, or update this copy.")
 
 
-def test_a_command_writes_utf8_to_a_pipe_whatever_the_code_page(tmp_path):
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_command_writes_utf8_to_a_pipe_whatever_the_code_page(tmp_path, stream):
     """A pipe gets UTF-8, as every program reading one here expects. Windows would
     write its code page there, which `PYTHONIOENCODING` stands in for, and that has
-    no arrow for the Client Portal path the refusal names."""
-    script = (
-        "import sys\n"
-        "from optjournal import cli\n"
-        f"sys.exit(cli.main(['confirms', '--db', {str(tmp_path / 'j.db')!r},"
-        f" '--archive', {str(tmp_path / 'raw')!r}]))\n"
-    )
+    no arrow for the Client Portal path a refusal names: on stderr the missing
+    confirms query's, on stdout the ingest report's for a statement that states no
+    base currency."""
+    from test_statement import _without
+
+    db, raw = str(tmp_path / "j.db"), str(tmp_path / "raw")
+    no_base = _without(tmp_path, "AccountInformation", "EquitySummaryInBase")
+    argv, code = {
+        "stderr": (["confirms", "--db", db, "--archive", raw], cli.EXIT_CONFIG),
+        "stdout": (["ingest", "--db", db, str(no_base)], cli.EXIT_ERROR),
+    }[stream]
+    script = f"import sys\nfrom optjournal import cli\nsys.exit(cli.main({argv!r}))\n"
     env = {key: value for key, value in os.environ.items() if key != CONFIRM_QUERY_ID_ENV}
     run = subprocess.run([sys.executable, "-c", script], capture_output=True,
-                         encoding="utf-8", check=False, timeout=60,
+                         encoding="utf-8", errors="replace", check=False, timeout=60,
                          env={**env, "OPTJOURNAL_HOME": str(tmp_path),
                               "PYTHONIOENCODING": "cp1252"})
-    assert (run.returncode, ibkr.QUERY_PAGE in run.stderr) == (cli.EXIT_CONFIG, True), (
-        run.stderr)
+    assert (run.returncode, ibkr.QUERY_PAGE in getattr(run, stream)) == (code, True), (
+        run.stdout, run.stderr)
 
 
 @pytest.mark.parametrize(("journal", "said"), BEFORE_V0_2_0)
@@ -1040,6 +1068,18 @@ def test_setup_reads_the_token_once_and_its_collection_uses_it(tmp_path, monkeyp
     assert len(reads) == 1, reads
 
 
+def test_setup_run_again_inside_the_cooldown_says_so_and_succeeds(tmp_path, monkeypatch,
+                                                                  capsys, ibkr):
+    """A second `setup` soon after the first meets the cooldown its fetch set: the
+    sync fetches nothing and folds nothing, which is no failure of the setup."""
+    assert _verified_setup(tmp_path, monkeypatch, ibkr, []) == cli.EXIT_OK
+    capsys.readouterr()
+    assert _verified_setup(tmp_path, monkeypatch, ibkr, []) == cli.EXIT_OK
+    said = [line.strip() for line in capsys.readouterr().out.splitlines()
+            if line.strip().startswith("statement sync:")]
+    assert len(said) == 1 and "retry in" in said[0], said
+
+
 def _setup_against(release, monkeypatch, home) -> list[int]:
     """`_setup` on a thread, given 5s: its exit code, or none while it still
     waits on the keychain. Then `release` answers every keyring call it made."""
@@ -1169,18 +1209,27 @@ def test_setup_asks_both_questions_or_neither_by_whether_anyone_can_answer(
 # --- an unreadable file in the archive ----------------------------------------
 
 
+@pytest.mark.parametrize("damaged", [
+    pytest.param(lambda real: b"<html><body>Scheduled maintenance</body></html>",
+                 id="a web page"),
+    pytest.param(lambda real: real.replace(b"'utf-8'", b"'utf-9'", 1),
+                 id="an encoding no codec reads"),
+    pytest.param(lambda real: real.replace(b"'utf-8'", b"'shift_jis'", 1),
+                 id="a multi-byte encoding"),
+])
 def test_an_unreadable_archive_file_is_skipped_and_the_rest_still_ingest(
-    tmp_path, capsys,
+    tmp_path, capsys, damaged,
 ):
     """One bad file is named and skipped, every later statement lands, and the exit
     code still says something went wrong. It sorts FIRST here, so an ingest that
-    halted at it would store nothing at all.
+    halted at it would store nothing at all. A statement whose declaration names
+    an encoding the parser cannot load is as unreadable as any malformed XML.
     """
     archive = tmp_path / "raw"
     archive.mkdir()
-    (archive / "activity-20200101T000000Z.xml").write_bytes(
-        b"<html><body>Scheduled maintenance</body></html>")
-    (archive / DEMO_STATEMENT.name).write_bytes(DEMO_STATEMENT.read_bytes())
+    real = DEMO_STATEMENT.read_bytes()
+    (archive / "activity-20200101T000000Z.xml").write_bytes(damaged(real))
+    (archive / DEMO_STATEMENT.name).write_bytes(real)
     db = tmp_path / "cli.db"
 
     code = main(["ingest", "--archive", str(archive), "--db", str(db)])
@@ -1213,6 +1262,28 @@ def test_a_malformed_statement_is_one_line_not_a_traceback(tmp_path, capsys):
     assert "activity-bad.xml" in err
     assert len(err.splitlines()) == 1, err
     assert "request" not in err, "a local file is not a failed Flex request"
+
+
+@pytest.mark.parametrize("declared", [b"'utf-9'", b"'shift_jis'"])
+def test_a_statement_declaring_an_encoding_the_parser_cannot_load_is_named_not_raised(
+        tmp_path, capsys, declared):
+    """IBKR declares UTF-8. A file declaring an encoding no codec reads, or a
+    multi-byte one the parser does not, is as unreadable as any malformed XML:
+    `show` reads the newest statement past it, and shows it alone as one line
+    naming it."""
+    archive = tmp_path / "raw"
+    archive.mkdir()
+    real = DEMO_STATEMENT.read_bytes()
+    bad = archive / "activity-20990101T000000Z.xml"
+    bad.write_bytes(real.replace(b"'utf-8'", declared, 1))
+    (archive / DEMO_STATEMENT.name).write_bytes(real)
+
+    assert main(["show", "--archive", str(archive), "--json"]) == cli.EXIT_OK
+    assert json.loads(capsys.readouterr().out)["source_file"] == DEMO_STATEMENT.name
+    assert main(["show", str(bad)]) == cli.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert err.startswith(f"Unreadable statement: {bad.name} is not readable XML: "), err
+    assert len(err.splitlines()) == 1, err
 
 
 @pytest.mark.parametrize("locked, reason", [

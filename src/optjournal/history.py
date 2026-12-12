@@ -403,7 +403,7 @@ def _new_episode(row: Fill | Snapshot, verdict: Verdict) -> Episode:
         raise ValueError(f"an episode cannot start as {verdict}")
     nothing = Money(base=0.0, native=0.0, currency=row.currency)
     return Episode(
-        conid=str(row.conid or ""),
+        conid=row.conid or "",
         symbol=row.symbol,
         account_id=row.account_id,
         asset_category=row.asset_category,
