@@ -10811,6 +10811,8 @@ def test_the_earnings_refresh_holds_no_write_lock_while_it_asks_nasdaq(tmp_path,
     the first symbol and commit after the last, so every later fetch ran inside
     an open write transaction and a watchlist save meanwhile got 503. Probed
     from inside the fetch: another connection must be able to start a write."""
+    import threading  # noqa: PLC0415 - local to this test
+
     from optjournal import earnings  # noqa: PLC0415 - local to this test
 
     db = tmp_path / "j.db"
@@ -10820,16 +10822,21 @@ def test_the_earnings_refresh_holds_no_write_lock_while_it_asks_nasdaq(tmp_path,
                          " VALUES (?, '2026-01-01')", (symbol,))
         conn.commit()
     blocked: list[str] = []
+    # One probe at a time: the fetches run side by side, and a probe holding the
+    # write lock for its own check made a sibling's report "locked" with nothing
+    # else holding the journal. CI caught it as ['AAA'].
+    one_at_a_time = threading.Lock()
 
     def fetch(symbol, **_):
-        probe = sqlite3.connect(db, timeout=0)
-        try:
-            probe.execute("BEGIN IMMEDIATE")
-            probe.rollback()
-        except sqlite3.OperationalError:
-            blocked.append(symbol)
-        finally:
-            probe.close()
+        with one_at_a_time:
+            probe = sqlite3.connect(db, timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.rollback()
+            except sqlite3.OperationalError:
+                blocked.append(symbol)
+            finally:
+                probe.close()
         if symbol == "BBB":
             raise earnings.EarningsFetchError("BBB earnings: URLError")
         return earnings.Earnings(day="2026-10-28", confirmed=True, timing=None)
