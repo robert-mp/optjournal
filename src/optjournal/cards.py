@@ -55,7 +55,7 @@ def _campaigns_for(
     by_broker: set[OrderId] = set()
     for fill in taken:
         order = order_of(fill.account_id, fill.ib_order_id, fill.trade_id)
-        order_of_trade[str(fill.trade_id)] = order
+        order_of_trade[fill.trade_id] = order
         at = happened(fill.date_time, fill.trade_date)
         under = underlying(fill.underlying_symbol, fill.symbol)
         if order not in first_fill or at < first_fill[order][0]:

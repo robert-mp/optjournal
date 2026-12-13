@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import hashlib
+import itertools
 import sqlite3
 import threading
 import time
@@ -69,6 +70,93 @@ def test_a_new_journal_opened_by_several_threads_at_once_opens_for_each(tmp_path
         opener.join()
     first.close()
     assert failed == []
+
+
+def test_an_open_meeting_a_new_journal_being_made_reads_it_as_new_or_waits_never_broken(
+        tmp_path, monkeypatch):
+    """Two opens of one new journal at once are ordinary: the scheduler's loop
+    and its heartbeat open it together, and a command or the launcher may open
+    it beside the server. Each may look at it at any moment of the other making
+    it, and reads it as new, as made, or as being made, when it waits for the
+    migrate lock: never as broken, which would cost the heartbeat its first
+    beat or the loop its schedule.
+
+    Held at every point: the first open stops before each statement it runs
+    outside a transaction, in turn (inside one, another connection sees what it
+    saw at the transaction's start), while a second runs to its end, or to the
+    lock's wait when the first holds the lock. Two threads, each with its own
+    connection, are two processes to SQLite."""
+    real_connect, real_locked = db_module.connect, db_module.locked
+    here = threading.local()
+
+    def connect(path):
+        conn = real_connect(path)
+        if getattr(here, "pause", None) is not None:
+            conn.set_trace_callback(lambda _sql: conn.in_transaction or here.pause())
+        return conn
+
+    @contextlib.contextmanager
+    def locked(path, **kwargs):
+        getattr(here, "waiting", lambda: None)()
+        with real_locked(path, **kwargs):
+            here.holds = True
+            try:
+                yield
+            finally:
+                here.holds = False
+
+    monkeypatch.setattr(db_module, "connect", connect)
+    monkeypatch.setattr(db_module, "locked", locked)
+
+    def open_it(path, opened: dict) -> None:
+        """The version the open leaves the journal at, or what it raised."""
+        try:
+            with db_module.open_journal(path) as conn:
+                opened["at"] = conn.execute("SELECT MAX(version) FROM schema_version"
+                                            ).fetchone()[0]
+        except Exception as exc:
+            opened["at"] = repr(exc)
+
+    seen: dict[int, tuple[dict, dict]] = {}
+    met: set[bool] = set()
+    seconds: list[threading.Thread] = []
+    for stop_at in itertools.count():
+        path = tmp_path / str(stop_at) / "j.db"
+        first: dict = {}
+        second: dict = {}
+        statements = 0
+        reached = threading.Event()
+
+        def run_second(path=path, second=second, reached=reached) -> None:
+            here.waiting = reached.set
+            open_it(path, second)
+            reached.set()
+
+        def pause(stop_at=stop_at, reached=reached, run_second=run_second) -> None:
+            nonlocal statements
+            if statements == stop_at:
+                holds = getattr(here, "holds", False)
+                met.add(holds)
+                thread = threading.Thread(target=run_second)
+                thread.start()
+                seconds.append(thread)
+                if holds:
+                    reached.wait()          # the second waits for this one's lock
+                else:
+                    thread.join()
+            statements += 1
+
+        here.pause = pause
+        open_it(path, first)
+        here.pause = None
+        if statements <= stop_at:
+            break
+        seen[stop_at] = (first, second)
+    for thread in seconds:
+        thread.join()
+    broken = {at: (first["at"], second["at"]) for at, (first, second) in seen.items()
+              if (first["at"], second["at"]) != (SCHEMA_VERSION, SCHEMA_VERSION)}
+    assert (broken, met) == ({}, {False, True})
 
 
 def test_a_read_sees_one_commit_and_cannot_write(conn):

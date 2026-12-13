@@ -86,8 +86,13 @@ test("an empty week says whether it needs a fetch or a wider filter", () => {
   assert.equal(said([ev("EUR", "Low", "A"), ev("EUR", "Low", "B")], {
     countries: { All: 0, EUR: 2, USD: 0 }, impacts: { High: 0, Medium: 0, Low: 2 },
     default_events: 0 }),
-    "No events match this filter. 2 of 2 stored events are hidden. Widen a row above, "
-    + "or press All 2.");
+    "No events match this filter. 2 of 2 stored events hidden by the filter. Widen a row "
+    + "above, or press All 2.");
+  assert.equal(said([ev("EUR", "Low", "A")], {
+    countries: { All: 0, EUR: 1, USD: 0 }, impacts: { High: 0, Medium: 0, Low: 1 },
+    default_events: 0 }),
+    "No events match this filter. 1 of 1 stored event hidden by the filter. Widen a row "
+    + "above, or press All 1.");
 });
 
 test("every value the filter holds is a chip the reader can press off, so nothing chosen shows every row", () => {

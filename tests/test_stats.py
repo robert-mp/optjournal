@@ -599,20 +599,21 @@ def test_0dte_counts_the_half_of_a_reversal_its_position_holds(conn, tmp_path):
 
 
 def test_a_reversal_s_half_carries_its_share_of_the_taxes_as_of_the_commission(conn):
-    """The sale through zero above, taxed 2.00: the half 0DTE keeps is 1 of its 2
-    contracts, so it carries half the sale's taxes, as it carries half its
-    commission."""
+    """A sale through zero like the one above, of 3 against a long 1 and taxed
+    3.00: the half 0DTE keeps is 2 of its 3 contracts, so it carries two thirds of
+    the sale's taxes, as it carries two thirds of its commission."""
     _leg(conn, conid="1", order_id="10", at="2026-09-14 10:00:00", qty=1, proceeds=-200.0,
          pnl=None, expiry="2026-09-18")
-    _leg(conn, conid="1", order_id="11", at="2026-09-18 10:00:00", qty=-2, proceeds=1000.0,
+    _leg(conn, conid="1", order_id="11", at="2026-09-18 10:00:00", qty=-3, proceeds=1500.0,
          pnl=300.0, open_close="C;O", expiry="2026-09-18")
-    _leg(conn, conid="1", order_id="12", at="2026-09-18 15:00:00", qty=1, proceeds=-550.0,
-         pnl=-50.0, expiry="2026-09-18")
-    conn.execute("UPDATE trades SET taxes = -2.0 WHERE ib_order_id = '11'")
+    _leg(conn, conid="1", order_id="12", at="2026-09-18 15:00:00", qty=2, proceeds=-1100.0,
+         pnl=-100.0, expiry="2026-09-18")
+    conn.execute("UPDATE trades SET taxes = -3.0 WHERE ib_order_id = '11'")
     conn.commit()
 
     [options] = build_costs(conn, scope=costs_scope(["0DTE"], Books(conn).report)).by_category
-    assert (options.fills, options.commission.base, options.taxes.base) == (2, 1.5, 1.0)
+    assert (options.fills, options.commission.base, options.taxes.base) == (
+        2, pytest.approx(1 + 2 / 3), pytest.approx(2.0))
 
 
 def test_0dte_keeps_the_whole_of_a_reversal_both_of_whose_positions_it_holds(conn, tmp_path):
@@ -1236,6 +1237,22 @@ def test_open_premium_counts_a_snapshot_only_holding_and_says_one_of_unknown_cos
     _held_put(conn, "P1", -2, -230.0)
     _held_put(conn, "P2", -1, None)
     assert _open_premium(conn) == ({"base": 230.0, "native": 230.0, "ccy": "USD"}, 1)
+
+
+def test_open_premium_leaves_out_a_holding_from_before_the_archive_sized_at_no_cost(conn):
+    """Three puts sold before the archive, one bought back inside it, two still
+    held by a snapshot that states no cost. The walk sizes the three it held, but
+    what they were sold for is unknown, so they are left out and said, rather than
+    the buyback read as premium paid."""
+    from test_strategies import _fill
+
+    _fill(conn, "t1", "2", "2026-03-20 10:00:00", conid="P1", qty=1, open_close="C",
+          proceeds=-60.0, pnl=54.0, expiry="2026-06-19")
+    _held_put(conn, "P1", -2, None)
+    (episode,) = Books(conn)["OPT"].report.open
+    assert (episode.verdict.sized, episode.pre_archive_qty) == (True, -3), (
+        "precondition: the walk sizes what it held from before the archive")
+    assert _open_premium(conn) == ({"base": 0.0, "native": None, "ccy": None}, 1)
 
 
 def test_open_premium_leaves_out_a_holding_from_before_the_archive_nothing_sized(conn):

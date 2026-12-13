@@ -131,6 +131,9 @@ _LINK_REMEDY: dict[RefusalKind, str] = {
     "written": " Copy what you need into one and clear the other first. Nothing was linked.",
 }
 
+#: The loopback names a client may use for this server besides the bound
+#: address, in `Host` and in `Origin`.
+_HOST_NAMES = ("localhost",)
 
 
 def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
@@ -163,12 +166,8 @@ def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
     if origin is None:
         return True
     return origin.strip().lower() in {
-        f"http://{authority}" for authority in _authorities(host, port, "localhost")
+        f"http://{authority}" for authority in _authorities(host, port, *_HOST_NAMES)
     }
-
-
-#: The loopback names a client may put in `Host` besides the bound address.
-_HOST_NAMES = ("127.0.0.1", "localhost")
 
 
 def _authorities(host: str, port: int, *names: str) -> set[str]:
@@ -1434,9 +1433,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if _host_is_self(self.headers.get("Host"), host=host, port=port):
             return True
         self._json(*refuse("host", f"this journal answers only to its own address on "
-                                   f"port {port} (127.0.0.1 or localhost). A request "
-                                   f"naming another host is how a web page reads a local "
-                                   f"server, so it is refused."))
+                                   f"port {port} ({' or '.join((host, *_HOST_NAMES))}). A "
+                                   f"request naming another host is how a web page reads a "
+                                   f"local server, so it is refused."))
         return False
 
     def _body(self, limit: int) -> dict[str, Any] | Reply:

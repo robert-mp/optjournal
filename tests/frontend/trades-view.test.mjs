@@ -16,8 +16,11 @@ import { S } from "../../src/optjournal/static/state.js";
 import { T, review, trades, tradesView } from "../../src/optjournal/static/trades-view.js";
 import { contractChips, legRow } from "../../src/optjournal/static/components.js";
 
-/* The window the guard on unsaved text listens on, which shell-drafts.test.mjs tests. */
-Object.assign(globalThis, { addEventListener() {}, removeEventListener() {} });
+/* The window the guard on unsaved text listens on, as what it listens for now;
+   shell-drafts.test.mjs tests the guard through the page's own leaving. */
+const listening = new Set();
+Object.assign(globalThis, { addEventListener: (type) => listening.add(type),
+  removeEventListener: (type) => listening.delete(type) });
 
 const NOW = Date.parse("2026-10-15T15:00:00Z");
 /* The rules block as `watchlist.rules_data` sends it, which test_frontend holds
@@ -86,8 +89,9 @@ function draw() { draws++; doc = render(trades(), { actions: [tradesView.actions
 function show(lcs, { journal = {}, ...view } = {}) {
   Object.assign(S, { tab: "trades", type: null, ccy: null });
   Object.assign(T, { tshow: "all", tsearch: "", topen: new Set(), jrnl: null, lnk: null,
-    jdraft: {} });
+    jdraft: {}, jfrom: {}, jstray: [] });
   R.replay = null;
+  listening.clear();
   for (const [k, v] of Object.entries(view)) (k === "replay" ? R : k in T ? T : S)[k] = v;
   Object.assign(S, {
     state: {
@@ -405,6 +409,16 @@ test("a closed card asks why it came off in one tap, and a second tap on the cho
   assert.equal(loads, 2);
 });
 
+test("a tap takes the place of the trigger drafted in the open editor, so Save sends the tapped one", async () => {
+  show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7" });
+  type("#j-exit_trigger", "time");
+  type("#j-lessons", "kept");
+  await one('[data-jtrig=target][data-anchor="7"]').fire("click");
+  assert.deepEqual([T.jdraft[7], one("#j-exit_trigger").value], [{ lessons: "kept" }, "target"]);
+  await one("[data-jsave]").fire("click");
+  assert.deepEqual([posted[1].body.exit_trigger, posted[1].body.lessons], ["target", "kept"]);
+});
+
 test("a closed card's badge counts the words its entry says it holds, an open card's every field it fills", () => {
   const both = { exit_trigger: "time", lessons: "sized right", plan_target: "half",
                  filled: 3, written: 2 };
@@ -462,9 +476,10 @@ test("every field is one element with an id, naming its decision, with the paylo
 
 test("a save posts every field by its id; a failure keeps the editor, the draft and the text", async () => {
   const press = async (answer) => {
-    show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7", jdraft: { 7: { lessons: "kept" } } });
+    show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7" });
     const ids = $$(".jform [data-subject]").map((el) => el.id);
     for (const id of ids) one(`#${id}`).value = id === "j-lessons" ? "kept" : "";
+    one("#j-lessons").fire("input");
     globalThis.fetch = async (path, opts) => { posted.push(JSON.parse(opts.body)); return answer(); };
     posted = []; loads = 0; notes = [];
     await one("[data-jsave]").fire("click");
@@ -485,14 +500,24 @@ test("a save posts every field by its id; a failure keeps the editor, the draft 
   assert.deepEqual(Object.keys(values).sort(), done.ids.map((id) => id.slice(2)).sort());
 });
 
-/* The server holding its reply until `release()`: what a write looks like while it is out. */
-function hold() {
+test("a save with nothing typed closes its editor, as one that leaves nothing typed does", async () => {
+  show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7",
+    journal: { entries: { 7: entry("7", { lessons: "as stored" }) } } });
+  await one("[data-jsave]").fire("click");
+  assert.deepEqual([posted.map(({ body }) => body.lessons), T.jrnl, notes],
+    [["as stored"], null, [["ok", "Written up."]]]);
+});
+
+/* The server holding its reply until `release()`: what a write looks like while it is
+   out. It answers with the entry as stored, or with `refusal` where one is given. */
+function hold(refusal = null) {
   let release;
   const gate = new Promise((done) => { release = done; });
   globalThis.fetch = async (path, opts) => {
     const body = JSON.parse(opts.body);
     posted.push(body);
     await gate;
+    if (refusal) return { ok: true, json: async () => refusal };
     const { anchor, shows, ...values } = body;
     return { ok: true, json: async () => ({ ok: true, entry: { ...entry(anchor), ...values } }) };
   };
@@ -516,6 +541,375 @@ test("a save clears only the text it sent, so what is typed while it is out stay
   assert.equal(T.jrnl, "7", "the editor stays open on the text that is not saved");
   assert.equal(one("#j-lessons").textContent, "first thought, and a second sentence typed while it saves");
   assert.equal(one("#j-plan_target").textContent, "half the credit", "drawn from what the server stored");
+});
+
+/* The payload in hand, as a reload brings it with `journal`, `lifecycles` and any
+   other key changed, healed and drawn as the shell's draw does. */
+const reloaded = ({ entries = S.state.journal.entries, lifecycles = S.state.lifecycles,
+  ...changed } = {}) => {
+  S.state = { ...S.state, ...changed, lifecycles, journal: { ...S.state.journal, entries } };
+  tradesView.url.heal();
+  draw();
+};
+const strays = () => $$(".note").filter((n) => n.querySelector("[data-jstray],[data-jdrop]"))
+  .map(text);
+
+test("a save whose reload lands before its reply keeps as a draft only what it did not send", async () => {
+  show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7" });
+  type("#j-lessons", "first thought");
+  const release = hold();
+  const saving = one("[data-jsave]").fire("click");
+  await settled();
+  reloaded({ entries: { 7: entry("7", { lessons: "first thought" }) } });
+  type("#j-close_note", "typed after the reload");
+  release();
+  await saving;
+  assert.deepEqual(T.jdraft[7], { close_note: "typed after the reload" },
+    "typed on over the row the save made, so the save settles what it sent");
+  reloaded({ entries: { 7: entry("7", { lessons: "rewritten in another window" }) } });
+  assert.equal(one("#j-lessons").textContent, "rewritten in another window");
+});
+
+test("a draft whose card shows another row since it began is listed with its text and saved nowhere until discarded", async () => {
+  show([lc("30", "closed")], { topen: new Set(["30"]), jrnl: "30" });
+  type("#j-lessons", "mine");
+  reloaded({ entries: { 30: entry("t:y1", { lessons: "theirs" }) } });
+  assert.equal(one("#j-lessons").textContent, "theirs", "the draft is drawn over another row");
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: mine Discard"]);
+  globalThis.confirm = () => false;
+  await one("[data-jstray]").fire("click");
+  assert.equal(strays().length, 1, "discarded without asking");
+  globalThis.confirm = () => true;
+  await one("[data-jstray]").fire("click");
+  assert.deepEqual([strays(), T.jstray, T.jdraft, listening.has("beforeunload")],
+    [[], [], {}, false], "nothing is left to lose, so leaving stops asking");
+});
+
+test("a draft whose card the list leaves out is listed, and is back in its editor with the card", async () => {
+  const both = [lc("7", "closed"), lc("8", "closed", { underlying: "META" })];
+  show(both, { topen: new Set(["7"]), jrnl: "7" });
+  type("#j-lessons", "kept");
+  reloaded({ lifecycles: [both[1]] });
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: kept Discard"]);
+  reloaded({ lifecycles: both });
+  assert.deepEqual([strays(), one("#j-lessons").textContent], [[], "kept"]);
+  reloaded({ lifecycles: [both[1]] });
+  await one('[data-jdrop="7"]').fire("click");
+  assert.deepEqual([strays(), T.jdraft, listening.has("beforeunload")], [[], {}, false],
+    "nothing is left to lose, so leaving stops asking");
+});
+
+/* Text typed on card `anchor`'s editor, opened for it. */
+const typeOn = (anchor, value, field = "#j-lessons") => {
+  T.topen.add(anchor); T.jrnl = anchor; draw(); type(field, value);
+};
+/* Each listed draft by the underlying of the card it was typed on. */
+const listedBy = () => strays().map((s) => s.split(" ")[0]);
+
+test("drafts on two cards that trade rows are both kept, the one whose new card holds a draft listed", () => {
+  const x = entry("t:x1", { lessons: "x stored" }), w = entry("t:w1", { lessons: "w stored" });
+  show([lc("30", "closed"), lc("40", "closed", { underlying: "META" })],
+    { journal: { entries: { 30: x, 40: w } } });
+  typeOn("30", "typed over x");
+  typeOn("40", "typed over w");
+  reloaded({ entries: { 30: w, 40: x } });
+  const kept = [...Object.values(T.jdraft), ...T.jstray.map((st) => st.draft)];
+  assert.deepEqual(kept.map((d) => d.lessons).sort(), ["typed over w", "typed over x"],
+    "neither text is lost");
+  assert.deepEqual([T.jdraft, T.jfrom[30]?.key, T.jrnl, one("#j-lessons").textContent],
+    [{ 30: { lessons: "typed over w" } }, w.key, "30", "typed over w"],
+    "40's draft goes with w's row to 30, and its editor with it");
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: typed over x Discard"],
+    "30's, typed over x, is listed: x's card, 40, held a draft of its own when it was placed");
+});
+
+test("a listed draft prints what was typed, the card it was typed on and the trade type it was typed under, as text", () => {
+  const typed = '<img src=x onerror="alert(1)"><i>half</i> & "q"';
+  const cards = [lc("30", "closed", { underlying: "<i>GOOG</i>", label: "<em>Short</em> put" }),
+    lc("40", "closed", { underlying: "META" })];
+  show(cards);
+  Object.assign(S.state, { trade_type: "all", trade_type_label: "<u>All</u> trades" });
+  typeOn("30", typed);
+  typeOn("40", "left out");
+  reloaded({ entries: { 30: entry("t:y1", { lessons: "theirs" }) }, lifecycles: [cards[0]],
+    trade_type: "equities", trade_type_label: "Equities" });
+  const notes = $$(".note").filter((n) => n.querySelector("[data-jstray],[data-jdrop]"));
+  assert.deepEqual(notes.map((n) => ["img", "i", "em", "u"].map((tag) => n.querySelectorAll(tag).length)),
+    [[0, 0, 0, 0], [0, 0, 0, 0]]);
+  assert.deepEqual(notes.map(text), [
+    `<i>GOOG</i> <em>Short</em> put · opened 24 Sep Key lessons: ${typed} Discard`,
+    "META Short put · opened 24 Sep Key lessons: left out Typed under <u>All</u> trades: choose "
+    + "it again to bring back its card, with this text in its editor. Discard"]);
+});
+
+test("Discard asks, then drops only the draft it is pressed on", async () => {
+  const cards = [lc("30", "closed"), lc("40", "closed", { underlying: "META" }),
+    lc("50", "closed", { underlying: "TSLA" }), lc("60", "closed", { underlying: "AMD" })];
+  show(cards);
+  typeOn("30", "first");
+  typeOn("40", "second");
+  typeOn("60", "left out");
+  typeOn("50", "in its editor");
+  reloaded({ lifecycles: cards.slice(0, 3), entries: { 30: entry("t:y1", { lessons: "theirs" }),
+    40: entry("t:y2", { lessons: "theirs too" }) } });
+  assert.deepEqual(listedBy(), ["GOOG", "META", "AMD"]);
+  let asked = 0;
+  globalThis.confirm = () => (asked++, false);
+  await $$("[data-jstray]")[1].fire("click");
+  await one('[data-jdrop="60"]').fire("click");
+  assert.deepEqual([asked, listedBy()], [2, ["GOOG", "META", "AMD"]], "told no, both stay");
+  globalThis.confirm = () => true;
+  await $$("[data-jstray]")[1].fire("click");
+  assert.deepEqual(listedBy(), ["GOOG", "AMD"]);
+  await one('[data-jdrop="60"]').fire("click");
+  assert.deepEqual(listedBy(), ["GOOG"]);
+  assert.deepEqual(T.jdraft, { 50: { lessons: "in its editor" } }, "the draft in an editor stays");
+});
+
+test("a trade type with no position still lists the drafts it leaves out", () => {
+  show([lc("30", "closed")]);
+  typeOn("30", "left out");
+  S.state.trade_type_label = "Equities";
+  reloaded({ lifecycles: [] });
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: left out Discard"]);
+  assert.equal(text(one(".card .empty")), "No positions in Equities");
+});
+
+test("a draft that emptied a field, on a card that shows another row since, is dropped and leaving stops asking", () => {
+  show([lc("30", "closed")], { journal: { entries: { 30: entry("t:x1", { lessons: "x" }) } } });
+  typeOn("30", "");
+  assert.ok(listening.has("beforeunload"), "emptying a stored field is text the server does not hold");
+  reloaded({ entries: { 30: entry("t:y1", { lessons: "theirs" }) } });
+  assert.deepEqual([strays(), T.jstray, T.jdraft, listening.has("beforeunload")], [[], [], {}, false]);
+});
+
+test("the drafts not saved say how to keep one, and one the trade type leaves out names the type it was typed under", () => {
+  const both = [lc("30", "closed"), lc("40", "closed", { underlying: "META" })];
+  show(both);
+  Object.assign(S.state, { trade_type: "all", trade_type_label: "All trades" });
+  typeOn("30", "typed over nothing");
+  typeOn("40", "left out");
+  reloaded({ entries: { 30: entry("t:y1", { lessons: "theirs" }) }, lifecycles: [both[0]] });
+  assert.equal(text(one(".card .sub")), "2 drafts, kept as typed. To keep a draft, copy its "
+    + "text into a card's write-up and save it there.");
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: typed over nothing Discard",
+    "META Short put · opened 24 Sep Key lessons: left out Discard"],
+    "a card a statement since leaves out is not one a trade type brings back");
+  reloaded({ lifecycles: [], trade_type: "equities", trade_type_label: "Equities" });
+  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: typed over nothing Discard",
+    "META Short put · opened 24 Sep Key lessons: left out Typed under All trades: choose it "
+    + "again to bring back its card, with this text in its editor. Discard"]);
+});
+
+test("a draft typed back to what its card holds is not listed when the list leaves the card out", () => {
+  show([lc("30", "closed"), lc("40", "closed", { underlying: "META" })],
+    { journal: { entries: { 30: entry("t:x1", { lessons: "x" }) } } });
+  typeOn("30", "y");
+  typeOn("30", "x");
+  reloaded({ lifecycles: [lc("40", "closed", { underlying: "META" })] });
+  assert.deepEqual(strays(), []);
+});
+
+test("a listed draft typed over a row stays listed while its card's editor is open on no row", () => {
+  show([lc("40", "closed", { underlying: "META" })],
+    { journal: { entries: { 40: entry("t:y1", { lessons: "Y lesson" }) } } });
+  typeOn("40", "typed over Y");
+  reloaded({ entries: {} });
+  assert.deepEqual([strays(), T.jrnl, one("#j-lessons").textContent, T.jdraft],
+    [["META Short put · opened 24 Sep Key lessons: typed over Y Discard"], "40", "", {}],
+    "a row deleted since is not the one a Save there would write");
+});
+
+test("a listed draft typed over no row does not take its card's editor from a draft typed there since", async () => {
+  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
+  const Y = entry("t:y1", { lessons: "Y lesson" });
+  show([z, y], { journal: { entries: { 100: Y } } });
+  typeOn("30", "typed over nothing");
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  type("#j-lessons", "typed over Y");
+  const release = hold();
+  const saving = one("[data-jsave]").fire("click");
+  await settled();
+  reloaded({ lifecycles: [z, y], entries: { 100: Y } });
+  const kept = [...Object.values(T.jdraft), ...T.jstray.map((st) => st.draft)];
+  assert.deepEqual(kept.map((d) => d.lessons).sort(), ["typed over Y", "typed over nothing"],
+    "the save is out on 30 and its draft stays there, so the listed one waits");
+  release();
+  await saving;
+});
+
+test("a draft typed over no row never moves to a card a save since left with no row", async () => {
+  const x = entry("t:x1", { lessons: "x" });
+  show([lc("30", "closed"), lc("40", "closed", { underlying: "META" })],
+    { journal: { entries: { 40: x } } });
+  typeOn("30", "typed on 30");
+  let drop;
+  globalThis.fetch = async (path, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.anchor === "30") { await new Promise((done) => { drop = done; }); throw new Error("dropped"); }
+    return { ok: true, json: async () => ({ ok: true, entry: null }) };
+  };
+  const saving = one('[data-jsave="30"]').fire("click");
+  await settled();
+  /* The server stored 30's save, and a reload shows it before the reply is lost. */
+  reloaded({ entries: { 30: entry("t:z1", { lessons: "typed on 30" }), 40: x } });
+  typeOn("40", "");
+  await one('[data-jsave="40"]').fire("click");
+  /* 30's reply is lost while 40's reload is still out: drawn over the payload 40's
+     save was written over. */
+  drop();
+  await saving;
+  tradesView.url.heal();
+  draw();
+  assert.deepEqual([T.jdraft, strays()],
+    [{}, ["GOOG Short put · opened 24 Sep Key lessons: typed on 30 Discard"]],
+    "40, emptied by its own save, was never what it was typed over; a save whose reply "
+    + "was lost cannot be told from another write-up saying the same, so it is listed");
+});
+
+test("a draft saying what the write-up a link then shows says is listed, and back in its editor once unlinked", () => {
+  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
+  for (const [field, typed] of [["followed_target", "yes"], ["lessons", "Y lesson"]]) {
+    const Y = entry("t:y1", { [field]: typed });
+    show([z, y], { journal: { entries: { 100: Y } } });
+    typeOn("30", typed, `#j-${field}`);
+    reloaded({ lifecycles: [z], entries: { 30: Y } });
+    assert.deepEqual([listedBy(), listening.has("beforeunload")], [["GOOG"], true],
+      `${field}: Y's copy of it is not the reader's, so it is kept`);
+    reloaded({ lifecycles: [z, y], entries: { 100: Y } });
+    assert.deepEqual([strays(), T.jdraft, T.jrnl], [[], { 30: { [field]: typed } }, "30"], field);
+  }
+});
+
+test("a draft back in its editor is placed again by the next reload, as any draft is", () => {
+  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
+  const Y = entry("t:y1", { lessons: "Y lesson" });
+  show([z, y], { journal: { entries: { 100: Y } } });
+  typeOn("30", "typed over nothing");
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  reloaded({ lifecycles: [z, y], entries: { 100: Y } });
+  reloaded({ lifecycles: [z, y], entries: { 100: entry("t:y1", { lessons: "Y rewritten" }) } });
+  assert.deepEqual([T.jdraft, strays(), one("#j-lessons").textContent],
+    [{ 30: { lessons: "typed over nothing" } }, [], "typed over nothing"]);
+});
+
+/* Z (30) with no write-up and Y (100) with one, a lesson typed on Z, and its Save
+   out until the server refuses it, as it refuses a write a link has made stale.
+   Answers the release and the press. */
+const savingOverALink = () => {
+  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
+  const Y = entry("t:y1", { lessons: "Y lesson" });
+  show([z, y], { journal: { entries: { 100: Y } } });
+  typeOn("30", "typed over nothing");
+  const release = hold({ ok: false, kind: "stale", message: "That card shows another write-up now." });
+  const saving = one("[data-jsave]").fire("click");
+  return { z, Y, release, saving };
+};
+
+test("text typed while a save is out, after a link shows its card another write-up, is not typed over that one", async () => {
+  const { z, Y, release, saving } = savingOverALink();
+  await settled();
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  type("#j-close_note", "typed while it saves");
+  release();
+  await saving;
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  assert.deepEqual([T.jdraft, strays()], [{}, ["GOOG Short put · opened 24 Sep Key lessons: typed over "
+    + "nothingClosing notes: typed while it saves Discard"]],
+    "the draft began over no row, and a Save on the joined card would write it over Y's");
+});
+
+test("a draft typed back to what its card shows while a save is out begins again over that row", async () => {
+  const { z, Y, release, saving } = savingOverALink();
+  await settled();
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  type("#j-lessons", "Y lesson");
+  type("#j-close_note", "typed over Y");
+  release();
+  await saving;
+  reloaded({ lifecycles: [z], entries: { 30: Y } });
+  assert.deepEqual([T.jdraft, T.jfrom[30]?.key, strays()],
+    [{ 30: { lessons: "Y lesson", close_note: "typed over Y" } }, Y.key, []]);
+});
+
+test("a write out on another card does not keep a draft on its card through a reload", async () => {
+  show([lc("30", "closed"), lc("40", "closed", { underlying: "META" })]);
+  typeOn("40", "on 40");
+  const release = hold();
+  const saving = one('[data-jsave="40"]').fire("click");
+  await settled();
+  typeOn("30", "typed over nothing");
+  reloaded({ entries: { 30: entry("t:y1", { lessons: "theirs" }) } });
+  assert.deepEqual([strays(), one("#j-lessons").textContent],
+    [["GOOG Short put · opened 24 Sep Key lessons: typed over nothing Discard"], "theirs"]);
+  release();
+  await saving;
+});
+
+/* The server's reply held until `release()`, then answered by `answer` as the
+   default server would, at the moment it is released. */
+const holdThen = (answer = globalThis.fetch) => {
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  globalThis.fetch = async (...asked) => { await gate; return answer(...asked); };
+  return () => release();
+};
+
+test("a save that empties every field keeps what is typed while it is out, typed over no row", async () => {
+  show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7",
+    journal: { entries: { 7: entry("t:x1", { lessons: "stored" }) } } });
+  type("#j-lessons", "");
+  const release = holdThen();
+  const saving = one("[data-jsave]").fire("click");
+  await settled();
+  type("#j-close_note", "typed while it deletes");
+  release();
+  await saving;
+  reloaded({ entries: {} });
+  assert.deepEqual([T.jdraft, strays(), T.jrnl], [{ 7: { close_note: "typed while it deletes" } }, [], "7"],
+    "the save left the card no row, which is what the note is typed over, and Save there writes it");
+});
+
+test("a draft a reload moves onto a card while its save is out keeps all it holds, its editor closed or not", async () => {
+  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
+  const Y = entry("t:y1", { entry_note: "Y note", lessons: "Y lesson" });
+  const typed = { lessons: "typed on Y", entry_note: "" };
+  for (const closed of [false, true]) {
+    show([z, y], { journal: { entries: { 100: Y } } });
+    typeOn("100", "typed on Y");
+    type("#j-entry_note", "");
+    T.topen.add("30"); T.jrnl = "30"; draw();
+    const release = holdThen();
+    const saving = one('[data-jsave="30"]').fire("click");
+    await settled();
+    if (closed) await one('[data-jopen="30"]').fire("click");
+    reloaded({ lifecycles: [z], entries: { 30: Y } });
+    release();
+    await saving;
+    assert.deepEqual(T.jdraft, { 30: typed }, `editor closed: ${closed}`);
+    reloaded({ lifecycles: [z, y], entries: { 100: Y } });
+    assert.deepEqual(T.jdraft, { 100: typed }, `editor closed: ${closed}`);
+  }
+});
+
+test("a listed draft back in its editor while a tap is out keeps all it holds", async () => {
+  const x = entry("t:x1", { lessons: "theirs" });
+  const typed = { lessons: "typed over nothing", exit_trigger: "time" };
+  show([lc("7", "closed")], { topen: new Set(["7"]), jrnl: "7" });
+  type("#j-lessons", typed.lessons);
+  type("#j-exit_trigger", typed.exit_trigger);
+  reloaded({ entries: { 7: x } });
+  const release = holdThen(async () => ({ ok: true, json: async () => ({ ok: true,
+    entry: { ...x, exit_trigger: "target" } }) }));
+  const tapping = one('[data-jtrig=target][data-anchor="7"]').fire("click");
+  await settled();
+  reloaded({ entries: {} });
+  assert.deepEqual([strays(), T.jdraft], [[], { 7: typed }], "back in its editor: 7 shows no row again");
+  release();
+  await tapping;
+  reloaded({ entries: {} });
+  assert.deepEqual([strays(), T.jdraft, T.jfrom[7]?.key], [[], { 7: typed }, null],
+    "typed over no row before the tap was sent, not over the row the tap wrote");
 });
 
 test("a redraw while a save is out draws Save disabled, and a second press sends nothing", async () => {

@@ -157,7 +157,7 @@ class Event:
 
     @property
     def first_fill_at(self) -> str:
-        return min(str(order.first_fill_at or "") for order in self.orders)
+        return min(order.first_fill_at or "" for order in self.orders)
 
     @property
     def money(self) -> FillMoney:
@@ -463,7 +463,7 @@ def position_groups(
             is_decided=decided,
             opened_at=None if (first := campaigns.first_opened(eps)) is None
             else first.opened_at,
-            closed_at=max((str(e.closed_at) for e in eps if e.closed_at),
+            closed_at=max((e.closed_at for e in eps if e.closed_at),
                           default=None) if decided else None,
             unrealized=(uz := None if decided else _unrealized(held, marks)),
             marked_on=None if uz is None else min(marks[p].report_date for p in held),
@@ -479,7 +479,7 @@ def fill_shapes(cards: Sequence[Card]) -> dict[str, str]:
     two cards, and its P&L is the closing half's, so it takes the shape of the
     card it closed.
     """
-    return {str(trade_id): card.opening.shape for card in cards
+    return {trade_id: card.opening.shape for card in cards
             for episode in card.campaign.episodes
             for trade_id, part in episode.fill_parts.items() if ibkr.closes(part.open_close)}
 

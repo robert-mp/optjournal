@@ -416,12 +416,12 @@ def _card(legs: list[OrderLeg], *, closed: str | None = None, kinds: list | None
 
 
 def _snapshot(conid: str, position: float = -1.0) -> Snapshot:
-    """A put on AAA the newest statement lists in U1."""
+    """A put on AAA the newest statement lists in U1, at no stated cost."""
     return Snapshot(
         broker="ibkr", account_id="U1", report_date="2026-10-20", conid=conid,
         symbol=f"AAA {conid}", asset_category="OPT", underlying_symbol="AAA", put_call="P",
         strike=100.0, expiry="2026-12-18", multiplier=100, position=position, mark_price=None,
-        value=None, cost_basis=None, cost_basis_price=1.0, unrealized=None, side=None,
+        value=None, cost_basis=None, cost_basis_price=None, unrealized=None, side=None,
         open_date_time=None, currency="USD", fx_rate_to_base=1.0)
 
 
@@ -530,7 +530,8 @@ def test_a_snapshot_only_position_is_modelled_on_the_side_its_sign_says(conn, po
     conn.execute(
         "INSERT INTO securities (conid, symbol, underlying_conid, underlying_symbol, raw,"
         " updated_at) VALUES ('C1', 'AAA C1', 'U1', 'AAA', '{}', 'now')")
-    snapshot = replace(_snapshot("C1", position), cost_basis_price=3.0)
+    snapshot = replace(_snapshot("C1", position), cost_basis_price=3.0,
+                       cost_basis=Money(position * 300.0, position * 300.0, "USD"))
     charts, _ = _replays(conn, [], book=[snapshot])
     assert charts["pos:U1|C1"]["marks"][-1][1] == pytest.approx(pnl, abs=0.01)
 
@@ -1331,8 +1332,7 @@ def test_a_holding_whose_cost_is_unknown_is_modelled_with_no_pnl(conn, path):
         add_snapshot(conn, "P1", position=-3, symbol="SPX P1", date="2026-10-30")
         _card, chart = _drawn(conn)
     else:
-        held = replace(_snapshot("P1", -2.0), underlying_symbol="SPX", strike=5900.0,
-                       cost_basis_price=None)
+        held = replace(_snapshot("P1", -2.0), underlying_symbol="SPX", strike=5900.0)
         chart = replays(conn, [], [held], holdings=[], claims={}, now=_NOW)[0]["pos:U1|P1"]
     assert chart["marks"], "premise: the puts are modelled"
     assert [(row[1], row[2] is not None) for row in chart["marks"]] == [
@@ -1365,6 +1365,44 @@ def test_a_holding_nothing_sized_is_charted_at_the_unknown_cost_the_dashboard_co
     _card, chart = _drawn(conn)
     assert chart["marks"], "premise: the puts are modelled"
     assert (chart["cost_unknown"], {row[1] for row in chart["marks"]}) == (True, {None})
+
+
+@pytest.mark.parametrize(("money", "price", "premium"), [
+    pytest.param(-1000.0, None, 1000.0, id="its cost basis alone"),
+    pytest.param(None, 5.0, None, id="its cost price alone"),
+])
+def test_a_holding_on_the_book_alone_is_charted_at_the_cost_the_dashboard_counts(
+        conn, money, price, premium):
+    """Two puts held from before the archive with no fill on record, on a statement
+    row that carries one of IBKR's two cost figures and not the other. The
+    Dashboard's open premium counts the holding at its cost basis, so the chart
+    reads that figure too: sold for 1000 and marked at 6.00, the short is 200 down.
+    Read off the price, the chart would model a P&L the Dashboard counts as
+    unknown, or none for a cost the Dashboard counts."""
+    from optjournal.cards import Books
+    from optjournal.scope import EVERYTHING
+    from optjournal.stats import open_book
+    from optjournal.stored import option_book
+
+    conn.execute(
+        "INSERT INTO position_snapshots (report_date, conid, account_id, symbol,"
+        " asset_category, underlying_symbol, put_call, strike, expiry, multiplier,"
+        " position, cost_basis_money, cost_basis_price, currency, fx_rate_to_base,"
+        " raw, source_file, ingested_at)"
+        " VALUES ('2026-10-08', 'P1', 'U1', 'SPX P1', 'OPT', 'SPX', 'P', 5900.0,"
+        " '2026-12-18', 100, -2, ?, ?, 'USD', 1.0, '{}', 't.xml', 'now')",
+        (money, price))
+    _sessions(conn)
+
+    counted = open_book(Books(conn)["OPT"], EVERYTHING)
+    charts, of_position = replays(conn, [], option_book(conn), holdings=[], claims={},
+                                  now=_NOW)
+    chart = charts[of_position["U1|P1"]]
+    assert chart["marks"], "premise: the puts are modelled"
+    dashboard = None if counted.unknown else counted.premium.native
+    assert (dashboard, chart["cost_unknown"]) == (premium, premium is None)
+    assert chart["marks"][-1][1] == (
+        None if premium is None else pytest.approx(premium - 2 * 100 * 6.0, abs=0.01))
 
 
 def test_a_bar_with_no_price_yet_for_the_leg_of_unknown_cost_models_no_pnl_either(conn):

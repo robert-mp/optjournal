@@ -14,9 +14,10 @@ Design notes, and the reasoning behind the non-obvious choices:
   REAL in the same column -- so nothing is truncated; history applies a dust
   epsilon to fractional quantities instead (see history._flat).
 
-* Every table keeps a `raw` JSON column holding the source row as a dict,
-  as insurance: a field can be promoted to a real column later without
-  re-fetching from IBKR, which costs against a request lockout budget.
+* Each table a statement fills keeps a `raw` JSON column holding the source
+  row as a dict, and `market_events` its feed row. It is provenance beside the
+  row and nothing reads it: a field promoted to a real column later is read
+  from the statements archived in `raw/`, which hold the same attributes.
 
 * Three write semantics, `ingest`'s. A trade is ranked (a settled statement
   supersedes a same-session confirm; see `ingest`) and a cash row is kept as
@@ -395,8 +396,8 @@ CREATE TABLE IF NOT EXISTS watchlist (
 -- disagree with what it was computed from.
 --
 -- KEYED ON A FILL, not on a campaign. A campaign is recomputed on every ingest
--- by a 90-second heuristic (`campaigns.link`), and its `episode_indices` are
--- positions in a list that is rebuilt each time, so keying on any of that would
+-- by a 90-second heuristic (`campaigns.link`), and its episodes are regrouped
+-- each time, so keying on any of that would
 -- lose a reader's notes the first time a roll changed the grouping.
 -- `anchor_order_id` holds `t:` and the card's first fill (`Campaign.key`), since
 -- a fill is in exactly one card. See `campaigns`' docstring.
@@ -1169,7 +1170,7 @@ def _provenance(conn: sqlite3.Connection) -> None:
         path = next((p for p in (home / "raw" / name, home / name) if p.is_file()), None)
         try:
             blocks = _v20_blocks(path) if path else []
-        except (OSError, ET.ParseError, ValueError):
+        except (OSError, ET.ParseError, LookupError, ValueError):
             continue
         for block in blocks:
             values = {**block, "source_file": name}
@@ -1373,13 +1374,14 @@ def _stamp(conn: sqlite3.Connection) -> int:
     A journal from before v0.2.0 is refused the same way, because the steps that
     brought one up to v0.2.0's schema are gone and the ones left would fail partway
     through it. One with no stamp is told by its tables (`_V0_2_0_COLUMNS`).
+
+    Whether `schema_version` exists is read first: another open may be making
+    this journal now, so a table missing at one read can exist at the next.
     """
-    try:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
+                    " AND name = 'schema_version'").fetchone():
         stamped = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-    except sqlite3.OperationalError:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table'"
-                        " AND name = 'schema_version'").fetchone():
-            raise
+    else:
         stamped = None                      # no schema_version yet: a new journal
     if stamped is not None and stamped > SCHEMA_VERSION:
         raise Refused(
@@ -1402,7 +1404,7 @@ def _stamp(conn: sqlite3.Connection) -> int:
 def migrate(conn: sqlite3.Connection) -> None:
     """Run every step above the journal's stamp, in order.
 
-    A journal at the head costs one SELECT and takes no lock, so every request
+    A journal at the head costs two reads and takes no lock, so every request
     can open the journal. Only one behind takes the cross-process lock (`locks`),
     because two migrations must not interleave and a `threading.Lock` cannot say
     that across processes. A reader takes no lock at all, which is why a step

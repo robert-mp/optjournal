@@ -8,7 +8,8 @@ import { render } from "./dom.mjs";
 const STATIC = new URL("../../src/optjournal/static/", import.meta.url);
 
 /* ---- the clock: Date.now, timers and frames. `now` is how far the harness has run
-   it, in ms; `timers` what is set, by id; `intervals` what runs on a ticker. */
+   it, in ms; `timers` what is set, by id; `intervals` what runs on a ticker, each
+   at its own period from when it was set. */
 export const clock = { now: 0, timers: new Map(), intervals: [] };
 let seq = 0;
 const EPOCH = Date.UTC(2026, 9, 21, 18);
@@ -20,7 +21,11 @@ Object.assign(globalThis, {
     return seq;
   },
   clearTimeout: (id) => clock.timers.delete(id),
-  setInterval: (fn) => { clock.intervals.push(fn); return 0; },
+  setInterval: (fn, ms = 0, ...args) => {
+    const every = Math.max(1, Number(ms) || 0);
+    clock.intervals.push({ next: clock.now + every, every, fn, args });
+    return 0;
+  },
   requestAnimationFrame: (fn) => globalThis.setTimeout(() => fn(clock.now), 50),
   cancelAnimationFrame: (id) => clock.timers.delete(id),
 });

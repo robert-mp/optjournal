@@ -538,15 +538,15 @@ def due_jobs(
 
     Returned in the order to run them in (`in_order`), which the caller must
     preserve: `sync` before `bars_daily`, because the latter derives its manifest
-    from the positions the former ingests. A job is held while a job it runs after
-    is in flight elsewhere, a person's `optjournal sync` say, and is due on the
-    next tick after that run has finished.
+    from the positions the former ingests. A job is also held while a job it runs
+    after is in flight elsewhere, a person's `optjournal sync` say, or still owes
+    today's instant a run (`_holds`), so it is due on the tick after that run has
+    landed, not in the pass where it gave its instant back.
     """
     out: list[Due] = []
-    names = {job.role: job.name for job in jobs.JOBS}
+    by_role = {job.role: job for job in jobs.JOBS}
     for job in in_order(jobs.JOBS):
-        followed = [ledger.get(names[role], NEVER_RAN).newest for role in job.after]
-        if any(run is not None and run.in_flight for run in followed):
+        if any(_holds(by_role[role], ledger, now, since=since) for role in job.after):
             continue
         history = ledger.get(job.name, NEVER_RAN)
         asked = max(history.attempts, default=None)
@@ -565,12 +565,33 @@ def due_jobs(
     return out
 
 
-def _daily_due(
+def _holds(job: Job, ledger: Mapping[str, History], now: datetime, *, since: int) -> bool:
+    """Whether `job` holds a job that runs after it at `now`: while a run of it is
+    in flight, and while it still owes today's instant a run (`_owed`), not tried
+    yet or given back with a retry to come, so the job after it reads what that
+    run lands. Not past that instant's day, so a run that keeps giving it back
+    without counting a failure (another fetch holding the lock) costs the job
+    after it no more than the day."""
+    history = ledger.get(job.name, NEVER_RAN)
+    if history.newest is not None and history.newest.in_flight:
+        return True
+    if not isinstance(job.schedule, Daily):
+        return False
+    owed = _owed(job, job.schedule, now, history, since=since, ever_ran=job.name in ledger,
+                 backed_off=is_backed_off(history.failures))
+    zone = ZoneInfo(job.schedule.zone)
+    return owed is not None and (
+        datetime.fromtimestamp(owed, zone).date() == now.astimezone(zone).date())
+
+
+def _owed(
     job: Job, daily: Daily, now: datetime, history: History, *, since: int,
     ever_ran: bool, backed_off: bool,
-) -> Due | None:
-    """`Daily`: the open instant (`open_instant`), unless it is given back too
-    recently. See `due_jobs`."""
+) -> int | None:
+    """The instant a `Daily` job still owes a run at `now`, due now or once its
+    retry's wait is over (`_daily_due`): its open instant (`open_instant`), unless
+    a journal with no history skips it or it was given back with no retry left.
+    See `due_jobs`."""
     stamp = open_instant(job, now, history.claimed)
     if stamp is None:
         return None                    # claimed by anyone, or too old to catch up
@@ -578,17 +599,31 @@ def _daily_due(
         # See `due_jobs`: a journal with no history is UNKNOWN, not behind, so
         # only an instant this process watched arrive may run.
         return None
+    # Given back while backed off: retried only once, and only for a job that
+    # can spend nothing: a broker job's next instant is its retry. Busy runs are
+    # not attempts, so an instant only ever met with the fetch lock held still
+    # has its one attempt to make, broker job or not.
+    if stamp in history.given_back and backed_off and sum(
+            t >= stamp for t in history.attempts) >= (1 if job.spends_broker_request else 2):
+        return None
+    return stamp
+
+
+def _daily_due(
+    job: Job, daily: Daily, now: datetime, history: History, *, since: int,
+    ever_ran: bool, backed_off: bool,
+) -> Due | None:
+    """`Daily`: the instant it owes (`_owed`), unless it is given back too
+    recently. See `due_jobs`."""
+    stamp = _owed(job, daily, now, history, since=since, ever_ran=ever_ran,
+                  backed_off=backed_off)
+    if stamp is None:
+        return None
     behind = int(now.timestamp()) - stamp
     instant = datetime.fromtimestamp(stamp, ZoneInfo(daily.zone))
     if stamp not in history.given_back:
         return Due(job, stamp, f"scheduled {instant.isoformat()}, {behind}s late")
-    # Given back. Retry, but not on the very next tick, and while backed off only once,
-    # and only for a job that can spend nothing: a broker job's next instant is
-    # its retry. Busy runs are not attempts, so an instant only ever met with the
-    # fetch lock held still has its one attempt to make, broker job or not.
-    if backed_off and sum(t >= stamp for t in history.attempts) >= (
-            1 if job.spends_broker_request else 2):
-        return None
+    # Given back: retried, but not on the very next tick.
     waited = int(now.timestamp()) - (history.last_run or stamp)
     if waited < (RETRY_BROKER_AFTER_S if job.spends_broker_request else RETRY_AFTER_S):
         return None

@@ -210,7 +210,8 @@ class Job:
     #: waits for this job print it, with when it runs (`schedule_says`).
     label: str
     #: The jobs whose run this one waits for (`runner.in_order`): it runs after
-    #: them in a pass, and not while one of them is in flight.
+    #: them in a pass, and not while one of them is in flight or still owes the
+    #: day a run (`runner.due_jobs`).
     after: tuple[Role, ...] = ()
     #: Whether a run consumes one of IBKR's rate-limited Flex requests. Read by
     #: the runner when a run fails: a job that spends none gives its instant back

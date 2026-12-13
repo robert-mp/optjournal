@@ -409,7 +409,7 @@ def strategy_ranking(
     closes: dict[str, dict[tuple[Any, ...], list[Money | None]]] = {}
     for fill in _fills(conn, scope, asset_category, period):
         close = _close_of(fill)
-        shape = shapes.get(str(fill.trade_id))
+        shape = shapes.get(fill.trade_id)
         if close is None or shape is None:
             continue
         closes.setdefault(shape, {}).setdefault(close, []).append(fill.realized_pnl)

@@ -145,8 +145,9 @@ def sync_journal(
     first (`_fold_archive`), and what the fold did is reported whatever comes
     after it: the cooldown after a fold that read statements or named one it
     could not returns the fold as the run's result, and any other stop, in the
-    fetch or in the fetched statement's unit, says the fold's clause first. A bug
-    is raised as it was.
+    fetch or in the fetched statement's unit, says the fold's clause first and
+    what the fold's statements and its snapshot warned of last. A bug is raised
+    as it was.
     """
     started = clock.stamp()
     day = clock.today()
@@ -204,14 +205,15 @@ def sync_journal(
                 unit.snapshot_due = fold_changed or ingested.new_activity
         snapshot, warnings = unit.snapshot, [*unit.warnings, *ingested.warnings]
     except Exception as exc:
-        if fold_changed:
-            backup(db_path)
+        missed = backup(db_path)[1] if fold_changed else None
         if fold_unread(folded):
             setattr(exc, _LEFT_UNREAD, True)
         if (said := folded_says(folded)) and isinstance(getattr(exc, "cause", None), Cause):
             # The run keeps a stop's message (`runner.outcome_of`), so it says
-            # what the fold did before the stop.
-            exc.args = (" ".join([*said, str(exc)]),)
+            # what the fold did before the stop, and what it warned of after, as
+            # a sync that lands does: the next sync folds nothing to say it again.
+            exc.args = (warned(" ".join([*said, str(exc)]),
+                               [*fold_warnings(folded), *([missed] if missed else [])]),)
         raise
     summary = (f"Not fetched: {sentence(str(not_fetched))}" if result is None else
                _synced_says(asked, first_sync, ingested, len(new_trade_rows), result.is_duplicate))
@@ -274,8 +276,10 @@ def _fold_archive(db_path: Path, archive_dir: Path) -> tuple[IngestData | None, 
         if not files or coverage(conn).last is not None:
             return None, False
     results, unreadable = ingest_files(db_path, files, reingest=False)
+    # INFO: the log file keeps it, and a terminal reads the file's name in the
+    # run's own lines (`folded_says`, the ingest's report), not twice.
     for _path, exc in unreadable:
-        log.warning("%s", _unreadable(str(exc)))
+        log.info("%s", _unreadable(str(exc)))
     with open_journal(db_path) as conn:
         if is_demo(accounts(conn)):
             raise Refused("demo", DEMO_REFUSAL)
@@ -296,8 +300,9 @@ _LEFT_UNREAD = "fold_left_unread"
 
 def left_unread(stop: BaseException) -> bool:
     """Whether the fold before `stop` named a file it could not read
-    (`fold_unread`), which fails `optjournal sync` whatever stopped it after: the
-    next sync finds a statement in the journal, folds nothing, and never names the
+    (`fold_unread`), which fails `optjournal sync` whatever stopped it after, as
+    it fails `optjournal ingest` of the archive: no retry reads that file, and once
+    the fold has read a statement the next sync folds nothing and never names the
     file again."""
     return getattr(stop, _LEFT_UNREAD, False) is True
 

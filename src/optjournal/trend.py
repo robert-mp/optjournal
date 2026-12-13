@@ -118,6 +118,16 @@ MIN_SETTLED = 120
 BX_OVERSOLD = -30.0
 BX_OVERBOUGHT = 30.0
 
+
+def band_edges(oversold: float, overbought: float) -> str:
+    """The band in the page's signs: one figure while its edges mirror about zero,
+    else both. The Watchlist's filter labels the band with it, beside the caption
+    that states it (`bands_source`)."""
+    if oversold == -overbought:
+        return f"±{overbought:.0f}"
+    return f"{oversold:+.0f}/{overbought:+.0f}".replace("-", "\N{MINUS SIGN}")
+
+
 #: Where the band came from and what its words do and do not claim, as one string
 #: so the caption on the page and the constants above cannot drift apart.
 #:
@@ -134,8 +144,7 @@ BX_OVERBOUGHT = 30.0
 #: recent closes and says nothing about what a share is worth.
 def bands_source(oversold: float, overbought: float) -> str:
     """The band's provenance at the edges `bucket` cuts."""
-    edges = (f"+/-{overbought:.0f}" if oversold == -overbought
-             else f"{oversold:+.0f}/{overbought:+.0f}")
+    edges = band_edges(oversold, overbought)
     return (f"band at {edges}, the reference implementation's default and the outer "
             "fifth of sessions measured here; 'oversold' and 'overbought' are the RSI "
             "convention's words for below and above it, not this journal's view of "

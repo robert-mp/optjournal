@@ -366,5 +366,5 @@ def test_the_band_caption_names_each_edge_bucket_cuts():
     is stated as one number, and any other as both edges, so the sentence never
     describes a band `bucket` no longer cuts."""
     assert bands_source(BX_OVERSOLD, BX_OVERBOUGHT) == BANDS_SOURCE
-    assert bands_source(-30.0, 30.0).startswith("band at +/-30, ")
-    assert bands_source(-25.0, 30.0).startswith("band at -25/+30, ")
+    assert bands_source(-30.0, 30.0).startswith("band at ±30, ")
+    assert bands_source(-25.0, 30.0).startswith("band at \N{MINUS SIGN}25/+30, ")

@@ -41,6 +41,7 @@ from conftest import (
     node,
 )
 from test_css import decls, parse, rules, stats_divisors
+from test_keychain import _drain
 
 from optjournal import config, envelope, ibkr, jobs, ledger, scheduler, updates, watchlist, web
 from optjournal import state as state_mod
@@ -1000,6 +1001,22 @@ def _request(verb: str, path: str, host: str, **headers: str) -> bytes:
     lines = [f"{verb} {path} HTTP/1.1", f"Host: {host}", "Connection: close",
              "Content-Length: 0", *(f"{name}: {value}" for name, value in headers.items())]
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
+
+
+def test_the_host_refusal_names_the_addresses_this_server_answers_to(tmp_path):
+    """The refusal tells the reader which addresses to use instead, so each one it
+    names is one this server answers to, on the port it names."""
+    import urllib.parse
+
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        port = urllib.parse.urlsplit(base).port
+        status, refused = _raw(base, _request("GET", envelope.PROBE_PATH, "attacker.example"))
+        named = re.search(rf"port {port} \(([^)]*)\)", refused["message"])
+        assert (status, bool(named)) == (403, True), refused
+        names = named.group(1).split(" or ")
+        served = [_raw(base, _request("GET", envelope.PROBE_PATH, f"{name}:{port}"))[0]
+                  for name in names]
+    assert (names, served) == (["127.0.0.1", "localhost"], [200, 200])
 
 
 @pytest.mark.parametrize(("verb", "path"), [
@@ -2117,7 +2134,7 @@ def _costs_tab(state: dict) -> str:
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{costsView}} from '{_static('costs-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "console.log(JSON.stringify(costsView.render()));",
     ])
 
@@ -2283,7 +2300,7 @@ def _settings(state: dict, section: str) -> str:
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "console.log(JSON.stringify(settingsView.render()));",
     ])
     part = re.search(rf'<h2 class="sub3">{section}.*?(?=<h2 |<div class="note"><b>Needs|$)',
@@ -2308,7 +2325,6 @@ def _pill(tmp_path, *, scheduled: bool, beat: datetime | None) -> tuple[str, str
     that runs a scheduler or none, with the journal's heartbeat at `beat`: its
     word, the word's class, its title and the collection status."""
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     if beat is not None:
         ledger.heartbeat(db, now=beat)
     home = Home(db, tmp_path / "raw")
@@ -2423,7 +2439,7 @@ def test_collection_details_live_in_settings_and_run_nothing(populated):
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{P,settingsPanel}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock); P.advOpen=true;",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock); P.advOpen=true;",
         "const doc=render(settingsPanel());",
         "console.log(JSON.stringify(doc.querySelectorAll('.jobrow').map(row=>[",
         "  row.querySelector('.jobname').textContent,",
@@ -2485,7 +2501,6 @@ def test_the_history_import_is_not_offered_before_the_first_statement(tmp_path, 
     and says it comes after the first sync, in the block's own words."""
     clock["t"] = datetime(2026, 11, 25, 12, tzinfo=UTC)
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     state = build_state(ServeConfig(Home(db, tmp_path), query_id=None))
     html = _settings(state, "History import")
     text = " ".join(re.sub(r"<[^>]+>", " ", html).split())
@@ -2689,7 +2704,7 @@ def test_an_empty_state_names_its_job_as_the_settings_list_does(conn):
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
         f"import {{watchlist}} from '{_static('watch-view.js')}';",
         f"Object.assign(S, {{tab:'watchlist', wsort:'symbol:asc', wsearch:'',"
-        f" state:{json.dumps(state, default=str)}}}); setClock(S.state.clock);",
+        f" state:{json.dumps(state)}}}); setClock(S.state.clock);",
         "console.log(JSON.stringify([settingsView.render(),"
         " watchlist().match(/class=\"dim srcnote\">([^<]*)</)[1]]));",
     ])
@@ -2758,7 +2773,7 @@ def test_a_job_whose_run_is_in_flight_holds_its_own_button(tmp_path, monkeypatch
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
         f"import {{market}} from '{_static('market-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "console.log(JSON.stringify({history:settingsView.render(), market:market()}));",
     ])[job]
     (button,) = re.findall(r'<button[^>]*(?:data-job|id="mkfetch")[^>]*>', html)
@@ -2818,23 +2833,19 @@ def test_the_note_bar_paints_each_tone_a_reply_carries():
     assert all(decls(f".msgbar>.{tone}").get("background") for tone in get_args(Tone))
 
 
-def _sync_button(state: dict, had: tuple[str, ...] = ()) -> dict:
-    """The Sync button after the page's own `drawSync` read `state`, starting from
-    a button that already wore the classes in `had`."""
+def _sync_button(state: dict) -> dict:
+    """The Sync button after the page's own `drawSync` read `state`."""
     dots = re.search(r"^const COLLECT_DOT=\{.*?\};", code_only(_js()), re.S | re.M)
     assert dots, "no COLLECT_DOT in the page"
     return _node_run([
         dots.group(0),
-        f"const cls=new Set({json.dumps(list(had))});",
-        "const b={disabled:false,title:'',classList:{add:c=>cls.add(c),",
-        "  remove:(...cs)=>cs.forEach(c=>cls.delete(c))}};",
+        "const b={disabled:false,title:'',classList:{add(){},remove(){}}};",
         "const $=()=>b, S={}, serverNow=()=>1790000000, setTimeout=()=>0, clearTimeout=()=>{};",
         "const jobFor=()=>({job:'sync'});",
         f"const shell={{collection:{json.dumps(state.get('collection') or {})}}};",
         *_page_fns("cooldownLeft", "drawSync"),
         f"drawSync({json.dumps(state)});",
-        "console.log(JSON.stringify({disabled:b.disabled,title:b.title,",
-        "  classes:[...cls].sort()}));",
+        "console.log(JSON.stringify({disabled:b.disabled,title:b.title}));",
     ])
 
 
@@ -2856,7 +2867,7 @@ def _advanced(state: dict, *script: str) -> dict:
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         *script,
         "const html=settingsView.render();",
         "console.log(JSON.stringify({tag:html.match(/<details[^>]*\\bid=\"adv\"[^>]*>/)[0],",
@@ -2897,7 +2908,7 @@ def test_the_archive_table_names_the_file_a_twin_holds_the_same_bytes_as(tmp_pat
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "const html=settingsView.render();",
         "console.log(JSON.stringify([...html.matchAll(",
         "  /<tr><td class=\"mono\">(activity-[^<]*)<\\/td>[\\s\\S]*?<td class=\"[^\"]*\">([^<]*)"
@@ -2914,7 +2925,6 @@ def test_a_polled_run_whose_process_died_reads_as_ended(tmp_path):
     from optjournal import locks
 
     db, archive = tmp_path / "j.db", tmp_path / "raw"
-    connect_migrated(db).close()
     alive = ledger.claim(db, "sync", fired_for=None, slept=False)
     died = ledger.claim(db, "bars_daily", fired_for=None, slept=False)
     with (web.serve_ephemeral(db_path=db, archive_dir=archive) as base,
@@ -2936,7 +2946,6 @@ def test_a_run_whose_process_died_reads_as_ended_with_no_scheduler_to_resolve_it
     from optjournal import locks
 
     db, archive = tmp_path / "j.db", tmp_path / "raw"
-    connect_migrated(db).close()
     ledger.claim(db, "bars_daily", fired_for=None, slept=False)
     if route == "/api/state":
         ledger.claim(db, "sync", fired_for=None, slept=False)
@@ -4163,9 +4172,9 @@ def test_the_web_api_cannot_turn_dev_mode_on(populated, monkeypatch):
 
     This server has no authentication, so a page open in another tab can POST
     here. `dev` gates developer-only surfaces, so if `/api/settings` accepted it
-    that page could flip it. `_settings_write` names the query ids and the tiles
-    by hand and writes nothing else, so `{dev:true}` is not a known setting, and
-    the state it renders stays `dev:false`.
+    that page could flip it. `web._settings`, which reads the body, takes only
+    `settings.PAGE_KEYS`, so `{dev:true}` is not a known setting, and the state
+    it renders stays `dev:false`.
 
     Asserted through a real server, and both ways. The write is refused and the
     payload is unchanged, so an edit that honoured `dev` here would fail the
@@ -4372,7 +4381,6 @@ def test_a_token_saved_after_the_query_id_starts_the_first_collection_again(
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     clock["t"] = datetime(2026, 10, 21, 18, tzinfo=UTC)
     home = Home(tmp_path / "j.db", tmp_path / "raw")
-    connect_migrated(home.journal).close()
     # One scheduler per save, neither started, so each holds only what its save asked.
     first, then = (scheduler.Scheduler(ctx=jobs.Context(home)) for _ in range(2))
     with web.serve_ephemeral(db_path=home.journal, archive_dir=home.archive,
@@ -4395,11 +4403,12 @@ def test_a_token_saved_after_the_query_id_starts_the_first_collection_again(
 
 @pytest.mark.parametrize("with_scheduler", [True, False])
 def test_saving_the_query_id_starts_collecting_without_a_press_of_sync(
-    tmp_path, monkeypatch, with_scheduler
+    tmp_path, monkeypatch, with_scheduler, quiet_clock
 ):
     """Saved, the query id starts the first collection on this server's
     scheduler, in order, so a new user's journal does not stay empty until they
-    press Sync. With no scheduler the reply says so, and Sync is still the way."""
+    press Sync. With no scheduler the reply says so, and Sync is still the way.
+    The clock stands where no job is due (`quiet_clock`), so nothing else runs."""
     import dataclasses
 
     home = tmp_path / "home"
@@ -4447,7 +4456,6 @@ def test_a_save_once_the_server_is_stopping_promises_no_fetch(tmp_path, monkeypa
     monkeypatch.setattr(keyring, "set_password", lambda *_a: None)
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     home = Home(tmp_path / "j.db", tmp_path)
-    connect_migrated(home.journal).close()
     clock = scheduler.Scheduler(ctx=jobs.Context(home))
     with _stopping_server(tmp_path, _stopped(why), collector=clock) as (base, _):
         saved = _post(base, "/api/settings", {"query_id": "7000001"})
@@ -4593,8 +4601,9 @@ def _tick(collection: dict, *, since_pulse_ms: int, visible: bool = True,
 def test_the_open_page_follows_the_server_without_a_refresh_button():
     """A page left open overnight must not show yesterday's trades after the noon
     sync, nor keep the dot it loaded with through a failure. It asks `/api/pulse`
-    once a minute. A new stamp reloads, a new collection status alone redraws the
-    dot and banner, and nothing new only updates "checked"."""
+    once a minute. A new stamp reloads, and so does a new collection status, which
+    the page takes from the payload with the scheduler block Settings draws, and
+    nothing new only updates "checked"."""
     ok = {"state": "ok", "message": "Up to date.", "fix": None, "through": "2026-10-05"}
     behind = {**ok, "state": "behind", "message": "Statements end 2026-10-01."}
     held = {"stamp": "7", "collection": ok}
@@ -4604,8 +4613,7 @@ def test_the_open_page_follows_the_server_without_a_refresh_button():
     # The reader's own time of the server's instant, whatever the browser's clock says.
     assert same["fresh"] == "checked " + datetime.fromtimestamp(_PULSE_NOW).strftime("%H:%M")
     moved = _pulse(held, {"stamp": "7", "collection": behind})
-    assert (moved["loads"], moved["draws"]) == (0, 1)
-    assert moved["collection"]["state"] == "behind", moved
+    assert (moved["loads"], moved["draws"], moved["collection"]) == (1, 0, ok), moved
     # A pulse that could not reach the server leaves the page as it is.
     assert _pulse(held, None) == {"loads": 0, "draws": 0, "collection": ok, "fresh": ""}
     # Checked once a minute while visible, and on coming back to the tab; a hidden
@@ -4700,7 +4708,7 @@ def test_the_page_names_the_nav_section_as_the_query_editor_does(state):
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{dashboard}} from '{_static('dashboard-view.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(without, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(without)}; setClock(S.state.clock);",
         "console.log(JSON.stringify([dashboard(), settingsView.render()]));",
     ])
     for html in drawn:
@@ -4822,7 +4830,7 @@ def test_a_requested_run_that_ends_while_the_reply_is_built_is_in_the_reply(
 @pytest.mark.parametrize("journal", ["demo", "unconfigured", "stalled", "fed by hand"])
 def test_the_pulse_answers_the_collection_status_the_payload_does(tmp_path, monkeypatch,
                                                                  journal):
-    """The open page redraws when the pulse's collection status differs from the
+    """The open page reloads when the pulse's collection status differs from the
     one it loaded, so for one journal at one moment the two say the same, whatever
     state it is in and whether its server runs a scheduler."""
     from optjournal import synthetic
@@ -5028,7 +5036,7 @@ def test_a_keyring_that_will_not_answer_reports_it_rather_than_hanging(
         with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
             status, payload = _post(base, "/api/settings/token", {"token": "12345"})
     finally:
-        _drain_keyring(release)
+        _drain(release)
     assert status == 503
     assert payload["ok"] is False
     assert payload["kind"] == "keyring"
@@ -5060,7 +5068,7 @@ def test_saves_against_a_keychain_that_never_answers_hold_one_write(
                        for _ in range(5)]
             writes = sum(t.name == "keyring-write" for t in threading.enumerate())
     finally:
-        _drain_keyring(release)
+        _drain(release)
     assert {(status, reply["kind"]) for status, reply in replies} == {(503, "keyring")}
     assert (len(asked), writes) == (1, 1)
     assert all("did not answer" in reply["message"] for _status, reply in replies)
@@ -5120,22 +5128,6 @@ def test_the_pages_own_gets_and_non_browsers_are_served(tmp_path, monkeypatch, s
     assert (status, reply["present"]) == (200, True)
 
 
-def _drain_keyring(release) -> None:
-    """Answer every stuck keyring call, read or write, and wait for it to return.
-
-    Reads are shared by the process, so one still pending could hand the next
-    test this test's answer, and a write finishing late counts as a save made
-    during it. So no keyring thread may outlive the test that started it.
-    """
-    release.set()
-    deadline = time.monotonic() + 5
-    while (any(t.name.startswith("keyring-") for t in threading.enumerate())
-           and time.monotonic() < deadline):
-        time.sleep(0.01)
-    assert not any(t.name.startswith("keyring-") for t in threading.enumerate()), (
-        "a keyring call outlived its test")
-
-
 def test_a_keychain_past_the_read_deadline_is_unreadable_not_absent(
     tmp_path, monkeypatch,
 ):
@@ -5153,7 +5145,7 @@ def test_a_keychain_past_the_read_deadline_is_unreadable_not_absent(
         with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
             status, reply = _get(base, "/api/settings/token")
     finally:
-        _drain_keyring(release)
+        _drain(release)
     assert (status, reply.get("present")) == (200, None), reply
     assert "did not answer" in reply["message"]
 
@@ -5186,7 +5178,6 @@ def test_a_journal_with_no_query_id_is_told_what_saving_starts_only_where_it_is_
     of its own."""
     monkeypatch.delenv("OPTJOURNAL_QUERY_ID", raising=False)
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     home = Home(db, tmp_path / "raw")
     state = build_state(ServeConfig(home, query_id=None, collector=scheduler.Scheduler(
         ctx=jobs.Context(home), tick_s=3600) if scheduled else None))
@@ -5196,7 +5187,7 @@ def test_a_journal_with_no_query_id_is_told_what_saving_starts_only_where_it_is_
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "console.log(JSON.stringify(settingsView.render()));",
     ])
     text = " ".join(re.sub(r"<[^>]+>", " ", panel).split())
@@ -5211,7 +5202,7 @@ def test_every_field_the_settings_panel_draws_is_one_it_keeps(populated):
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "const field=/<(?:input|textarea|select)[^>]*?\\bid=\"([^\"]+)\"/g;",
         "const ids=[...settingsView.render().matchAll(field)].map(m=>m[1]);",
         "console.log(JSON.stringify({ids,kept:settingsView.preserve()}));",
@@ -5239,7 +5230,7 @@ def test_the_settings_notes_name_ibkrs_menus_as_ibkr_names_them(populated, monke
     state["settings"]["query_id"] = None
     html = _node_run([
         f"import {{esc}} from '{_static('format.js')}';",
-        f"const S={{state:{json.dumps(state, default=str)}}};",
+        f"const S={{state:{json.dumps(state)}}};",
         *_SETTINGS_STANDINS,
         *_page_fns("settingsPanel"),
         "console.log(JSON.stringify(settingsPanel()));",
@@ -5373,7 +5364,6 @@ def test_a_row_the_reader_drops_is_named_in_the_sync_reply_and_the_runs_detail(
     ibkr.answer = lambda stage, _query: (
         FLEX_ACCEPTED if stage == "SendRequest" else statement)
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
 
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw",
                              query_id="7000001") as base:
@@ -5447,7 +5437,6 @@ def test_a_page_sync_while_the_scheduled_sync_runs_is_busy_at_once(
     from optjournal import locks
 
     db, archive = tmp_path / "j.db", tmp_path / "raw"
-    connect_migrated(db).close()
     with locks.locked(Home(db, archive).job_lock("sync"), timeout_s=0):
         status, reply = _page_sync(db, archive, monkeypatch,
                                    AssertionError("fetched beside a running sync"))
@@ -5462,7 +5451,6 @@ def test_a_busy_reply_names_the_run_in_flight(tmp_path):
     from optjournal import locks
 
     db, archive = tmp_path / "j.db", tmp_path / "raw"
-    connect_migrated(db).close()
     run_id = ledger.claim(db, "sync", fired_for=None, slept=False)
     with (web.serve_ephemeral(db_path=db, archive_dir=archive, query_id="7000001") as base,
           locks.locked(Home(db, archive).job_lock("sync"), timeout_s=0)):
@@ -5490,7 +5478,6 @@ def test_a_sync_failure_no_stop_names_answers_in_json_and_writes_the_ledger(
     never gets an empty reply ("TypeError: Failed to fetch"), and the ledger never
     lacks a row. Each stop is `test_a_sync_that_met_a_stop_says_it_in_the_stops_tone`'s."""
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
 
     status, reply = _page_sync(db, tmp_path, monkeypatch, raised)
     assert (status, reply["ok"], reply["kind"]) == (500, False, "internal"), reply
@@ -5556,7 +5543,6 @@ def test_a_sync_that_met_a_stop_says_it_in_the_stops_tone(tmp_path, monkeypatch,
     and the header's Sync shows the sentence in that tone."""
     raised, tone, said = _sync_stops()[cause]
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     status, reply = _page_sync(db, tmp_path, monkeypatch, raised)
     assert (status, reply["ok"], reply["tone"], reply["message"]) == (200, True, tone, said)
     row = connect_migrated(db).execute(
@@ -5591,7 +5577,6 @@ def test_a_sync_says_the_sentence_it_was_handed(tmp_path, monkeypatch, warnings,
     """The sync's own sentence (`SyncResult.summary`, which `sync_journal`
     words), then any warnings in the same note, which they turn to a warning."""
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     status, reply = _page_sync(db, tmp_path, monkeypatch, {
         "new_trades": 1, "new_cash": 0, "folded": None, "archived": 0, "reused_archive": False,
         "warnings": warnings, "changed": True, "settled": 0,
@@ -5682,7 +5667,6 @@ def test_a_run_its_work_declined_reads_as_a_poll_of_its_row_reads(tmp_path):
 def _ended_two_ways(tmp_path, job: str) -> tuple[dict, dict]:
     """A run of `job` answered by its own reply, and by a poll of the row it wrote."""
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path, query_id="7000001") as base:
         _, ran = _post(base, "/api/jobs/run", {"job": job})
         with connect_migrated(db) as conn:
@@ -5746,7 +5730,6 @@ def test_a_sync_declined_before_ibkr_is_asked_answers_as_the_run_its_row_records
     does: the refusal's sentence, in a declined run's tone, which the page prints
     as sent."""
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     said = "the period starts 20261023, after its end 20261022"
     status, reply = _page_sync(db, tmp_path, monkeypatch, Refused("period", said))
     assert (status, reply) == (200, {"ok": True, "tone": "warn", "message": f"{said}."})
@@ -6044,7 +6027,7 @@ def test_an_outranked_query_ids_field_says_why_in_the_words_its_refused_save_doe
         f"import {{S}} from '{_static('state.js')}';",
         f"import {{setClock}} from '{_static('format.js')}';",
         f"import {{settingsView}} from '{_static('settings-view.js')}';",
-        f"S.state={json.dumps(state, default=str)}; setClock(S.state.clock);",
+        f"S.state={json.dumps(state)}; setClock(S.state.clock);",
         "console.log(JSON.stringify(settingsView.render()));",
     ])
     text = " ".join(re.sub(r"<[^>]+>", " ", panel).split())
@@ -7554,7 +7537,6 @@ def test_every_sentence_the_server_sends_ends_with_its_own_stop(tmp_path, monkey
 
     monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
     db = tmp_path / "j.db"
-    connect_migrated(db).close()
     for job in jobs.JOBS:
         ledger.claim(db, job.name, fired_for=None, slept=False)
     stopped = jobs.Runs()

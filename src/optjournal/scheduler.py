@@ -87,9 +87,10 @@ def reconcile(
     `Scheduler.request` collected since the last pass (a saved token, a first
     start). The due ones are then read from the ledger those runs wrote.
 
-    ONE PASS, SEQUENTIAL, each job after the jobs it runs after, which is what
-    turns "sync before bars_daily" into a real happens-before edge rather than
-    two wall-clock guesses.
+    ONE PASS, SEQUENTIAL, each job after the jobs it runs after, and none due
+    while a job it runs after still owes the day a run (`runner.due_jobs`), which
+    is what turns "sync before bars_daily" into a real happens-before edge rather
+    than two wall-clock guesses.
 
     EACH JOB IS CONTAINED. A due-check or a run that raises must not stop the tick,
     because a daemon thread that dies leaves the HTTP server healthy and the

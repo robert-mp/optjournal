@@ -106,6 +106,17 @@ test("a missing reading is a dim dash saying what it waits for, and a zero is a 
     [false, true]);
 });
 
+test("a reading with no earlier window to compare draws no change in the drawer, and a measured zero draws flat", () => {
+  /* The session a symbol first settles: a value, and a null delta. */
+  const change = (delta) => {
+    show([row("AMD", { bx_daily: 12.3, bx_daily_delta: delta })], { wsym: "AMD" });
+    return [one(".wbig").textContent.replace(/\s+/g, " ").trim(),
+      $$(".wdelta").map((d) => d.textContent)];
+  };
+  assert.deepEqual(change(null), ["+12.3 daily", []]);
+  assert.deepEqual(change(0), ["+12.30.0→ daily", ["0.0→"]]);
+});
+
 test("a settled arm and a rank waiting to appear together say what the server says", () => {
   show([row("A", { bx_daily: null, closes: 130, bx_daily_absent: "waiting",
     bx_recent: [null, null, null, null, null], bx_daily_why: "130 sessions stored and the reading settled",
@@ -142,7 +153,7 @@ test("a filter matching nothing names every control hiding the rows, and keeps t
   });
   const empty = one("td.empty");
   assert.equal(Number(empty.getAttribute("colspan")), $$("thead th").length);
-  for (const said of ['all 2 watched symbols are hidden by', 'the search box ("zz")',
+  for (const said of ['Nothing matches: 2 watched symbols hidden by', 'the search box ("zz")',
     "the BXTRENDER filter (at or below −30)", "the IV rank filter (above 30)",
     "the EARNINGS filter (hide ≤ 28d)", "the SHARE PRICE filter ($, $$$)"]) {
     assert.ok(empty.textContent.includes(said), `${said} | ${empty.textContent}`);
@@ -158,6 +169,12 @@ test("a filter matching nothing names every control hiding the rows, and keeps t
   assert.deepEqual([W.wsearch, W.wbx, W.wivr, W.wearn, W.wtier], ["", null, null, null, ""]);
   assert.deepEqual(shown(), ["NVDA", "SPY"]);
   assert.equal($$("tr.ldrawer").length, 1, "clearing the filter brings the drawer back");
+});
+
+test("one watched symbol hidden by the search is worded as one", () => {
+  show([row("NVDA")], { wsearch: "ZZZ" });
+  assert.equal(one("td.empty").textContent.replace(/\s+/g, " ").trim(),
+    'Nothing matches: 1 watched symbol hidden by the search box ("ZZZ") Clear filters');
 });
 
 test("a quote is aged until a session's close passes it, and dated as that close after", () => {
@@ -272,6 +289,7 @@ test("an earnings date says whose it is, and marks an estimate, in the server's 
   assert.deepEqual(drawer("A"), ["≈4 Nov in 14d", said[ESTIMATED]]);
   assert.deepEqual(drawer("B"), ["4 Nov after close in 14d", said[CONFIRMED]],
     "the timing says when on its day the company reports, not whose the date is");
+  assert.deepEqual(drawer("C"), ["4 Nov in 14d"], "a typed date's drawer holds no line of words saying whose it is");
 });
 
 test("each BX toggle wears the arm it filters for, whichever order the bar draws them in", () => {
@@ -280,6 +298,14 @@ test("each BX toggle wears the arm it filters for, whichever order the bar draws
     const cls = one(`[data-wbx=${arm}]`).getAttribute("class").split(/\s+/);
     assert.deepEqual(cls, ["wtog", `w${arm}`]);
   }
+});
+
+test("the BX group's label states the band as its caption does", () => {
+  show([row("A")]);
+  const label = $$(".flabel").find((el) => el.textContent.startsWith("bxtrender "));
+  const band = label.textContent.slice("bxtrender ".length);
+  assert.ok(label.getAttribute("title").startsWith(`The daily short arm, band at ${band}, `),
+    `${band} | ${label.getAttribute("title")}`);
 });
 
 test("the earnings filter hides only the symbols reporting within 28 days", () => {
@@ -543,6 +569,16 @@ test("the held marker is drawn and its meaning is the button's title", () => {
   assert.equal(unheld.querySelector(".whold"), null);
 });
 
+test("a held option's right is printed as the statement's text, never as markup", () => {
+  /* `statement._code` upper-cases whatever the file held in putCall. */
+  const right = "<IMG SRC=X ONERROR=ALERT(1)>";
+  show([row("NVDA", { held: true, options: [{ symbol: "NVDA 1", quantity: -1, put_call: right,
+    strike: 520, expiry: "2026-11-20" }] })], { wsym: "NVDA" });
+  const [position] = $$(".wpos");
+  assert.deepEqual([position.querySelectorAll("img").length, position.textContent.includes(right)],
+    [0, true]);
+});
+
 test("the table opens in the rules' sort, which a symbol click reverses", () => {
   show([row("SPY"), row("NVDA")], { wsort: null });
   assert.deepEqual(shown(), ["NVDA", "SPY"], "the rules' sort, not the payload's order");
@@ -721,16 +757,19 @@ test("a removed symbol that is watched again draws no quote while its ask is out
   assert.deepEqual([Object.keys(reply0.quotes), Object.keys(reply0.ranks), reply0.unranked,
     reply0.ranks_failed], [["NVDA"], ["NVDA"], ["NVDA"], ["NVDA"]],
   "the server's reply is not written to");
-  let release;
+  let release, asked = false;
   const held = new Promise((r) => { release = r; });
   const inner = globalThis.fetch;
-  globalThis.fetch = (path, opts) => path.startsWith("/api/quotes")
-    ? held.then(() => inner(path, opts)) : inner(path, opts);
+  globalThis.fetch = (path, opts) => {
+    if (!path.startsWith("/api/quotes")) return inner(path, opts);
+    asked = true;
+    return held.then(() => inner(path, opts));
+  };
   one("#wsearch").value = "NVDA";
   reply = { ok: true, action: "add", symbol: "NVDA", changed: 1, fetch_error: null };
   const adding = one("#waddf").fire("submit");
-  for (let i = 0; i < 20 && W.wqat === NOW - 60000; i++) await new Promise((r) => setImmediate(r));
-  assert.notEqual(W.wqat, NOW - 60000, "the add asked for no quotes");
+  for (let i = 0; i < 20 && !asked; i++) await new Promise((r) => setImmediate(r));
+  assert.ok(asked, "the add asked for no quotes");
   const tr = one('tr[data-wsel="NVDA"]');
   const text = tr.textContent, stale = !!tr.querySelector(".wstale");
   W.wsym = "NVDA";

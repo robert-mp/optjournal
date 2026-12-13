@@ -331,7 +331,7 @@ def _load_state(archive_dir: Path) -> tuple[dict[str, dict[str, str]], str | Non
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}, None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         return {}, f"{path.name}: {exc}"
     if not isinstance(data, dict):
         return {}, f"{path.name} holds no record of fetches"
@@ -397,7 +397,8 @@ def last_fetch(archive_dir: Path, query_id: str) -> str | None:
 
 
 def _record_fetch(archive_dir: Path, query_id: str, digest: str, path: Path) -> None:
-    state = _read_state(archive_dir)
+    state = {query: entry for query, entry in _read_state(archive_dir).items()
+             if _stamped(entry)}
     state[str(query_id)] = {
         "last_fetch": clock.stamp(),
         "sha256": digest,

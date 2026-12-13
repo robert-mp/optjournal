@@ -48,7 +48,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from optjournal.clock import SESSION_S, day_of, midnight, parse_day, session_open
+from optjournal.clock import MARKET_TZ, SESSION_S, day_of, midnight, parse_day, session_open
 from optjournal.net import Malformed, get_json, number
 
 
@@ -307,7 +307,7 @@ def option_parts(symbol: str) -> OptionParts | None:
     text = occ_symbol(symbol)
     root, tail = text[:-_OCC_TAIL], text[-_OCC_TAIL:]
     if (not root or len(tail) != _OCC_TAIL or tail[6] not in "PC"
-            or not (tail[:6] + tail[7:]).isdigit()):
+            or not (tail[:6] + tail[7:]).isdecimal()):
         return None
     try:
         expiry = datetime.strptime(tail[:6], "%y%m%d").date()
@@ -490,12 +490,12 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
     """Read a chart response's `meta` block into a :class:`Quote`.
 
     Separate from the fetch for the same reason as `parse_chart`: the suite
-    exercises it against a captured fixture and never touches the network.
+    exercises it against replies it builds and never touches the network.
 
-    A PRICE WITHOUT A TIME IS DISCARDED. If `regularMarketTime` is missing the
-    price goes to None as well, because the page's whole defence against a stale
-    quote is showing its age -- an undated price would render as live and could be
-    Friday's.
+    A PRICE WITHOUT A TIME IS DISCARDED. If `regularMarketTime` is missing, or
+    names no instant (`_instant`), the price goes to None as well, because the
+    page's whole defence against a stale quote is showing its age -- an undated
+    price would render as live and could be Friday's.
 
     THE NAME PREFERS `longName`, and the fallback order is measured rather than
     stylistic. `shortName` is truncated at 31 characters by the source -- SPY reads
@@ -508,7 +508,8 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
     NOT tied to the timestamp: it does not go stale within a session, so an undated
     quote may still carry it.
     """
-    meta = _chart_result(payload, what=f"{symbol} quote").get("meta") or {}
+    meta = _shaped(_chart_result(payload, what=f"{symbol} quote").get("meta"), dict,
+                   what=f"{symbol} quote: 'meta'")
 
     def text(*names: str) -> str | None:
         """The first of `names` holding a non-empty string.
@@ -522,8 +523,7 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
                 return value.strip()
         return None
 
-    stamp = number(meta.get("regularMarketTime"))
-    at = None if stamp is None else int(stamp)
+    at = _instant(number(meta.get("regularMarketTime")))
     return Quote(
         # Undated means unusable. See the docstring.
         price=number(meta.get("regularMarketPrice")) if at is not None else None,
@@ -535,15 +535,17 @@ def parse_quote(payload: Any, *, symbol: str) -> Quote:
 
 def parse_chart(payload: Any, *, symbol: str, bar_size: BarSize) -> list[Bar]:
     """Read a chart response into bars. Separate from the fetch so the suite
-    can exercise it against a captured fixture and never touch the network.
+    can exercise it against replies it builds and never touch the network.
     """
-    result = _chart_result(payload, what=f"{symbol} {bar_size}")
-    stamps = result.get("timestamp") or []
+    what = f"{symbol} {bar_size}"
+    result = _chart_result(payload, what=what)
+    stamps = _shaped(result.get("timestamp"), list, what=f"{what}: 'timestamp'")
     if not stamps:
         return []
 
-    quotes = (result.get("indicators") or {}).get("quote") or []
-    quote = quotes[0] if quotes and isinstance(quotes[0], dict) else {}
+    indicators = _shaped(result.get("indicators"), dict, what=f"{what}: 'indicators'")
+    quotes = _shaped(indicators.get("quote"), list, what=f"{what}: 'quote'")
+    quote = _shaped(quotes[0] if quotes else None, dict, what=f"{what}: 'quote'[0]")
 
     def series(name: str) -> list[Any]:
         """One price column, padded to the timestamp count.
@@ -551,15 +553,22 @@ def parse_chart(payload: Any, *, symbol: str, bar_size: BarSize) -> list[Bar]:
         A short column would otherwise raise IndexError on a response that is
         merely incomplete, which is a gap rather than a fault.
         """
-        values = list(quote.get(name) or [])
+        values = list(_shaped(quote.get(name), list, what=f"{what}: {name!r}"))
         if len(values) < len(stamps):
             values += [None] * (len(stamps) - len(values))
         return values
 
+    def at(stamp: Any) -> int:
+        if (value := number(stamp)) is None:
+            raise Malformed(f"{what}: timestamp {stamp!r} is not a number")
+        if (instant := _instant(value)) is None:
+            raise Malformed(f"{what}: timestamp {stamp!r} is not an instant")
+        return instant
+
     opens, closes = series("open"), series("close")
     bars = [
         Bar(
-            ts=int(stamp),
+            ts=at(stamp),
             open=number(opens[index]),
             close=number(closes[index]),
         )
@@ -615,6 +624,35 @@ def _chart_result(payload: Any, *, what: str) -> dict[str, Any]:
     results = chart.get("result") or []
     if not results:
         raise Malformed(f"{what}: response carried no result")
-    return results[0] or {}
+    if not isinstance(results, list):
+        raise Malformed(f"{what}: 'result' was not a list")
+    return _shaped(results[0], dict, what=f"{what}: 'result'[0]")
+
+
+def _instant(value: float | None) -> int | None:
+    """`value` as whole epoch seconds, or None where it names no instant the clock
+    can place: NaN and the infinities, which Python's `json` reads as numbers, and
+    a second outside the calendar. Every reader of a stored stamp places it in its
+    ET day (`clock.et_day`), so one it cannot place would stop them all."""
+    if value is None:
+        return None
+    try:
+        datetime.fromtimestamp(value, MARKET_TZ)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return int(value)
+
+
+def _shaped(value: Any, shape: type[list[Any]] | type[dict[str, Any]], *, what: str) -> Any:
+    """`value` where it is a `shape`, and an empty one where the reply left it out
+    or sent it empty or null: a part of a chart reply the source drops for a
+    symbol it has nothing of. `net.Malformed`, naming `what`, for anything else,
+    so a reply of another shape fails its symbol alone, as every caller of a
+    reader expects."""
+    if not value:
+        return shape()
+    if not isinstance(value, shape):
+        raise Malformed(f"{what} was not {'a list' if shape is list else 'an object'}")
+    return value
 
 

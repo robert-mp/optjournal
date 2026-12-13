@@ -671,14 +671,13 @@ def test_a_fold_the_cooldown_then_stops_warns_of_a_snapshot_it_could_not_take(
     """The fold's rows call for a snapshot whether the fetch after it lands or
     meets the cooldown, and one that cannot be taken is the run's warning either
     way, so no reader believes a copy exists."""
-    from conftest import DEMO_STATEMENT, as_real, connect_migrated
+    from conftest import DEMO_STATEMENT, as_real
 
     from optjournal import sync as mod
 
     home = Home(tmp_path / "journal.db", tmp_path / "raw")
     home.archive.mkdir()
     as_real(DEMO_STATEMENT, home.archive)
-    connect_migrated(home.journal).close()
     (tmp_path / SNAPSHOTS).write_text("a file where the snapshot folder goes", encoding="utf-8")
     clock["t"] = _noon(date(2026, 3, 2))
 
@@ -697,14 +696,11 @@ def test_a_cooldown_after_a_fold_that_changed_nothing_waits_on_no_other_writer(
     """A fold that changed nothing leaves the cooldown after it nothing to write
     and nothing to snapshot, so the run returns its result while another writer
     holds the journal, rather than waiting on that writer and failing busy."""
-    from conftest import connect_migrated
-
     from optjournal import sync as mod
 
     home = Home(tmp_path / "journal.db", tmp_path / "raw")
     home.archive.mkdir()
     (home.archive / "activity-zz-broken.xml").write_text("not a statement", encoding="utf-8")
-    connect_migrated(home.journal).close()
     clock["t"] = _noon(date(2026, 3, 2))
     monkeypatch.setattr("optjournal.db.BUSY_TIMEOUT_MS", 100)
     writer = sqlite3.connect(home.journal)
@@ -895,14 +891,18 @@ def test_a_first_sync_whose_archive_holds_no_file_named_as_a_statement_folds_not
                            "17 new cash rows.")
 
 
-def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, clock, caplog):
+def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, clock):
     """A restored home on a new machine: the archive is here, the token is not.
     The fold lands, then the fetch stops on the missing token. The stop keeps its
     cause, and its message, which the run keeps, says first what the fold read and
-    what it could not; each file it could not read is logged where it was met; and
-    the rows it wrote are snapshotted."""
+    what it could not; each file it could not read is one line in the server's
+    log, which a scheduled run has nothing else of; and the rows it wrote are
+    snapshotted."""
+    import logging
+
     from conftest import connect_migrated
 
+    from optjournal import logs
     from optjournal import sync as mod
     from optjournal.jobs import Context, Role, job_for
     from optjournal.keychain import TokenMissing
@@ -914,8 +914,10 @@ def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, cl
         raise TokenMissing("No keyring entry 'ibkr-flex-token' for account 'x'.")
 
     monkeypatch.setattr(mod, "fetch", fetch)
-    with caplog.at_level("WARNING", logger="optjournal.sync"):
-        runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
+    logs.configure(logging.WARNING, home)
+    runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
+    for handler in logging.getLogger().handlers:
+        handler.flush()
     with connect_migrated(home.journal) as conn:
         row = tuple(conn.execute("SELECT status, cause, detail FROM job_runs").fetchone())
     broken = "activity-demo-20260301T000000Z.xml"
@@ -923,8 +925,80 @@ def test_a_stop_after_the_fold_names_what_the_fold_did(tmp_path, monkeypatch, cl
     assert row == ("failed", "token_missing", (
         f"Ingested 1 archived statement first. {unread}. No keyring entry 'ibkr-flex-token' "
         "for account 'x'."))
-    assert [r.getMessage() for r in caplog.records] == [unread]
+    assert [line.partition("optjournal.sync: ")[2] for line in logs.log_path(home).read_text(
+        encoding="utf-8").splitlines() if broken in line] == [unread]
     assert list((tmp_path / SNAPSHOTS).glob("*.db")), "the fold's rows were left unsnapshotted"
+
+
+@pytest.mark.parametrize("fetch", ["cooldown", "stop"])
+def test_optjournal_sync_at_a_terminal_names_each_file_it_could_not_fold_in_once(
+        tmp_path, fetch):
+    """A person at a terminal reads one account of a file the fold could not
+    read: the lines `optjournal ingest` prints, when the cooldown makes the fold
+    the run's result, or the stop's message, which says the fold's clause first.
+    A subprocess, because only a process with no handler of its own logs to its
+    stderr (`logs.configure`). The stop is the keyring this suite refuses."""
+    import json
+    import os
+    import subprocess
+    import sys
+    from datetime import UTC
+
+    home, _ = _archive_with_a_twin_and_a_broken_file(tmp_path)
+    if fetch == "cooldown":
+        (home.archive / ".fetch-state.json").write_text(json.dumps(
+            {"7000001": {"last_fetch": datetime.now(UTC).isoformat(timespec="seconds")}}),
+            encoding="utf-8")
+    script = (
+        "import sys\n"
+        "from optjournal import cli\n"
+        f"sys.exit(cli.main(['sync', '7000001', '--db', {str(home.journal)!r},"
+        f" '--archive', {str(home.archive)!r}]))\n"
+    )
+    run = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                         encoding="utf-8", check=False, timeout=60,
+                         env={**os.environ, "OPTJOURNAL_HOME": str(tmp_path / "home")})
+    said = run.stdout + run.stderr
+    assert said.count("activity-demo-20260301T000000Z.xml is not") == 1, said
+
+
+@pytest.mark.parametrize("left", ["a row out", "no snapshot"])
+def test_a_stop_after_the_fold_says_what_the_fold_warned_of(tmp_path, monkeypatch, clock, left):
+    """A fold's warnings are said once only: the next sync folds nothing. So a
+    stop after the fold says them as a sync that lands does, after the stop: a
+    row the folded statement left out, and a snapshot of the fold's rows that
+    could not be taken."""
+    import re
+
+    from conftest import DEMO_STATEMENT, as_real
+
+    from optjournal import sync as mod
+    from optjournal.jobs import Context, Role, job_for
+    from optjournal.outcome import Cause
+
+    home = Home(tmp_path / "journal.db", tmp_path / "raw")
+    home.archive.mkdir()
+    archived = as_real(DEMO_STATEMENT, home.archive)
+    if left == "a row out":
+        damaged, n = re.subn(r'(<Trade [^>]*?)\stradeID="[^"]*"', r"\1",
+                             archived.read_text(encoding="utf-8"), count=1)
+        assert n == 1, "premise: a Trade row to leave its id out of"
+        archived.write_text(damaged, encoding="utf-8")
+        warning = "1 Trade row without trade_id: not stored"
+    else:
+        (tmp_path / SNAPSHOTS).write_text("a file where the snapshot folder goes",
+                                          encoding="utf-8")
+        warning = "the journal could not be snapshotted: "
+    clock["t"] = _noon(date(2026, 3, 2))
+
+    def fetch(*_a, **_k):
+        raise flex.FlexUnreachable("IBKR did not answer")
+
+    monkeypatch.setattr(mod, "fetch", fetch)
+    outcome = runner.run_job(job_for(Role.SYNC), ctx=Context(home, query_id="7000001"))
+    assert outcome.cause is Cause.TRANSIENT
+    assert outcome.detail.startswith(
+        f"Ingested 1 archived statement first. IBKR did not answer. {warning}"), outcome.detail
 
 
 def test_a_fold_that_left_a_file_unread_fails_the_sync_whatever_stopped_it_after(
@@ -1347,10 +1421,10 @@ def test_the_history_block_lists_the_requests_the_import_makes(tmp_path, monkeyp
 
 
 def test_a_history_import_waits_for_a_statement_and_spends_nothing(tmp_path, monkeypatch, clock):
-    """With no Activity Statement in the journal or its archive, the import has no
-    oldest statement to reach back from, the one rule the scheduler's import waits
-    on too: the page offers no import and says why, and a run asks IBKR nothing
-    and is no attempt, so the import after the first sync is still owed."""
+    """With no Activity Statement in the journal, the import has no oldest
+    statement to reach back from, the one rule the scheduler's import waits on
+    too: the page offers no import and says why, and a run asks IBKR nothing and
+    is no attempt, so the import after the first sync is still owed."""
     from conftest import connect_migrated
 
     from optjournal import ledger
@@ -1358,7 +1432,6 @@ def test_a_history_import_waits_for_a_statement_and_spends_nothing(tmp_path, mon
     from optjournal.jobs import Context, Role, job_for
 
     home = Home(tmp_path / "journal.db", tmp_path / "raw")
-    home.archive.mkdir()
     clock["t"] = _noon(date(2026, 3, 2))
     asked: list[str] = []
 

@@ -299,10 +299,10 @@ def link(
 
     applied: list[tuple[int, tuple[str, str]]] = []
     for a, b in links:
-        ia, ib = holder.get(str(a)), holder.get(str(b))
+        ia, ib = holder.get(a), holder.get(b)
         if ia is not None and ib is not None:
             union(ia, ib)
-            applied.append((ia, (str(a), str(b))))
+            applied.append((ia, (a, b)))
 
     members = _members(find, len(episodes))
     links_of_root: dict[int, list[tuple[str, str]]] = {}

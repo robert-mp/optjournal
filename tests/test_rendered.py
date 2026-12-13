@@ -21,6 +21,7 @@ import html
 import json
 import re
 import shutil
+import sys
 import urllib.request
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
@@ -938,9 +939,10 @@ def test_a_choice_that_cannot_be_pressed_says_why(tmp_path):
 #: computed style. Everything is read before the record is added (it is one long
 #: line), and before the presses at the end: the symbol names let wrap, for the room
 #: their cells give them; the view options opened, for the currency toggle's width
-#: and the trade types; a replay's scrubber moved through every bar and its play
-#: button pressed twice, for its control row; and the kicker lengthened, for the Net
-#: P&L beside it.
+#: and the trade types; a replay's scrubber moved through every bar, for its control
+#: row and which event cards each bar shows, its play button pressed twice, for its
+#: control row and its label, and an event card clicked, for the card it parks over
+#: the chart; and the kicker lengthened, for the Net P&L beside it.
 _MEASURE = """
 setTimeout(() => {
   const page = document.documentElement;
@@ -1090,21 +1092,38 @@ setTimeout(() => {
   const scrub = document.getElementById("rscrub");
   measured.sought = [];
   measured.readouts = [];
+  measured.strip = [];
   for (let bar = 0; scrub && bar <= Number(scrub.max); bar++) {
     scrub.value = String(bar);
     scrub.dispatchEvent(new Event("input", {bubbles: true}));
     measured.sought.push([row.getBoundingClientRect().width, row.getBoundingClientRect().height]);
     const read = document.getElementById("rread");
     measured.readouts.push([text(read).width, oneLine(read)]);
+    measured.strip.push([bar, all("[data-rts]").map((card) => [Number(card.dataset.rseek),
+      css(card).visibility])]);
   }
   /* Play pressed and pressed again: the button's label and width and the row's
-     height, paused and then playing. */
+     height, the shown label's place in the button, and the button's height with
+     the seek buttons' beside it, paused and then playing. */
   const play = document.querySelector("[data-rplay]");
+  const seeks = row ? all(".rbtn:not(.rplay)", row) : [];
   measured.played = [];
   for (let press = 0; play && press < 2; press++) {
-    measured.played.push([play.innerText.trim(), play.getBoundingClientRect().width,
-      row.getBoundingClientRect().height]);
+    const button = play.getBoundingClientRect();
+    const label = [...play.children].find((el) => css(el).visibility === "visible")
+      ?.getBoundingClientRect();
+    measured.played.push([play.innerText.trim(), button.width, row.getBoundingClientRect().height,
+      label ? [label.left - button.left, label.top - button.top] : null,
+      [button.height, ...seeks.map((el) => el.getBoundingClientRect().height)]]);
     play.click();
+  }
+  /* The parked card's display, then an event card clicked and the card it raises. */
+  const parked = document.getElementById("rfocus"), event = document.querySelector("[data-rts]");
+  measured.parked = [];
+  if (parked && event) {
+    measured.parked.push([css(parked).display, null]);
+    event.click();
+    measured.parked.push([css(parked).display, parked.querySelector(".ft")?.textContent]);
   }
   /* The header's Net P&L and its lines once the kicker says the longest it writes,
      four names and a count. Lines by their tops: at the figure's line height two
@@ -1143,16 +1162,24 @@ def measuring(tmp_path, monkeypatch):
 
 def _measure(url: str, width: int = 1440) -> dict:
     """`url` drawn in a window `width` wide, as `_MEASURE` records it. A launch that
-    draws nothing is tried once more before the tests that read it skip: `measured`
-    makes dozens, and one slow launch would otherwise skip all of them."""
+    draws nothing, or dumps the page before `_MEASURE` ran, is tried once more:
+    `measured` makes dozens, and one slow launch would otherwise take every test
+    that reads it."""
     flag = f"--window-size={width},900"
     shown = browser.render(url, flag)
-    return _measured_in(render(url, flag) if isinstance(shown, str) else shown)
+    if isinstance(shown, str) or not _measurement(shown):
+        shown = render(url, flag)
+    assert _measurement(shown), f"{url} at {width}px was dumped twice before it measured itself"
+    return _measured_in(shown)
+
+
+def _measurement(shown) -> list[_Element]:
+    """The element `_MEASURE` leaves, or none on a page dumped before it ran."""
+    return [el for el in _elements(shown) if el.attrs.get("id") == "measured"]
 
 
 def _measured_in(shown) -> dict:
-    out = next(el for el in _elements(shown) if el.attrs.get("id") == "measured")
-    return json.loads(html.unescape(out.text))
+    return json.loads(html.unescape(_measurement(shown)[0].text))
 
 
 #: A phone, and the narrowest window the shell is not reflowed for (`max-width:760px`).
@@ -1358,7 +1385,7 @@ def test_a_replays_control_row_keeps_its_height_as_its_readout_changes(measured)
     assert all(len({label for label, *_ in states}) == 2 for states in played.values()), (
         f"pressing play did not change its label: {played}")
     moved = {key: states for key, states in played.items()
-             if len({(width, height) for _, width, height in states}) > 1}
+             if len({(width, height) for _, width, height, *_ in states}) > 1}
     assert not moved, f"play's label, its width and the row's height, as pressed: {moved}"
     phone = measured["replay", _NARROW[0]]["readouts"]
     assert {whole for _, whole in phone} == {True, False}, (
@@ -1368,8 +1395,55 @@ def test_a_replays_control_row_keeps_its_height_as_its_readout_changes(measured)
     if not min(widths) < near["room"] < max(widths):
         # The room is a font's measure: Linux CI's fonts leave every readout wider
         # than it, so the case the near-break width stands for cannot be built there.
+        # On macOS, drawn in the faces the page serves, it is built, so there a room
+        # outside them is the page's doing: its row, or a face it no longer serves.
+        assert sys.platform != "darwin", (
+            "the room the row leaves a readout is not between its narrowest and widest: "
+            f"{(min(widths), near['room'], max(widths))}")
         pytest.skip("the room the row leaves a readout is not between its narrowest and "
                     f"widest with these fonts: {(min(widths), near['room'], max(widths))}")
+
+
+def test_play_holds_its_two_labels_in_one_cell_as_tall_as_the_buttons_beside_it(measured):
+    """Play's labels share one cell, the one not showing hidden. In a cell each they
+    stack, so the button stands taller than the seek buttons beside it and its label
+    drops a line when pressed; laid out inline, they sit side by side, so the label
+    moves sideways. Paused and playing, the label shows in one place, and play is
+    as tall as its neighbours."""
+    played = {key: page["played"] for key, page in measured.items() if key[0] == "replay"}
+    assert played and all(len(states) == 2 and all(len(heights) == 3 for *_, heights in states)
+                          for states in played.values()), played
+    moved = {key: [place for *_, place, _ in states] for key, states in played.items()
+             if states[0][3] is None or states[0][3] != states[1][3]}
+    assert not moved, f"play's shown label as (left, top) in it, paused and playing: {moved}"
+    tall = {key: [heights for *_, heights in states] for key, states in played.items()
+            if any(max(heights) - min(heights) > 0.5 for *_, heights in states)}
+    assert not tall, f"play's height, then the seek buttons', paused and playing: {tall}"
+
+
+def test_a_replay_shows_what_the_classes_its_script_sets_reveal(measured):
+    """The event strip, the parked card and play's label are each shown by a class
+    the replay's script sets, which only a browser paints by app.css's rules. Moved
+    through every bar, a card is visible from the bar it seeks to on and hidden
+    before it; play reads "▶ play" paused and "❚❚ pause" playing; and the card over
+    the chart is hidden until an event card clicked raises it."""
+    pages = {key: page for key, page in measured.items()
+             if any(cards for _, cards in page["strip"])}
+    assert {key[0] for key in pages} == {"replay"}, sorted(pages)
+    seen = {(key, bar >= seek, visibility) for key, page in pages.items()
+            for bar, cards in page["strip"] for seek, visibility in cards}
+    wrong = {(key, reached, visibility) for key, reached, visibility in seen
+             if visibility != ("visible" if reached else "hidden")}
+    assert not wrong, f"event cards, as (page, reached, visibility): {sorted(wrong)}"
+    assert {(reached, visibility) for _, reached, visibility in seen} == {
+        (True, "visible"), (False, "hidden")}, "no bar before an event, or none after it"
+    labels = {key: [label for label, *_ in page["played"]] for key, page in pages.items()}
+    assert all(said == ["▶ play", "❚❚ pause"] for said in labels.values()), (
+        f"play's label, paused and then playing: {labels}")
+    parked = {key: page["parked"] for key, page in pages.items()}
+    assert all([display for display, _ in states] == ["none", "flex"] and states[1][1]
+               for states in parked.values()), (
+        f"the card over the chart, as (display, title) before and after a click: {parked}")
 
 
 def test_a_signed_figure_wears_its_signs_hue_wherever_it_lands(measured):

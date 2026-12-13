@@ -44,3 +44,22 @@ test("the companion keeps the levels it was last sent across a reload", async ()
   await import("../../src/optjournal/static/companion.js?reloaded");
   assert.match(comp.innerHTML, /SPX 7710\.50[\s\S]*call sold[\s\S]*7800[\s\S]*put sold[\s\S]*7600/);
 });
+
+test("the companion moves no level for a message from another origin", async () => {
+  const comp = { innerHTML: "", scrollWidth: 0, offsetHeight: 0 };
+  const heard = {};
+  const location = { hash: "#spx=7706.03&call=7780&theme=ledger", pathname: "/companion",
+    origin: "http://x" };
+  Object.assign(globalThis, {
+    location,
+    history: { replaceState(s, t, url) { location.hash = url.slice(url.indexOf("#")); } },
+    document: { documentElement: { dataset: {} }, fonts: { ready: new Promise(() => {}) },
+      getElementById: (id) => (id === "comp" ? comp : null) },
+    window: { addEventListener: (type, listen) => { heard[type] = listen; } },
+  });
+  await import("../../src/optjournal/static/companion.js?elsewhere");
+  const drawn = comp.innerHTML;
+  heard.message({ origin: "http://elsewhere", data: { spx: "1", call: "2", put: "3" } });
+  assert.deepEqual([location.hash, comp.innerHTML === drawn],
+    ["#spx=7706.03&call=7780&theme=ledger", true]);
+});

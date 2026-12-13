@@ -216,13 +216,6 @@ def test_the_position_book_never_adds_unrealised_pnl_across_currencies():
     assert "unrealised (base ccy)" in out and "-10.00" in out
 
 
-def test_an_empty_watchlist_says_so_rather_than_raising():
-    """The watchlist's empty state is a sentence naming the command that fills it,
-    which is this report's whole answer on a fresh journal."""
-    assert "`optjournal watch" in render_watchlist([], rules_data(), watch="optjournal watch",
-                                                   bars="optjournal bars")
-
-
 # ------------------------------------------------------------ the watchlist
 #
 # `render_watchlist` holds a literal header list beside an align string, the shape
@@ -541,22 +534,33 @@ def _count(db: Path, table: str) -> int:
 
 @pytest.fixture
 def demo_journal(tmp_path, capsys) -> tuple[Path, Path, str]:
-    """A demo archive and journal, and what `optjournal demo` said building them."""
-    out, db = tmp_path / "demo", tmp_path / "demo.db"
+    """A demo archive and journal, in a folder whose name holds a space as the
+    macOS home's does, and what `optjournal demo` said building them."""
+    support = tmp_path / "Application Support"
+    out, db = support / "demo", support / "demo.db"
     code, said = _report(capsys, "demo", "--out", str(out), "--db", str(db))
     assert code == 0
     return out, db, said
 
 
+def _advised(said: str, command: str) -> list[str]:
+    """The `optjournal <command>` a report advises, as a shell reads it."""
+    (line,) = [line.strip() for line in said.splitlines()
+               if f"optjournal {command} " in line]
+    return shlex.split(line.split("`")[1] if "`" in line else line)
+
+
 def test_demo_reports_what_it_built_and_how_to_serve_it(demo_journal, capsys):
+    from optjournal.cli import build_parser, cmd_bars
+
     out, db, said = demo_journal
     (statement,) = statement_files(out)
     assert f"wrote {statement.name}  ({statement.stat().st_size:,} bytes)" in said
     assert (f"  {_count(db, 'trades')} fills, {_count(db, 'cash_transactions')} cash"
             f" rows, 4 open positions, {_count(db, 'equity_summaries')} NAV rows") in said
     assert f"  {_count(db, 'watchlist')} watched symbol(s) added" in said
-    assert said.rstrip().endswith(f"--db {db} --archive {out} --port 8766"), said
-    assert f"`optjournal bars --db {db} --archive {out}`" in said, (
+    bars = build_parser().parse_args(_advised(said, "bars")[1:])
+    assert (bars.func, bars.db, bars.archive) == (cmd_bars, db, out), (
         "the advised bars run names the demo's archive, or it takes the real "
         "journal's job lock")
 
@@ -573,12 +577,10 @@ def test_the_demo_report_serves_the_demo_beside_the_real_app(demo_journal, monke
 
     monkeypatch.delenv(PORT_ENV, raising=False)
     _out, _db, said = demo_journal
-    (line,) = [line.strip() for line in said.splitlines()
-               if line.strip().startswith(f"optjournal {SERVE} ")]
-    command = line.split()
+    command = _advised(said, SERVE)
     args = build_parser().parse_args(command[1:])
     assert (args.func, args.db, args.archive, args.port) == (
-        cmd_serve, _db, _out, DEFAULT_PORT + 1), line
+        cmd_serve, _db, _out, DEFAULT_PORT + 1), command
     assert PORT_FLAG in command
 
 

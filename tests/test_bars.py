@@ -1,12 +1,13 @@
 """Price bars: the parser, the windows, and the write.
 
-No test here touches the network. The parser is exercised against a captured
-response shape and the backfill against an injected fetch, so the suite stays
-offline and deterministic.
+No test here touches the network. The parser is exercised against replies built
+in the shape the endpoint returns (`_chart`) and the backfill against an injected
+fetch, so the suite stays offline and deterministic.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import urllib.error
 from datetime import UTC, date, datetime, timedelta
@@ -207,7 +208,10 @@ def _quote_payload(**meta):
     ({"unexpected": True}, "response was not a chart payload"),
     ({"chart": {"error": {"code": "Not Found"}, "result": None}}, "source reported 'Not Found'"),
     ({"chart": {"error": None, "result": []}}, "response carried no result"),
-], ids=["not-a-chart", "source-error", "no-result"])
+    ({"chart": {"error": None, "result": "x"}}, "'result' was not a list"),
+    ({"chart": {"error": None, "result": ["x"]}}, r"'result'\[0\] was not an object"),
+], ids=["not-a-chart", "source-error", "no-result", "results-not-a-list",
+        "result-not-an-object"])
 def test_both_readers_of_a_chart_reply_refuse_its_envelope_alike(payload, says):
     """Bars and quotes come from one url, so a reply that is not a chart is read
     one way by both, each naming what it asked for."""
@@ -215,6 +219,58 @@ def test_both_readers_of_a_chart_reply_refuse_its_envelope_alike(payload, says):
         parse_chart(payload, symbol="X", bar_size=BarSize.DAILY)
     with pytest.raises(Malformed, match=f"^X quote: {says}$"):
         parse_quote(payload, symbol="X")
+
+
+@pytest.mark.parametrize(("result", "says"), [
+    ({"timestamp": 1786114800}, "'timestamp' was not a list"),
+    ({"timestamp": ["x"], "indicators": {"quote": [{"close": [1.0]}]}},
+     "timestamp 'x' is not a number"),
+    ({"timestamp": [1786114800], "indicators": ["x"]}, "'indicators' was not an object"),
+    ({"timestamp": [1786114800], "indicators": {"quote": {"close": [1.0]}}},
+     "'quote' was not a list"),
+    ({"timestamp": [1786114800], "indicators": {"quote": ["x"]}},
+     r"'quote'\[0\] was not an object"),
+    ({"timestamp": [1786114800], "indicators": {"quote": [{"close": 1.0}]}},
+     "'close' was not a list"),
+], ids=["timestamp-a-number", "timestamp-text", "indicators-a-list", "quote-an-object",
+        "quote-text", "column-a-number"])
+def test_bars_of_another_shape_are_a_malformed_reply_not_a_crash(result, says):
+    """Every caller of the reader catches a `FetchError`, so that one symbol the
+    source answers oddly fails alone, as the iv and earnings readers make theirs.
+    A part left out is a gap, and one of another shape is no chart."""
+    with pytest.raises(Malformed, match=f"^X 1d: {says}$"):
+        parse_chart({"chart": {"error": None, "result": [result]}},
+                    symbol="X", bar_size=BarSize.DAILY)
+
+
+def test_a_quote_whose_meta_is_of_another_shape_is_a_malformed_reply_not_a_crash():
+    with pytest.raises(Malformed, match="^X quote: 'meta' was not an object$"):
+        parse_quote({"chart": {"error": None, "result": [{"meta": ["x"]}]}}, symbol="X")
+
+
+#: Stamps a JSON reply can carry that are numbers to Python and no instant: its
+#: `json` reads NaN and Infinity, and a second outside the calendar is no day.
+_NO_INSTANT = [json.loads("NaN"), json.loads("Infinity"), json.loads("-Infinity"),
+               10**15, -10**12]
+_NO_INSTANT_IDS = ["nan", "infinity", "-infinity", "year-31690708", "year--29719"]
+
+
+@pytest.mark.parametrize("bar_size", [BarSize.DAILY, BarSize.HOURLY])
+@pytest.mark.parametrize("stamp", _NO_INSTANT, ids=_NO_INSTANT_IDS)
+def test_a_bar_stamped_at_no_instant_is_a_malformed_reply_not_a_crash(stamp, bar_size):
+    """A stamp is read as the instant its bar is filed under, so one the clock
+    cannot place is no chart, as a stamp that is not a number is."""
+    with pytest.raises(Malformed, match=rf"^X {bar_size}: timestamp .+ is not an instant$"):
+        parse_chart(_chart([stamp], open=[1.0], close=[1.0]), symbol="X", bar_size=bar_size)
+
+
+@pytest.mark.parametrize("stamp", _NO_INSTANT, ids=_NO_INSTANT_IDS)
+def test_a_quote_timed_at_no_instant_is_undated(stamp):
+    """A quote's time that names no instant is no time, as one that is not a
+    number is, so its price goes with it (see `parse_quote`)."""
+    quote = parse_quote(_quote_payload(regularMarketPrice=10.0, regularMarketTime=stamp,
+                                       chartPreviousClose=9.0), symbol="X")
+    assert (quote.price, quote.at, quote.previous_close) == (None, None, 9.0)
 
 
 @pytest.mark.parametrize("value", [True, "330.9"], ids=["boolean", "string"])
@@ -602,12 +658,14 @@ def test_replay_picks_the_granularity_the_backfill_stored(conn):
     """The chart must ask for what the manifest wrote. Both read `marketdata.window`
     over the span the chart draws, a card's (`barplan.bars_manifest`), so a short
     trade gets hourly and a long one daily by construction rather than by
-    coincidence.
+    coincidence. Both grids are stored, so the one drawn is the one chosen.
     """
     _option_trade(conn, conid="OPT1", symbol="AAA  260101P00100000",
                   underlying="AAA", ucid="U1", date="2026-01-05", trade_id="o1")
     upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1h", source="yahoo",
                 bars=[_bar(_ts("2026-01-06"), 50.0), _bar(_ts("2026-01-07"), 51.0)])
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(_ts("2026-01-06"), 60.0), _bar(_ts("2026-01-07"), 61.0)])
     got = _replay(conn, "AAA", opened_at="2026-01-05", closed_at="2026-01-12")
     assert got.bar_size == "1h"
     assert got.conid == "U1"
@@ -851,22 +909,6 @@ def test_replay_draws_the_grid_fetched_for_a_hold_past_the_hourly_reach(conn):
     assert got.bar_size in fetched
 
 
-def test_a_snapshot_only_window_is_not_trimmed(conn):
-    """Nothing to be context FOR: with no entry date, everything held is the
-    answer rather than a slice around a window that does not exist.
-    """
-    bars = [_bar(_ts("2025-02-03") + n * DAY, 10.0 + n) for n in range(30)]
-    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d",
-                source="yahoo", bars=bars)
-    conn.execute(
-        "INSERT INTO securities (conid, symbol, underlying_symbol, underlying_conid,"
-        " raw, updated_at) "
-        "VALUES ('OPTY', 'AAA  270101C00700000', 'AAA', 'U1', '{}', 'now')"
-    )
-    got = _replay(conn, "AAA", opened_at=None, closed_at=None)
-    assert len(got.points) == 30
-
-
 def test_a_snapshot_only_window_draws_its_most_recent_bars(conn):
     """Three years of daily bars around a position held for one is a different
     chart, and with no entry date there is no window to trim to: it draws the
@@ -947,7 +989,6 @@ def test_a_watched_symbol_once_traded_keeps_its_bars_under_one_key(conn):
     stamp only the watch key holds moves, and a name no trade has named stays
     under its watch key.
     """
-    add_statement(conn)
     _option_trade(conn, conid="C1", symbol="NVDA  260918P00195000",
                   underlying="NVDA", ucid="4815747", date="2026-08-10",
                   trade_id="t1")
@@ -1030,7 +1071,6 @@ def test_a_watched_name_two_conids_claim_is_read_as_one_series(conn):
     sessions only the watch key held among them."""
     from optjournal.watchlist import watchlist_data
 
-    add_statement(conn)
     days = ["2026-08-03", "2026-08-04", "2026-08-05"]
     fetched = [_et_bar(day, 9, 100.0 + n) for n, day in enumerate(days)][1:]
     upsert_bars(conn, conid="watch:NVDA", symbol="NVDA", bar_size=BarSize.DAILY,
@@ -1216,6 +1256,73 @@ def test_backfill_collects_failures_without_abandoning_the_book(conn):
     assert outcome.failures, "the failure was swallowed"
     assert outcome.written >= 1, "one failure abandoned the whole run"
     assert not calls[-1].startswith("AAA "), calls
+
+
+def test_a_contract_the_source_answers_in_another_shape_fails_alone(conn, monkeypatch):
+    """The source is an unofficial endpoint, so a reply for one contract may come
+    back as something other than a chart. That contract's window fails, named,
+    and the rest of the book is still fetched and stored."""
+    _option_trade(conn, conid="C1", symbol="AAA  260101P00100000",
+                  underlying="AAA", ucid="U1", date="2026-01-05", trade_id="t1")
+
+    def reply(url, *, what):
+        if "/AAA260101P00100000?" in url:
+            return {"chart": {"error": None, "result": ["x"]}}
+        return _chart([1767623400], open=[100.0], close=[100.0])
+
+    monkeypatch.setattr(marketdata, "get_json", reply)
+    outcome = backfill_bars(journal_path(conn), fetch=marketdata.fetch_bars,
+                            now=datetime(2026, 2, 1, tzinfo=UTC))
+    assert [failure.partition(":")[0] for failure in outcome.failures] == [
+        "AAA  260101P00100000 1d"]
+    assert outcome.written >= 1, "one odd reply abandoned the whole run"
+
+
+def test_a_contract_the_source_stamps_at_no_instant_fails_alone(conn, monkeypatch):
+    """A bar stamped NaN, which Python's `json` reads as a number, fails its
+    contract's window as a reply of another shape does, and the rest of the book
+    is still fetched and stored."""
+    _option_trade(conn, conid="C1", symbol="AAA  260101P00100000",
+                  underlying="AAA", ucid="U1", date="2026-01-05", trade_id="t1")
+
+    def reply(url, *, what):
+        if "/AAA260101P00100000?" in url:
+            return json.loads('{"chart": {"error": null, "result": [{"timestamp": [NaN],'
+                              ' "indicators": {"quote": [{"close": [1.0]}]}}]}}')
+        return _chart([1767623400], open=[100.0], close=[100.0])
+
+    monkeypatch.setattr(marketdata, "get_json", reply)
+    outcome = backfill_bars(journal_path(conn), fetch=marketdata.fetch_bars,
+                            now=datetime(2026, 2, 1, tzinfo=UTC))
+    assert [failure.partition(":")[0] for failure in outcome.failures] == [
+        "AAA  260101P00100000 1d"]
+    assert outcome.written >= 1, "one odd reply abandoned the whole run"
+
+
+def test_a_symbol_the_source_quotes_in_another_shape_fails_alone(tmp_path, monkeypatch):
+    """One watched symbol's odd reply blanks its own row of the quote refresh, as a
+    failed request does, and the others are quoted."""
+    from dataclasses import replace
+
+    from optjournal.db import open_journal
+    from optjournal.feeds import Feeds
+    from optjournal.watchlist import quotes
+
+    def reply(url, *, what):
+        if "/BBB?" in url:
+            return {"chart": {"error": None, "result": [{"meta": ["x"]}]}}
+        return _quote_payload(regularMarketPrice=10.0, regularMarketTime=1786114925)
+
+    db = tmp_path / "j.db"
+    with open_journal(db) as watched:
+        watched.executemany("INSERT INTO watchlist (symbol, added_at, earnings_checked_at)"
+                            " VALUES (?, 'x', ?)",
+                            [(s, datetime.now(UTC).isoformat()) for s in ("AAA", "BBB")])
+        watched.commit()
+    monkeypatch.setattr(marketdata, "get_json", reply)
+    feeds = replace(Feeds.offline(), quote=marketdata.fetch_quote, ranks=lambda symbols: {})
+    asked = quotes(db, feeds)
+    assert (sorted(asked["quotes"]), asked["failed"]) == (["AAA"], ["BBB"])
 
 
 def test_backfill_counts_an_empty_series_as_skipped_not_failed(conn):
@@ -1504,8 +1611,19 @@ def test_an_occ_symbol_says_its_contract_padded_or_not_and_nothing_else_does():
         root="SPXW", expiry="2026-08-31", right="P", strike=7495.0)
     assert option_parts("SNDK  270115P00066250").strike == 66.25
     for other in ("TSLA", "^GSPC", "AAA OPT1", "260904P00270000", "TSLA  261304P00270000",
-                  "TSLA  260904X00270000", ""):
+                  "TSLA  260904X00270000", "TSLA  260904P0027000²", ""):
         assert option_parts(other) is None, other
+
+
+def test_a_series_stored_under_a_symbol_that_only_looks_like_an_option_is_none(conn):
+    """Every state read looks through the stored daily series for the options among
+    them. A symbol whose strike ends in a superscript two, a digit to `str.isdigit`
+    and none to `int`, names no contract, and the options beside it are found."""
+    for conid, symbol in (("C1", "TSLA  260904P00270000"), ("C2", "TSLA  260904P0027000²")):
+        upsert_bars(conn, conid=conid, symbol=symbol, bar_size="1d", source="yahoo",
+                    bars=[_bar(1786114800)])
+    assert option_series(conn) == {
+        ("TSLA", "2026-09-04"): {"C1": option_parts("TSLA  260904P00270000")}}
 
 
 def test_a_contract_the_journal_names_is_spelled_as_a_statement_spells_one():

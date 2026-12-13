@@ -329,6 +329,31 @@ def test_every_block_of_a_file_in_raw_gets_a_provenance_row_on_open(tmp_path):
                      "equity_summaries", "statements"}
 
 
+@pytest.mark.parametrize("damaged", [
+    pytest.param(lambda real: b"<FlexQueryResponse", id="not XML"),
+    pytest.param(lambda real: real.replace(b"'utf-8'", b"'utf-9'", 1),
+                 id="an encoding no codec reads"),
+    pytest.param(lambda real: real.replace(b"'utf-8'", b"'shift_jis'", 1),
+                 id="a multi-byte encoding"),
+])
+def test_a_file_in_raw_that_does_not_read_keeps_the_provenance_row_it_had(tmp_path, damaged):
+    """A file the open cannot read, here the one the journal's row names, is read
+    as the statement reader reads it, as unreadable, and its row is kept as it was:
+    the journal opens migrated."""
+    from conftest import DEMO_STATEMENT
+
+    path = copied("v0.5.4", tmp_path)
+    with closing(sqlite3.connect(path)) as conn:
+        (name,) = conn.execute("SELECT source_file FROM statements").fetchone()
+        before = conn.execute("SELECT account_id, from_date, to_date FROM statements"
+                              ).fetchall()
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / name).write_bytes(damaged(DEMO_STATEMENT.read_bytes()))
+    with closing(sqlite3.connect(opened(path))) as conn:
+        assert conn.execute("SELECT account_id, from_date, to_date, date_opened"
+                            " FROM statements").fetchall() == [(*before[0], None)]
+
+
 def test_a_window_a_release_marked_asked_is_one_of_the_asked_windows_after_the_open(tmp_path):
     """A release marked a window asked of the price source with an all-null
     `asked` bar in `price_bars`. The open records the window in `asked_windows`,

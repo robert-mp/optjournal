@@ -110,7 +110,7 @@ def _columns(shape: Any) -> dict[str, Any]:
     """A seam shape as the row it names: each field under its column, and `raw` as
     the JSON its column holds."""
     row = {f.name: getattr(shape, f.name) for f in fields(shape)}
-    row["raw"] = json.dumps(shape.raw, default=str, sort_keys=True)
+    row["raw"] = json.dumps(shape.raw, sort_keys=True)
     return row
 
 

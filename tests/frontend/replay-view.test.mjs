@@ -366,6 +366,7 @@ test("a redraw during playback carries on from where the loop stood", () => {
   frame(0); frame(10);
   assert.ok(drawnX() >= stood, "it went back to the rounded scrubber");
   one("[data-rplay]").fire("click");
+  assert.ok(!one("[data-rplay]").classList.contains("playing"), "the paused button still reads pause");
   redraw();
   assert.ok(!playing(), "a parked replay started");
 });

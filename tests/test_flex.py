@@ -207,23 +207,6 @@ def test_force_bypasses_the_cooldown_deliberately(tmp_path, monkeypatch):
         flex.fetch("7000001", archive_dir=tmp_path, force=True)
 
 
-def test_an_unparseable_timestamp_does_not_wedge_fetching(tmp_path, monkeypatch):
-    """A corrupt state file must fail open, not lock the archive out forever.
-
-    The file is written by us, so a bad value means something went wrong locally.
-    Failing open costs one request, while failing closed would make the tool
-    permanently unusable with no way to tell why. Reaching the keyring is getting
-    past the guard.
-    """
-    def no_token(*_a, **_k):
-        raise keychain.TokenMissing("reached the keyring")
-
-    monkeypatch.setattr(flex, "read_token", no_token)
-    flex._write_state(tmp_path, {"7000001": {"last_fetch": "not-a-timestamp"}})
-    with pytest.raises(keychain.TokenMissing):
-        flex.fetch("7000001", archive_dir=tmp_path)
-
-
 @pytest.mark.parametrize("entry", ["2026-10-21T17:59:00", {"last_fetch": 5}, ["x"],
                                    {"last_fetch": "not-a-timestamp"}],
                          ids=["string", "number", "list", "unparseable"])
@@ -231,7 +214,9 @@ def test_a_damaged_entry_is_damage_to_every_reader_of_the_fetch_log(tmp_path, mo
                                                                     entry):
     """The fetch log's readers agree on what a damaged entry is: the collection
     status names it, the Sync button reads no fetch, and the fetch fails open past
-    it, as for a stamp that does not read."""
+    it. The log is ours, so damage means something went wrong here: failing open
+    costs one request, where failing closed would lock the archive out for good
+    with no way to tell why."""
     import json
 
     def no_token(*_a, **_k):
@@ -241,6 +226,25 @@ def test_a_damaged_entry_is_damage_to_every_reader_of_the_fetch_log(tmp_path, mo
     (tmp_path / ".fetch-state.json").write_text(json.dumps({"7000001": entry}),
                                                 encoding="utf-8")
     assert "7000001" in (flex.fetch_log_damage(tmp_path) or "")
+    assert flex.sync_data(tmp_path, "7000001") == {
+        "last_fetch": None, "cooldown_s": ibkr.ACTIVITY.cooldown_s, "cooldown_ends": None}
+    with pytest.raises(keychain.TokenMissing):
+        flex.fetch("7000001", archive_dir=tmp_path)
+
+
+@pytest.mark.parametrize("body", [b"{not json", b'{"7000001": {"last_fetch": "\xff"}}'],
+                         ids=["not json", "not utf-8"])
+def test_a_fetch_log_that_does_not_read_is_damage_to_every_reader(tmp_path, monkeypatch,
+                                                                  body):
+    """A fetch log damaged whole, down to bytes that are not text, fails open as a
+    damaged entry does: the collection status names it, the Sync button reads no
+    fetch, and the fetch goes on past it."""
+    def no_token(*_a, **_k):
+        raise keychain.TokenMissing("reached the keyring")
+
+    monkeypatch.setattr(flex, "read_token", no_token)
+    (tmp_path / ".fetch-state.json").write_bytes(body)
+    assert ".fetch-state.json" in (flex.fetch_log_damage(tmp_path) or "")
     assert flex.sync_data(tmp_path, "7000001") == {
         "last_fetch": None, "cooldown_s": ibkr.ACTIVITY.cooldown_s, "cooldown_ends": None}
     with pytest.raises(keychain.TokenMissing):
@@ -722,3 +726,22 @@ def test_a_forced_fetch_of_the_querys_own_period_still_starts_the_cooldown(tmp_p
     flex.fetch("7000001", archive_dir=tmp_path, force=True)
     with pytest.raises(flex.FetchCooldown):
         flex.fetch("7000001", archive_dir=tmp_path)
+
+
+def test_any_fetch_that_lands_mends_a_damaged_entry_of_another_query(tmp_path,
+                                                                     monkeypatch):
+    """An entry damaged under a query no longer in force (an old id, a confirm id
+    since cleared) is mended by the next fetch of any query, so the collection
+    status stops saying the cooldown is off. Another query's entry that reads is
+    kept: its cooldown still holds."""
+    import json
+
+    _serve(monkeypatch, DEMO_STATEMENT.read_bytes())
+    (tmp_path / ".fetch-state.json").write_text(
+        json.dumps({"7000002": {"last_fetch": "not-a-timestamp"}}), encoding="utf-8")
+    flex.fetch("7000001", archive_dir=tmp_path)
+    assert flex.fetch_log_damage(tmp_path) is None
+    flex.fetch("7000002", archive_dir=tmp_path, force=True)
+    flex.fetch("7000001", archive_dir=tmp_path, force=True)
+    with pytest.raises(flex.FetchCooldown):
+        flex.fetch("7000002", archive_dir=tmp_path)
