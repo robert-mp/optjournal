@@ -8,9 +8,12 @@
 cd "$(dirname "$0")" || exit 1
 
 UV="$(command -v uv 2>/dev/null)"
-if [ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ]; then
-  UV="$HOME/.local/bin/uv"
-fi
+# Where uv's installers put it, which a double-clicked file's PATH need not hold.
+for dir in .local/bin .cargo/bin; do
+  if [ -z "$UV" ] && [ -x "$HOME/$dir/uv" ]; then
+    UV="$HOME/$dir/uv"
+  fi
+done
 if [ -z "$UV" ]; then
   echo "First start: installing uv, the tool that runs optjournal..."
   if ! curl -LsSf https://astral.sh/uv/install.sh | sh; then
@@ -23,7 +26,8 @@ if [ -z "$UV" ]; then
 fi
 export UV
 
-"$UV" run --no-project --python 3.12 launcher/app.py
+# The launcher runs on the interpreter the app does, so a first start fetches one.
+"$UV" run --no-project --python "$(cat .python-version)" launcher/app.py
 status=$?
 if [ "$status" -ne 0 ]; then
   echo

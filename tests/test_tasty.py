@@ -1,8 +1,8 @@
 """tastytrade's IV rank: the credential, the access token, and reading the reply.
 
 Nothing here touches the network or the OS keyring. `urlopen` is a stand-in
-tastytrade, `tasty.keyring` a dict, and every secret is a made-up word, so a
-message that quotes one is caught by name.
+tastytrade under `net`'s one request, `tasty.keyring` a dict, and every secret is
+a made-up word, so a message that quotes one is caught by name.
 
 The reply shape is tastytrade's published OpenAPI definition for
 `GET /market-metrics` (`MarketMetricInfo`), read on 2026-12-10: decimals arrive
@@ -18,20 +18,19 @@ import urllib.error
 
 import pytest
 
-from optjournal import tasty
+from optjournal import net, tasty
+from optjournal.net import FetchError, Malformed
 from optjournal.tasty import (
     Credentials,
     CredentialsMissing,
     CredentialsRefused,
     CredentialsUnreadable,
-    TastyError,
+    IvRank,
     fetch_ranks,
-    parse_metrics,
+    parse_ranks,
+    read_credentials,
     write_credentials,
 )
-
-#: The real one, captured before `conftest._no_tastytrade` replaces it per test.
-READ_CREDENTIALS = tasty.read_credentials
 
 SECRET = "sekrit-client-secret"
 REFRESH = "refresh-token-that-never-expires"
@@ -69,12 +68,20 @@ class _Ring:
         self.held[(service, account)] = value
 
 
+@pytest.fixture(autouse=True)
+def _a_session_per_test():
+    """No test's access token or remembered refusal reaches the next."""
+    tasty.forget_session()
+    yield
+    tasty.forget_session()
+
+
 @pytest.fixture
 def ring(monkeypatch):
-    """The module's own keyring calls, over a dict."""
+    """The module's own keyring calls, over a dict, filed under one account."""
     fake = _Ring()
     monkeypatch.setattr(tasty, "keyring", fake)
-    monkeypatch.setattr(tasty, "read_credentials", READ_CREDENTIALS)
+    monkeypatch.setattr(tasty, "keyring_account", lambda: "me")
     return fake
 
 
@@ -122,7 +129,7 @@ class _Tastytrade:
 @pytest.fixture
 def tastytrade(monkeypatch):
     fake = _Tastytrade()
-    monkeypatch.setattr(tasty.urllib.request, "urlopen", fake)
+    monkeypatch.setattr(net.urllib.request, "urlopen", fake)
     return fake
 
 
@@ -133,11 +140,10 @@ def test_the_rank_is_tastytrades_figure_in_percent_under_the_watchlists_spelling
     """`implied-volatility-index-rank` is the rank their service designates, as a
     decimal string. It is passed on in percent with the level it places and their
     own stamp, keyed as the watchlist spells the symbol."""
-    got = parse_metrics(METRICS, {"SPY": ["SPY"], "BRK/B": ["BRK.B"], "SPCX": ["SPCX"]})
+    got = parse_ranks(METRICS, {"SPY": ["SPY"], "BRK/B": ["BRK.B"], "SPCX": ["SPCX"]})
     assert sorted(got) == ["BRK.B", "SPY"], "a symbol with no rank is left out"
     spy = got["SPY"]
-    assert (spy.symbol, spy.rank, spy.iv_index) == (
-        "SPY", pytest.approx(45.67), pytest.approx(18.24))
+    assert (spy.rank, spy.iv_index) == (pytest.approx(45.67), pytest.approx(18.24))
     assert spy.as_of == 1796914123, "2026-12-10T14:48:43Z, theirs, as an epoch"
     assert got["BRK.B"].rank == pytest.approx(9.12)
 
@@ -150,7 +156,7 @@ def test_a_rank_past_a_hundred_is_passed_on_as_sent():
         {"symbol": "MU", "implied-volatility-index-rank": "1.0431"},
         {"symbol": "QQQ", "implied-volatility-index-rank": 0},
     ]}}
-    got = parse_metrics(payload, {"MU": ["MU"], "QQQ": ["QQQ"]})
+    got = parse_ranks(payload, {"MU": ["MU"], "QQQ": ["QQQ"]})
     assert got["MU"].rank == pytest.approx(104.31)
     assert (got["MU"].iv_index, got["MU"].as_of) == (None, None)
     assert got["QQQ"].rank == 0.0, "a rank of zero is a rank, not an absence"
@@ -160,7 +166,7 @@ def test_a_rank_past_a_hundred_is_passed_on_as_sent():
 def test_a_rank_that_is_not_a_number_is_no_rank(value):
     payload = {"data": {"items": [
         {"symbol": "SPY", "implied-volatility-index-rank": value}]}}
-    assert parse_metrics(payload, {"SPY": ["SPY"]}) == {}
+    assert parse_ranks(payload, {"SPY": ["SPY"]}) == {}
 
 
 @pytest.mark.parametrize("payload", [
@@ -170,8 +176,8 @@ def test_a_rank_that_is_not_a_number_is_no_rank(value):
 def test_a_reply_with_no_items_is_a_failure_and_not_a_watchlist_with_no_ranks(payload):
     """An error page parsed as "nothing is ranked" would cache that answer for
     every symbol for a quarter of an hour."""
-    with pytest.raises(TastyError):
-        parse_metrics(payload, {"SPY": ["SPY"]})
+    with pytest.raises(Malformed):
+        parse_ranks(payload, {"SPY": ["SPY"]})
 
 
 # --- the earnings report in the same reply --------------------------------------
@@ -185,10 +191,10 @@ def _reports(**earnings) -> dict:
 
 def test_an_earnings_report_is_read_with_its_date_and_its_release_time():
     """The date, and when in the day the report is released where tastytrade says,
-    in the words the watchlist already prints, keyed as the watchlist spells the
-    symbol. The shapes are the live reply's, 2026-12-10: an announced report
-    carries a `time-of-day`, a projected one does not, and `estimated` is false on
-    both, so it is not read."""
+    in the words the watchlist prints, keyed as the watchlist spells the symbol.
+    The shapes are the live reply's, 2026-12-10: an announced report carries a
+    `time-of-day`, a projected one does not, and `estimated` is false on both, so
+    it is not read."""
     payload = {"data": {"items": [
         {"symbol": "ORCL", "earnings": {
             "visible": True, "expected-report-date": "2026-12-14",
@@ -204,11 +210,10 @@ def test_an_earnings_report_is_read_with_its_date_and_its_release_time():
             "visible": True, "expected-report-date": "2027-01-28",
             "time-of-day": "BTO"}},
     ]}}
-    got = tasty.parse_earnings(payload, {
+    got = tasty.parse_reports(payload, {
         "ORCL": ["ORCL"], "BRK/B": ["BRK.B"], "MU": ["MU"], "AMD": ["AMD"]})
-    assert got["ORCL"] == tasty.Earnings(
-        symbol="ORCL", day="2026-12-14", timing="after close")
-    assert got["BRK.B"] == tasty.Earnings(symbol="BRK.B", day="2027-02-27", timing=None)
+    assert got["ORCL"] == tasty.EarningsReport(day="2026-12-14", timing="after close")
+    assert got["BRK.B"] == tasty.EarningsReport(day="2027-02-27", timing=None)
     assert (got["MU"].timing, got["AMD"].timing) == ("during market hours", "before open")
 
 
@@ -224,11 +229,11 @@ def test_an_earnings_report_is_read_with_its_date_and_its_release_time():
     {"visible": False, "expected-report-date": "2026-12-14"},
 ])
 def test_a_report_with_no_usable_date_is_no_report(report):
-    assert tasty.parse_earnings(_reports(SPY=report), {"SPY": ["SPY"]}) == {}
+    assert tasty.parse_reports(_reports(SPY=report), {"SPY": ["SPY"]}) == {}
 
 
 def test_a_release_time_code_nobody_knows_is_no_release_time():
-    got = tasty.parse_earnings(
+    got = tasty.parse_reports(
         _reports(AMD={"expected-report-date": "2027-01-28", "time-of-day": "???"}),
         {"AMD": ["AMD"]})
     assert got["AMD"].timing is None
@@ -237,8 +242,8 @@ def test_a_release_time_code_nobody_knows_is_no_release_time():
 def test_earnings_ride_the_same_request_as_the_ranks(stored, tastytrade, monkeypatch):
     """One `/market-metrics` request per ask, with the token already in hand."""
     fetch_ranks(["SPY"])
-    monkeypatch.setattr(tasty, "parse_earnings", lambda payload, asked: {"SPY": "read"})
-    assert tasty.fetch_earnings(["SPY"]) == {"SPY": "read"}
+    monkeypatch.setattr(tasty, "parse_reports", lambda payload, asked: {"SPY": "read"})
+    assert tasty.fetch_reports(["SPY"]) == {"SPY": "read"}
     assert (tastytrade.exchanges(), len(tastytrade.asks())) == (1, 2)
 
 
@@ -246,10 +251,9 @@ def test_earnings_ride_the_same_request_as_the_ranks(stored, tastytrade, monkeyp
 
 
 @pytest.fixture
-def stored(ring, monkeypatch):
+def stored(ring):
     """A machine with the pair saved under the current user."""
-    monkeypatch.setattr(tasty.getpass, "getuser", lambda: "me")
-    write_credentials(SECRET, REFRESH)
+    write_credentials(Credentials(SECRET, REFRESH))
     return ring
 
 
@@ -267,6 +271,8 @@ def test_one_request_ranks_the_whole_watchlist_with_a_token_from_the_stored_pair
     assert asked == "https://api.tastyworks.com/market-metrics?symbols=BRK%2FB,SPCX,SPY"
     assert auth == "Bearer access-1"
     assert agent == agent2 == "optjournal/1.0", "tastytrade rejects a request without one"
+    assert got["SPY"] == IvRank(rank=pytest.approx(45.67), iv_index=pytest.approx(18.24),
+                                as_of=1796914123)
 
 
 def test_an_access_token_is_reused_until_it_nears_its_expiry(stored, tastytrade,
@@ -293,7 +299,7 @@ def test_a_token_tastytrade_no_longer_accepts_is_replaced_once(stored, tastytrad
     assert tastytrade.exchanges() == 2
     assert tastytrade.seen[-1][3] == "Bearer access-2"
     tastytrade.metrics_status = [401, 401]
-    with pytest.raises(TastyError) as failed:
+    with pytest.raises(FetchError) as failed:
         fetch_ranks(["SPY"])
     assert not isinstance(failed.value, CredentialsRefused)
     assert tastytrade.exchanges() == 3
@@ -313,21 +319,20 @@ def test_a_refused_pair_is_remembered_until_new_ones_are_saved(
     with pytest.raises(CredentialsRefused):
         fetch_ranks(["SPY"])
     assert tastytrade.exchanges() == 1, "the refused pair was sent again"
-    write_credentials("a-new-secret", "a-new-refresh-token")
+    write_credentials(Credentials("a-new-secret", "a-new-refresh-token"))
     assert "SPY" in fetch_ranks(["SPY"])
     assert tastytrade.seen[-2][2]["client_secret"] == "a-new-secret"
 
 
-def test_no_stored_pair_is_remembered_until_one_is_saved(ring, tastytrade, monkeypatch):
+def test_no_stored_pair_is_remembered_until_one_is_saved(ring, tastytrade):
     """A reader with no tastytrade account refreshes the watchlist all day. The
     keychain is asked once, not on every refresh, and nothing is sent."""
-    monkeypatch.setattr(tasty.getpass, "getuser", lambda: "me")
     for _ in range(3):
         with pytest.raises(CredentialsMissing) as missing:
             fetch_ranks(["SPY"])
     assert "Settings" in str(missing.value)
     assert (ring.reads, tastytrade.seen) == (1, [])
-    write_credentials(SECRET, REFRESH)
+    write_credentials(Credentials(SECRET, REFRESH))
     assert "SPY" in fetch_ranks(["SPY"])
 
 
@@ -337,7 +342,7 @@ def test_a_token_exchange_that_failed_is_not_a_refusal(stored, tastytrade,
     """tastytrade having a bad minute must not tell the reader to make a new
     grant, and must be asked again on the next refresh."""
     tastytrade.token_status = [status]
-    with pytest.raises(TastyError) as failed:
+    with pytest.raises(FetchError) as failed:
         fetch_ranks(["SPY"])
     assert isinstance(failed.value, CredentialsRefused) is refused
     assert "SPY" in fetch_ranks(["SPY"]), "a failure was remembered as a refusal"
@@ -355,27 +360,14 @@ def test_no_symbols_asks_nothing(stored, tastytrade):
     assert tastytrade.seen == []
 
 
-@pytest.mark.parametrize("mode", ["truncated", "hangup"])
-def test_a_reply_broken_off_mid_way_is_a_tasty_error(broken_http, monkeypatch, mode):
-    """`IncompleteRead` and `RemoteDisconnected` are `http.client.HTTPException`s,
-    not `OSError`s: each fetcher has to name them or one cut-off body escapes as
-    an unplanned 500."""
-    monkeypatch.setattr(tasty, "BASE_URL", broken_http(mode))
-    with pytest.raises(TastyError) as failed:
-        tasty.exchange(Credentials(SECRET, REFRESH), timeout=5)
-    assert not isinstance(failed.value, CredentialsRefused)
-    assert SECRET not in str(failed.value) and REFRESH not in str(failed.value)
-
-
 # --- the credential ------------------------------------------------------------
 
 
 def test_both_secrets_are_one_keyring_entry_and_read_back_whole(ring):
-    """One entry, so the keychain asks once. Pasted values arrive with a
-    trailing newline, which is stripped."""
-    assert write_credentials(f"  {SECRET}\n", f"{REFRESH}\n", "me") == "me"
+    """One entry, so the keychain asks once."""
+    assert write_credentials(Credentials(SECRET, REFRESH)) == "me"
     assert list(ring.held) == [("tastytrade-oauth", "me")]
-    got = READ_CREDENTIALS("me")
+    got = read_credentials()
     assert (got.client_secret, got.refresh_token) == (SECRET, REFRESH)
 
 
@@ -385,20 +377,19 @@ def test_the_credentials_object_never_prints_a_secret():
     assert SECRET not in shown and REFRESH not in shown
 
 
-@pytest.mark.parametrize(("secret", "refresh", "word"), [
-    ("", REFRESH, "client secret"),
-    (SECRET, "   ", "refresh token"),
-    ("two words", REFRESH, "client secret"),
-    (SECRET, "line\nbreak", "refresh token"),
-    ("x" * 2049, REFRESH, "client secret"),
+@pytest.mark.parametrize(("value", "why"), [
+    ("", "there is no client secret"),
+    ("two words", "a space or line break"),
+    ("line\nbreak", "a space or line break"),
+    ("x" * 2049, "2049 characters"),
 ])
-def test_a_value_that_cannot_be_a_secret_is_refused_by_name_and_not_stored(
-        ring, secret, refresh, word):
-    with pytest.raises(ValueError, match=word) as refused:
-        write_credentials(secret, refresh, "me")
-    for value in (secret.strip(), refresh.strip()):
-        assert not value or value not in str(refused.value), "the message quotes a value"
-    assert ring.held == {}
+def test_a_value_that_cannot_be_a_secret_is_named_and_never_quoted(value, why):
+    """What the settings route refuses a save with, before anything is asked or
+    stored. The sentence names the field and not what was pasted."""
+    problem = tasty.secret_problem(value, "client secret")
+    assert problem and why in problem and "client secret" in problem
+    assert not value or value not in problem, "the sentence quotes the value"
+    assert tasty.secret_problem(SECRET, "client secret") is None
 
 
 @pytest.mark.parametrize("held", [None, "", "not json", "[1, 2]", '{"client_secret": "x"}',
@@ -407,7 +398,7 @@ def test_an_entry_this_journal_did_not_write_reads_as_missing(ring, held):
     if held is not None:
         ring.held[("tastytrade-oauth", "me")] = held
     with pytest.raises(CredentialsMissing):
-        READ_CREDENTIALS("me")
+        read_credentials()
 
 
 def test_a_keychain_that_never_answers_costs_one_thread_and_a_deadline(ring, monkeypatch):
@@ -425,7 +416,7 @@ def test_a_keychain_that_never_answers_costs_one_thread_and_a_deadline(ring, mon
     try:
         for _ in range(2):
             with pytest.raises(CredentialsUnreadable, match="did not answer"):
-                READ_CREDENTIALS("me", timeout_s=0.2)
+                read_credentials(timeout_s=0.2)
         assert started == [1], "a second keyring call was started behind a stuck one"
     finally:
         release.set()
@@ -435,7 +426,7 @@ def test_a_keychain_that_never_answers_costs_one_thread_and_a_deadline(ring, mon
             tasty._KEYRING_BUSY.release()
             break
     with pytest.raises(CredentialsMissing):
-        READ_CREDENTIALS("me")
+        read_credentials()
 
 
 def test_a_keyring_that_refuses_a_write_does_not_quote_what_it_was_handed(
@@ -447,6 +438,6 @@ def test_a_keyring_that_refuses_a_write_does_not_quote_what_it_was_handed(
 
     monkeypatch.setattr(ring, "set_password", echo)
     with pytest.raises(CredentialsUnreadable) as refused:
-        write_credentials(SECRET, REFRESH, "me")
+        write_credentials(Credentials(SECRET, REFRESH))
     assert SECRET not in str(refused.value) and REFRESH not in str(refused.value)
     assert refused.value.__cause__ is None, "the backend's message rides the traceback"

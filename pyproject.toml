@@ -4,15 +4,6 @@ version = "0.5.4"
 description = "Options trading journal backed by IBKR Flex Web Service"
 requires-python = ">=3.12"
 dependencies = [
-    # py_ibkr provides both Flex transport (async statement generation,
-    # reference-code redemption, rate-limit and lockout handling) and
-    # Pydantic-typed parsing. It models 85 of the 86 Trade attributes our
-    # query emits; the only gap is `requestID`, a Flex request artefact
-    # rather than trade data.
-    #
-    # Its models use extra="ignore", so attributes IBKR adds later are
-    # dropped silently rather than raising. tests/test_flex.py guards that.
-    "py-ibkr==0.1.7",
     "keyring==25.7.0",
     # Windows does not ship the IANA timezone database used by zoneinfo.
     "tzdata>=2025.2; sys_platform == 'win32'",
@@ -23,6 +14,7 @@ optjournal = "optjournal.cli:main"
 
 [dependency-groups]
 dev = [
+    "coverage>=7.6",
     "mypy>=2.3.1",
     "pytest==8.4.2",
     "ruff>=0.16.1",
@@ -37,17 +29,21 @@ packages = ["src/optjournal"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The developer tools, which live outside the package.
+pythonpath = ["tools"]
+# Seconds one test may run before it fails as hung (`conftest._hang_bound`).
+hang_bound_s = "300"
 
 [tool.mypy]
-files = ["src/optjournal", "launcher/app.py"]
-python_version = "3.12"
+files = ["src/optjournal", "launcher/app.py", "tools"]
 check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+# What `ruff check` lints, as `[tool.mypy] files` is what `mypy` checks.
+include = ["src/**/*.py", "tests/**/*.py", "launcher/**/*.py", "tools/**/*.py"]
 
 [tool.ruff.lint]
 # E/W pycodestyle, F pyflakes, I import order, B bugbear (real bug patterns),
@@ -56,13 +52,8 @@ target-version = "py312"
 # and renaming them would put a translation layer between the statement and
 # the reader for zero safety.
 select = ["E", "W", "F", "I", "B", "UP", "SIM"]
-ignore = [
-    # One-letter and short names are idiomatic in this codebase's tight
-    # numeric code; ruff has no rule for that, but E741 (ambiguous l/I/O)
-    # does fire on the order-leg binding `l` mirrored from the page JS.
-    "E741",
-]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests re-import private helpers on purpose; that is what they test.
+# Tests nest `with` blocks so each context sits beside what it is about: the
+# request inside the server it talks to, the call inside the `pytest.raises`.
 "tests/*" = ["SIM117"]

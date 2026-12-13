@@ -10,22 +10,8 @@ defect this type exists to prevent:
   Exact, but unaddable: USD, SEK and KRW commission cannot share a number.
   Offered only when one currency accounts for the whole figure.
 
-Two types, one distinction. `Money` is any figure: it offers the as-charged
-amount when one currency accounts for the whole thing and withholds it when the
-scope is mixed, because USD, SEK and KRW cannot share a number. `Charge` is a
-*cost*, and keeps the whole per-currency ledger instead of collapsing it -- the
-cost report is scoped by the reader, and widening from options to the account
-should not turn every exact figure into a restatement when each charge is still
-known. A `Charge` yields its `Money` on request, so the two agree where they
-overlap.
-
-Before this type the pair was spelled as three parallel fields per figure
-(`x_base`, `x_native`, `x_native_ccy`) plus a five-line ledger accumulation at
-each producer and a two-call unpack at each consumer. Nine fields carried three
-figures, `one_currency` was invoked twice per payload key to reach each half of
-its tuple, and `options_friction_native_ccy` read *another figure's* currency
-field because it had no way to carry its own. All of those were symptoms of the
-amount and its currency being separable in the first place.
+Two types. `Money` is any figure. `Charge` is a *cost*, and keeps its whole
+per-currency ledger rather than withholding the native (see `Charge`).
 
 This module imports nothing internal on purpose: it is a value type, so every
 layer may hold one without acquiring a dependency direction.
@@ -34,33 +20,34 @@ layer may hold one without acquiring a dependency direction.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, fields, replace
+from typing import Any, TypedDict
 
-#: The money figures every fill row in this journal carries -- each with a
-#: `_base` twin and a shared `currency`. Named here, beside the type that reads
-#: them, so a leg, an order, a strategy group and a lifecycle cannot disagree
-#: about which figures exist.
-FILL_MONEY_FIELDS = ("proceeds", "commission", "realized_pnl")
+#: One row's figure as `(base, native, currency)`: what `Charge.of` accumulates.
+Leg = tuple[float | None, float | None, str | None]
 
 
-def win_rate(wins: int, losses: int) -> float | None:
-    """Percentage of decided outcomes that won, or None when none were decided.
+class MoneyData(TypedDict):
+    """A `Money` on the wire (`Money.payload`)."""
 
-    ``None`` rather than ``0.0``, which is the whole reason this is a named
-    function: a win rate of zero means "everything lost", and a scope with no
-    closed round trips has not lost anything. The display shows an em dash for
-    the first and "0.0%" for the second, so collapsing them would report a
-    flawless month as a total failure.
+    base: float
+    native: float | None
+    ccy: str | None
 
-    Lives here, beside `Money`, because this module is the leaf every layer may
-    import and the rule was written out three times character for character --
-    `HistoryReport`, `MonthStats` and `Cohort` -- none of them carrying the
-    reasoning above. Three copies of an undocumented convention is how one of
-    them later "fixes" the None into a zero.
-    """
-    decided = wins + losses
-    return None if not decided else wins / decided * 100.0
+
+class ChargeData(MoneyData):
+    """A `Charge` on the wire (`Charge.payload`): the gated figure and the amount
+    billed per currency, largest first."""
+
+    charged: dict[str, float]
+
+
+class LegMoney(TypedDict):
+    """A `FillMoney` on the wire (`FillMoney.payload`)."""
+
+    proceeds: MoneyData
+    commission: MoneyData
+    realized_pnl: MoneyData
 
 
 def one_currency(by_ccy: dict[str, float]) -> tuple[float | None, str | None]:
@@ -69,10 +56,8 @@ def one_currency(by_ccy: dict[str, float]) -> tuple[float | None, str | None]:
     The primitive behind `Money.gated`. Kept separate and public because it is
     the whole judgement in one place, testable without constructing a figure.
 
-    A native figure is exact but unaddable, so it is offered only when the
-    scope is single-currency, and withheld -- `(None, None)` -- the moment a
-    second currency appears. That is the display's signal to fall back to the
-    base restatement rather than show an exact-looking figure that silently
+    A withheld native, `(None, None)`, is the display's signal to fall back to
+    the base restatement rather than show an exact-looking figure that silently
     dropped part of the total.
 
     Currencies with no amount are ignored rather than counted: a scope of USD
@@ -99,6 +84,11 @@ class Money:
     native: float | None = None
     #: The currency `native` is in. None exactly when `native` is None.
     currency: str | None = None
+    #: Whether any row it sums holds the journal's estimate rather than IBKR's
+    #: figure: a same-session close's P&L, priced from the fills until the next
+    #: statement books IBKR's own. Not on the wire: the payload says so beside
+    #: the figure, where the page marks it.
+    estimated: bool = False
 
     def __post_init__(self) -> None:
         # The two halves are meaningless apart: an amount with no currency
@@ -111,13 +101,8 @@ class Money:
 
     @classmethod
     def restated(cls, base: float) -> Money:
-        """Base only -- no single currency accounts for this figure.
-
-        Use where a native figure cannot exist even in principle, as distinct
-        from one withheld because the scope happens to be mixed. `friction`
-        includes the estimated AutoFX markup, which IBKR never billed as a
-        line item in any currency, so it is `restated` by nature.
-        """
+        """Base only, with no as-charged amount: the zero a figure holds before
+        any fill reaches it, or a sum whose parts withheld theirs (`summed`)."""
         return cls(base=base)
 
     @classmethod
@@ -127,81 +112,45 @@ class Money:
         return cls(base=base, native=native, currency=ccy)
 
     @classmethod
-    def charged(
-        cls, rows: Iterable[tuple[float | None, float | None, str | None]]
-    ) -> Money:
-        """Accumulate base and the per-currency ledger in one pass, then gate.
+    def charged(cls, figures: Iterable[Money | None]) -> Money:
+        """Accumulate leaf figures' base and per-currency ledger in one pass, then
+        gate.
 
-        Each row is `(base, native, currency)` -- the shape an episode or a
-        fill already has. The accumulating is `Charge.of`'s, so a figure and a
-        cost built from the same rows agree.
+        Each is one row's figure -- a fill's, a leg's, an episode's -- or None for a
+        row that states none. The accumulating is `Charge.of`'s, so a figure and a
+        cost built from the same rows agree, and the total is an estimate when any
+        row is one.
         """
-        return Charge.of(rows).money
+        held = [f for f in figures if f is not None]
+        money = Charge.of((f.base, f.native, f.currency) for f in held).money
+        return replace(money, estimated=any(f.estimated for f in held))
 
     @classmethod
-    def at_rate(
-        cls, native: float | None, rate: float | None, currency: str | None
-    ) -> Money:
-        """One row's amount, with the base derived from that row's own rate.
+    def summed(cls, figures: Iterable[Money]) -> Money:
+        """Figures already gated, added: as charged only when each that holds an
+        amount offered one, since a part withheld for mixing hides its currencies.
+        """
+        live = [m for m in figures if m.base or m.native]
+        if any(m.native is None for m in live):
+            return cls.restated(sum(m.base for m in live))
+        return cls.charged(live)
+
+    @classmethod
+    def at_rate(cls, native: float | None, rate: float, currency: str) -> Money | None:
+        """One row's amount, with the base derived from that row's own rate, or
+        None where the row states no amount: a zero would read as a position that
+        cost nothing, or one at break-even.
 
         For figures IBKR reports natively and never converts -- a position's
-        market value, cost basis and unrealised P&L all arrive with the row's
-        `fxRateToBase` and no base column at all. A single row is
-        single-currency by construction, so the gate has nothing to decide and
-        the native is always offered.
-
-        This replaces `natCash(v, rate)` in the page, which multiplied to base
-        and then applied the display rate -- two hops, so a USD value shown in
-        USD had round-tripped through EUR at two different rates. Carrying the
-        native means the display can use it verbatim.
+        cost basis and unrealised P&L both arrive with the row's `fxRateToBase`
+        and no base column at all. A single row is single-currency by
+        construction, so the gate has nothing to decide: the native is offered
+        wherever the row names its currency.
         """
-        if native is None or currency is None:
-            return cls(base=0.0) if native is None else cls(base=float(native))
+        if native is None:
+            return None
         amount = float(native)
-        base = amount if rate is None else amount * float(rate)
-        return cls(base=base, native=amount, currency=currency)
-
-    @classmethod
-    def from_rows(cls, rows: Iterable[Mapping[str, Any]], field: str) -> Money:
-        """One figure aggregated from fill rows following this project's shape.
-
-        A fill row -- a `trade_legs` view row, an order, an episode-backed
-        event -- carries every money figure three ways: `field` is the native
-        amount, `field_base` the translation, and `currency` the one it was
-        billed in. This walks that convention so the extraction is written
-        once instead of at each aggregation site.
-
-        Every level above a leg (order, strategy group, position lifecycle)
-        derives its figures from the SAME leaf rows rather than summing the
-        level below. The base is identical either way because sums are
-        associative -- but the gate is not: asked at each level against the
-        union of those legs' currencies it answers correctly everywhere, where
-        re-gating an already-gated total cannot tell a native withheld for
-        being mixed from one that was never there.
-
-        `trade_legs` carries a currency; `trade_orders` deliberately carries
-        none, because an order can span them. That asymmetry is why the leaf is
-        the only honest source.
-        """
-        return cls.charged(
-            (row.get(f"{field}_base"), row.get(field), row.get("currency"))
-            for row in rows
-        )
-
-    def __abs__(self) -> Money:
-        """Magnitude, carrying the currency with it.
-
-        The reason this is one operation: `options_friction` used to be
-        `abs(commissions_native)` with its currency read from
-        `commissions_native_ccy` -- a separate field on a different figure.
-        Taking the magnitude of an amount while leaving its currency behind is
-        now unrepresentable.
-        """
-        return Money(
-            base=abs(self.base),
-            native=None if self.native is None else abs(self.native),
-            currency=self.currency,
-        )
+        return cls(base=amount * float(rate), native=amount, currency=currency)
 
     def per(self, quantity: float) -> Money | None:
         """This figure divided by a quantity, or None when the quantity is zero.
@@ -215,15 +164,58 @@ class Money:
             base=self.base / quantity,
             native=None if self.native is None else self.native / quantity,
             currency=self.currency,
+            estimated=self.estimated,
         )
 
-    def payload(self) -> dict[str, float | str | None]:
+    def payload(self) -> MoneyData:
         """The JSON shape. Keys are always present, `null` when withheld.
 
         Stable shape rather than omitted keys, so the page tests for a null
         value and never for a missing property.
         """
         return {"base": self.base, "native": self.native, "ccy": self.currency}
+
+
+def payload_of(figure: Money | None) -> MoneyData | None:
+    """A figure a row may not state: null where it states none, which is not a
+    zero."""
+    return None if figure is None else figure.payload()
+
+
+@dataclass(frozen=True, slots=True)
+class FillMoney:
+    """The money figures every fill row in this journal carries, of a set of fills,
+    each charged from the same leaves (`fill_money`), so a leg, an order, a
+    strategy group and a lifecycle cannot disagree about which figures exist."""
+
+    proceeds: Money
+    commission: Money
+    realized_pnl: Money
+
+    def payload(self) -> LegMoney:
+        return {"proceeds": self.proceeds.payload(), "commission": self.commission.payload(),
+                "realized_pnl": self.realized_pnl.payload()}
+
+
+def fill_money(rows: Iterable[Any]) -> FillMoney:
+    """The figures of fill rows, each charged from the rows themselves: rows that
+    hold their figures as `Money`, a stored fill, a leg, or the part of a fill an
+    episode took.
+
+    Every level above a leg (order, strategy group, position lifecycle) derives
+    its figures from the SAME leaf rows rather than summing the level below. The
+    base is identical either way because sums are associative -- but the gate is
+    not: asked at each level against the union of those legs' currencies it
+    answers correctly everywhere, where re-gating an already-gated total cannot
+    tell a native withheld for being mixed from one that was never there.
+
+    `trade_legs` carries a currency; `trade_orders` deliberately carries none,
+    because an order can span them. That asymmetry is why the leaf is the only
+    honest source.
+    """
+    held = list(rows)
+    return FillMoney(**{f.name: Money.charged(getattr(row, f.name) for row in held)
+                        for f in fields(FillMoney)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,8 +225,8 @@ class Charge:
     `Money` answers "what is this figure, and can one currency speak for it?".
     Under a scope spanning asset categories the answer to the second half is no,
     and `Money.gated` then withholds the native entirely -- correctly, because
-    USD, SEK and KRW cannot share a number. But a *cost* report is the one place
-    that withholding loses the thing the reader came for: widening the scope from
+    USD, SEK and KRW cannot share a number. But in a *cost* report that
+    withholding loses the thing the reader came for: widening the scope from
     options to the whole account should not turn every as-charged figure into a
     restatement, because the charges are all still known individually.
 
@@ -244,11 +236,10 @@ class Charge:
     want one figure, so the two types agree where they overlap and this one is
     strictly more informative where they do not.
 
-    Frozen and normalised on construction: zero-amount currencies are dropped, so
-    a USD option scope plus a zero-commission EUR conversion row is a USD charge
-    rather than one claiming two currencies. Build with `of`, which does the
-    normalising -- the constructor is for callers that already hold a clean
-    ledger.
+    Normalised by `of` and `+`: zero-amount currencies are dropped, so a USD
+    option scope plus a zero-commission EUR conversion row is a USD charge rather
+    than one claiming two currencies. Build with `of`; the constructor is for
+    callers that already hold a clean ledger.
     """
 
     #: Defaults to zero so `Charge()` is the empty cost -- the identity for `+`,
@@ -256,13 +247,11 @@ class Charge:
     #: such default on purpose: a figure with no amount says nothing, where a
     #: cost of nothing is a fact.
     base: float = 0.0
-    #: Amount billed per currency, non-zero entries only. Empty when nothing was
-    #: charged, and also for an ESTIMATED cost, which has a base and no billing
-    #: currency: the AutoFX markup, which IBKR never itemised in one.
+    #: Amount billed per currency, non-zero entries only.
     by_ccy: Mapping[str, float] = field(default_factory=dict)
 
     @classmethod
-    def of(cls, rows: Iterable[tuple[float | None, float | None, str | None]]) -> Charge:
+    def of(cls, rows: Iterable[Leg]) -> Charge:
         """Accumulate `(base, native, currency)` rows into one charge.
 
         `Money.charged` is this, gated, so a caller holding rows can ask for
@@ -278,39 +267,25 @@ class Charge:
 
     @property
     def money(self) -> Money:
-        """This charge as a `Money`, gating the native the way every other figure does.
-
-        The bridge to surfaces that show one figure. A single-currency charge
-        keeps its as-charged amount; a mixed one falls back to the base, which is
-        exactly `Money.gated`'s rule -- stated here by delegation rather than
-        reimplemented, so the two can never disagree.
-        """
+        """This charge as a `Money`, gating the native the way every other figure does."""
         return Money.gated(self.base, dict(self.by_ccy))
 
     def __add__(self, other: Charge) -> Charge:
-        """Sum two charges, merging their ledgers.
-
-        Addition is the whole reason a cost report can be scoped: the page adds
-        the categories the reader selected, and each currency stays its own
-        column through the sum.
-        """
+        """Each currency stays its own entry through the sum, so a total over
+        several categories (`costs.CostReport.attributable`) keeps every charge
+        as billed."""
         merged = dict(self.by_ccy)
         for ccy, amount in other.by_ccy.items():
             merged[ccy] = merged.get(ccy, 0.0) + amount
         return Charge(base=self.base + other.base,
                       by_ccy={c: a for c, a in merged.items() if a})
 
-    def __abs__(self) -> Charge:
-        """Magnitude of every component. Cost is presented positive."""
-        return Charge(base=abs(self.base),
-                      by_ccy={c: abs(a) for c, a in self.by_ccy.items()})
-
-    def payload(self) -> dict[str, Any]:
+    def payload(self) -> ChargeData:
         """The JSON shape: the gated figure, plus the ledger that produced it.
 
         Carries `Money`'s three keys verbatim so a consumer already reading a
         money-shaped payload needs no new branch, and adds `charged` as the
-        per-currency detail. A page can lead with the single number and dissect
-        it without a second request.
+        per-currency detail, largest charge first, the order the page lists it in.
         """
-        return {**self.money.payload(), "charged": dict(self.by_ccy)}
+        return {**self.money.payload(),
+                "charged": dict(sorted(self.by_ccy.items(), key=lambda kv: -abs(kv[1])))}

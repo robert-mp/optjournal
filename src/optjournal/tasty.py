@@ -1,21 +1,22 @@
 """tastytrade's own IV rank, read from the reader's tastytrade account.
 
-A leaf like ``marketdata``: it knows how to ask tastytrade for the volatility
-figures it publishes per underlying, and how to read the answer. No database, no
-journal shapes, no page.
+A leaf over `net`, like ``marketdata``: it knows how to ask tastytrade for the
+volatility figures it publishes per underlying, and how to read the answer. No
+database, no journal shapes, no page.
 
 WHY THEIRS AND NOT A RANK COMPUTED HERE. The watchlist's rank is read against
 tastytrade's platform, so the figure wanted is the one that platform shows. This
 journal used to divide CBOE's 30-day implied vol by CBOE's trailing-year range,
-tastytrade's published formula over another series, and came within 15 points of
-theirs on ten symbols. Their API returns the figure itself, so nothing is
-computed here at all: ``implied-volatility-index-rank`` is the rank their service
-designates, already resolved between the two it carries (its
+tastytrade's published formula over another series, which came within 15 points
+of theirs on ten symbols, until CBOE began refusing the request (a Cloudflare
+block, measured 2026-12-10). tastytrade's API returns the figure itself, so
+nothing is computed here at all: ``implied-volatility-index-rank`` is the rank
+their service designates, already resolved between the two it carries (its
 ``implied-volatility-index-rank-source`` names which), and it is passed on as
 sent. Not clamped either: a reading outside 0 to 100 is theirs to publish.
 
 It still solves nothing, so ``blackscholes`` stays out of the watchlist path and
-``tests/test_layering.py``'s ``MAY_MODEL`` does not grow.
+only ``replay`` and ``demo`` import it.
 
 WHAT IT COSTS IS A CREDENTIAL. The endpoint answers only an OAuth2 access token
 for the reader's own tastytrade account: a personal OAuth client's secret and a
@@ -28,9 +29,9 @@ given. Production only: tastytrade's sandbox answers 502 for this endpoint.
 ONE REQUEST FOR THE WHOLE WATCHLIST, where CBOE took two per symbol.
 
 THE SAME REPLY CARRIES EACH UNDERLYING'S EARNINGS REPORT: its expected date and,
-for some, when in the day it is released. Read here too (`fetch_earnings`), as
-the watchlist's second source for an earnings date, behind Nasdaq. Second,
-because of what the live reply showed for 17 watched symbols on 2026-12-10:
+for some, when in the day it is released. Read here too (`fetch_reports`), as the
+watchlist's second source for an earnings date, behind Nasdaq. Second, because of
+what the live reply showed for 17 watched symbols on 2026-12-10:
 
 * Where both listed an upcoming date (9 symbols) the dates were identical.
 * tastytrade lists the next report OR the most recent one. Seven symbols that
@@ -44,14 +45,11 @@ because of what the live reply showed for 17 watched symbols on 2026-12-10:
 from __future__ import annotations
 
 import getpass
-import http.client
 import json
 import math
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -59,26 +57,7 @@ from typing import Any
 
 import keyring
 
-__all__ = [
-    "KEYRING_SERVICE",
-    "SECRET_MAX_LEN",
-    "Credentials",
-    "CredentialsMissing",
-    "CredentialsRefused",
-    "CredentialsUnreadable",
-    "Earnings",
-    "IvRank",
-    "TastyError",
-    "clean_secret",
-    "exchange",
-    "fetch_earnings",
-    "fetch_ranks",
-    "forget_session",
-    "parse_earnings",
-    "parse_metrics",
-    "read_credentials",
-    "write_credentials",
-]
+from optjournal.net import FetchError, Malformed, get_json, post_json
 
 BASE_URL = "https://api.tastyworks.com"
 
@@ -87,15 +66,12 @@ BASE_URL = "https://api.tastyworks.com"
 KEYRING_SERVICE = "tastytrade-oauth"
 
 #: tastytrade rejects a request with no `User-Agent`, and asks for
-#: `product/version`, saying the two can be anything. A fixed version, so this
-#: stays a leaf: the package's own lives one import away.
-_USER_AGENT = "optjournal/1.0"
-
-_TIMEOUT_S = 25
+#: `product/version`, saying the two can be anything.
+_HEADERS = {"User-Agent": "optjournal/1.0", "Accept": "application/json"}
 
 #: How long a keyring call may take. A keychain waiting on an unlock prompt does
-#: not answer at all (measured, see `flex.KEYRING_READ_TIMEOUT_S`), and the
-#: watchlist's refresh waits on this.
+#: not answer at all (`keychain` has the measurement), and the watchlist's
+#: refresh waits on this.
 KEYRING_TIMEOUT_S = 10.0
 
 #: Longest client secret or refresh token this stores. tastytrade documents no
@@ -120,28 +96,25 @@ _ACCESS_TOKEN_S = 15 * 60
 #: endpoint takes 100, and this keeps the URL short.
 _SYMBOLS_PER_REQUEST = 50
 
+#: The statuses tastytrade refuses a client secret and refresh token with.
+_REFUSED = (400, 401, 403)
+
 _MISSING = ("no tastytrade credentials are stored: add the client secret and the "
             "refresh token in Settings")
 
 
-class TastyError(RuntimeError):
-    """tastytrade could not be asked, or answered with something unusable.
-
-    Worth asking again. The two that are not, `CredentialsMissing` and
-    `CredentialsRefused`, need the reader to save credentials first.
-    """
+class CredentialsMissing(FetchError):
+    """No usable tastytrade credentials in the OS keyring. The reader's to
+    clear, in Settings, and no retry does."""
 
 
-class CredentialsMissing(TastyError):
-    """No usable tastytrade credentials in the OS keyring."""
-
-
-class CredentialsUnreadable(TastyError):
+class CredentialsUnreadable(FetchError):
     """The OS keyring did not answer in time, or refused the call."""
 
 
-class CredentialsRefused(TastyError):
-    """tastytrade refused the credentials, rather than the request made with them."""
+class CredentialsRefused(FetchError):
+    """tastytrade refused the credentials, rather than the request made with
+    them. The reader's to clear, as a missing pair is."""
 
 
 @dataclass(frozen=True)
@@ -157,8 +130,6 @@ class Credentials:
 class IvRank:
     """One symbol's IV rank as tastytrade publishes it."""
 
-    #: As the watchlist spells it, which is not always how tastytrade does.
-    symbol: str
     #: tastytrade's rank in percent (45.67, not 0.4567), as sent.
     rank: float
     #: Their implied-volatility index, the level the rank places, in percent.
@@ -169,18 +140,16 @@ class IvRank:
     as_of: int | None
 
 
-#: tastytrade's `time-of-day` codes, in the words the watchlist already prints
-#: for a release's timing.
+#: tastytrade's `time-of-day` codes, in the words the watchlist prints for a
+#: release's timing (`earnings.Earnings.timing`).
 _TIME_OF_DAY = {"BTO": "before open", "DMT": "during market hours",
                 "AMC": "after close"}
 
 
 @dataclass(frozen=True)
-class Earnings:
+class EarningsReport:
     """One symbol's earnings report as tastytrade lists it."""
 
-    #: As the watchlist spells it.
-    symbol: str
     #: The expected report date, an ISO day. tastytrade lists the NEXT report or
     #: the most recent one, so this can be in the past: the caller, which knows
     #: what today is, decides whether it is still a date to show.
@@ -201,6 +170,12 @@ class Earnings:
 _KEYRING_BUSY = threading.Lock()
 
 
+def keyring_account() -> str:
+    """The account the entry is filed under: the OS user, as the Flex token's is
+    (`keychain.keyring_account`)."""
+    return getpass.getuser()
+
+
 def _keyring_call[T](work: Callable[[], T], timeout_s: float, *, detail: bool) -> T:
     """Run one keyring call with a deadline, on a daemon thread.
 
@@ -214,7 +189,7 @@ def _keyring_call[T](work: Callable[[], T], timeout_s: float, *, detail: bool) -
     deadline = time.monotonic() + timeout_s
     stuck = (f"the OS keyring did not answer within {timeout_s:g}s, usually because "
              f"it is waiting for you to unlock it. Check for a system prompt and try "
-             f"again; if none is showing, restart optjournal.")
+             f"again; if none is showing, a restart clears it")
     if not _KEYRING_BUSY.acquire(timeout=timeout_s):
         raise CredentialsUnreadable(stuck)
     outcome: list[tuple[bool, Any]] = []
@@ -222,7 +197,7 @@ def _keyring_call[T](work: Callable[[], T], timeout_s: float, *, detail: bool) -
     def run() -> None:
         try:
             outcome.append((True, work()))
-        except Exception as exc:  # noqa: BLE001 - handed to the caller below
+        except Exception as exc:  # handed to the caller below
             outcome.append((False, exc))
         finally:
             _KEYRING_BUSY.release()
@@ -239,16 +214,13 @@ def _keyring_call[T](work: Callable[[], T], timeout_s: float, *, detail: bool) -
     return value
 
 
-def read_credentials(
-    account: str | None = None, *, timeout_s: float = KEYRING_TIMEOUT_S,
-) -> Credentials:
-    """The stored client secret and refresh token.
+def read_credentials(*, timeout_s: float = KEYRING_TIMEOUT_S) -> Credentials:
+    """The stored client secret and refresh token, under `keyring_account()`.
 
-    `account` defaults to the current OS user, as `flex.read_token`'s does.
     Raises `CredentialsMissing` when nothing usable is stored and
     `CredentialsUnreadable` when the keyring did not answer.
     """
-    account = account or getpass.getuser()
+    account = keyring_account()
     stored = _keyring_call(
         lambda: keyring.get_password(KEYRING_SERVICE, account), timeout_s, detail=True)
     if not stored:
@@ -266,39 +238,33 @@ def read_credentials(
     return Credentials(client_secret=secret, refresh_token=token)
 
 
-def clean_secret(value: str, what: str) -> str:
-    """`value` as it will be stored, or a `ValueError` saying why it cannot be.
+def secret_problem(value: str, what: str) -> str | None:
+    """Why `value`, already stripped, cannot be stored as `what`, or None.
 
-    Stripped, because it arrives pasted and a paste picks up a trailing newline.
-    Whitespace inside is refused: neither value has any, so it is a paste of
-    something else. The message names the field and never the value.
+    Whitespace inside is a problem: neither value has any, so it is a paste of
+    something else. The sentence names the field and never the value.
     """
-    value = value.strip()
     if not value:
-        raise ValueError(f"no {what}: paste the one tastytrade showed you")
+        return f"there is no {what}: paste the one tastytrade showed you"
     if any(c.isspace() for c in value):
-        raise ValueError(f"the {what} has a space or line break inside it: copy "
-                         f"it again from tastytrade")
+        return (f"the {what} has a space or line break inside it: copy it again "
+                f"from tastytrade")
     if len(value) > SECRET_MAX_LEN:
-        raise ValueError(f"the {what} is {len(value)} characters, over the "
-                         f"{SECRET_MAX_LEN} this stores, so it is not one")
-    return value
+        return (f"the {what} is {len(value)} characters, over the {SECRET_MAX_LEN} "
+                f"this stores, so it is not one")
+    return None
 
 
-def write_credentials(
-    client_secret: str, refresh_token: str, account: str | None = None, *,
-    timeout_s: float = KEYRING_TIMEOUT_S,
-) -> str:
+def write_credentials(creds: Credentials, *, timeout_s: float = KEYRING_TIMEOUT_S) -> str:
     """Store both secrets in the OS keyring. Returns the account they are under.
 
     Nothing here echoes, logs or returns either value. A session built on the
-    previous pair is forgotten, so the next request uses these.
+    previous pair is forgotten, so the next request uses these. Raises
+    `CredentialsUnreadable` when the keyring refused the write or did not answer.
     """
-    stored = json.dumps({
-        "client_secret": clean_secret(client_secret, "client secret"),
-        "refresh_token": clean_secret(refresh_token, "refresh token"),
-    })
-    account = account or getpass.getuser()
+    stored = json.dumps({"client_secret": creds.client_secret,
+                         "refresh_token": creds.refresh_token})
+    account = keyring_account()
     _keyring_call(
         lambda: keyring.set_password(KEYRING_SERVICE, account, stored),
         timeout_s, detail=False)
@@ -322,7 +288,7 @@ class _Session:
         self.token: str | None = None
         self.expires = 0.0
         #: (when, which error, its message) for missing or refused credentials.
-        self.setup: tuple[float, type[TastyError], str] | None = None
+        self.setup: tuple[float, type[FetchError], str] | None = None
 
 
 _SESSION = _Session()
@@ -335,14 +301,7 @@ def forget_session() -> None:
         _SESSION.setup = None
 
 
-def _keep(token: str, lifetime_s: float) -> None:
-    with _SESSION.lock:
-        _SESSION.token = token
-        _SESSION.expires = time.monotonic() + max(0.0, lifetime_s - _EXPIRY_MARGIN_S)
-        _SESSION.setup = None
-
-
-def _access_token(*, timeout: int, fresh: bool = False) -> str:
+def _access_token(*, fresh: bool = False) -> str:
     """A usable access token: the one held, or a new one from the keyring's pair.
 
     `fresh` skips the one held, for a request tastytrade answered 401 to.
@@ -355,60 +314,42 @@ def _access_token(*, timeout: int, fresh: bool = False) -> str:
             _when, error, message = _SESSION.setup
             raise error(message)
     try:
-        token, lifetime_s = exchange(read_credentials(), timeout=timeout)
+        token, lifetime_s = exchange(read_credentials())
     except (CredentialsMissing, CredentialsRefused) as exc:
         with _SESSION.lock:
             _SESSION.token = None
             _SESSION.setup = (now, type(exc), str(exc))
         raise
-    _keep(token, lifetime_s)
+    with _SESSION.lock:
+        _SESSION.token = token
+        _SESSION.expires = time.monotonic() + max(0.0, lifetime_s - _EXPIRY_MARGIN_S)
+        _SESSION.setup = None
     return token
 
 
-def _open(request: urllib.request.Request, *, what: str, timeout: int) -> Any:
-    """One request's JSON. `HTTPError` is the caller's to read; the rest is a
-    `TastyError`."""
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
-            return json.load(response)
-    except urllib.error.HTTPError:
-        raise
-    except (urllib.error.URLError, OSError, ValueError,
-            http.client.HTTPException) as exc:
-        # `HTTPException` for a body cut short (IncompleteRead): see marketdata.
-        raise TastyError(f"{what}: {type(exc).__name__}: {exc}") from exc
-
-
-def exchange(creds: Credentials, *, timeout: int = _TIMEOUT_S) -> tuple[str, float]:
+def exchange(creds: Credentials) -> tuple[str, float]:
     """A new access token for `creds`, and how many seconds it lives.
 
     `CredentialsRefused` when tastytrade refuses the pair (HTTP 400, 401 or 403),
-    which no retry fixes; `TastyError` for anything else. The reply's body is
-    never put in a message: only the status.
+    which no retry fixes; a plain `FetchError` for anything else. The reply's
+    body is never put in a message: only the status.
     """
-    request = urllib.request.Request(  # noqa: S310 - a fixed https URL
-        f"{BASE_URL}/oauth/token",
-        data=json.dumps({
+    try:
+        payload = post_json(f"{BASE_URL}/oauth/token", {
             "grant_type": "refresh_token",
             "refresh_token": creds.refresh_token,
             "client_secret": creds.client_secret,
-        }).encode(),
-        method="POST",
-        headers={"User-Agent": _USER_AGENT, "Content-Type": "application/json",
-                 "Accept": "application/json"},
-    )
-    try:
-        payload = _open(request, what="token", timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (400, 401, 403):
+        }, what="tastytrade token", headers=_HEADERS)
+    except FetchError as exc:
+        if exc.status in _REFUSED:
             raise CredentialsRefused(
-                f"tastytrade refused the saved credentials (HTTP {exc.code}): the "
+                f"tastytrade refused the saved credentials (HTTP {exc.status}): the "
                 f"client secret was regenerated or the grant was deleted. Create a "
-                f"grant again and save both in Settings") from None
-        raise TastyError(f"token: HTTP {exc.code}") from None
+                f"grant again and save both in Settings", status=exc.status) from None
+        raise
     token = payload.get("access_token") if isinstance(payload, dict) else None
     if not isinstance(token, str) or not token:
-        raise TastyError("token: the reply carried no access token")
+        raise Malformed("tastytrade token: the reply carried no access token")
     lifetime = _number(payload.get("expires_in"))
     return token, lifetime if lifetime and lifetime > 0 else _ACCESS_TOKEN_S
 
@@ -423,8 +364,9 @@ def _theirs(symbol: str) -> str:
 
 
 def _number(value: Any) -> float | None:
-    """A finite float, or None. tastytrade sends its decimals as JSON strings.
-    Booleans are not numbers here, for `bool` being an `int`."""
+    """A finite float, or None. tastytrade sends its decimals as JSON strings,
+    which `net.number` does not read. Booleans are not numbers here, for `bool`
+    being an `int`."""
     if isinstance(value, bool) or not isinstance(value, int | float | str):
         return None
     try:
@@ -447,7 +389,7 @@ def _epoch(value: Any) -> int | None:
 
 
 def _items(payload: Any) -> list[dict[str, Any]]:
-    """The per-underlying objects of a `/market-metrics` reply, or a loud failure.
+    """The per-underlying objects of a `/market-metrics` reply, or `Malformed`.
 
     A reply with no item list is a failure and not "nothing to report": an error
     page read as an empty answer would be kept as one.
@@ -455,7 +397,7 @@ def _items(payload: Any) -> list[dict[str, Any]]:
     data = payload.get("data") if isinstance(payload, dict) else None
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
-        raise TastyError("market-metrics: the reply carried no items")
+        raise Malformed("tastytrade market-metrics: the reply carried no items")
     return [item for item in items if isinstance(item, dict)]
 
 
@@ -464,7 +406,7 @@ def _ours(item: Mapping[str, Any], asked: Mapping[str, Iterable[str]]) -> Iterab
     return asked.get(str(item.get("symbol") or "").upper(), ())
 
 
-def parse_metrics(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str, IvRank]:
+def parse_ranks(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str, IvRank]:
     """Read the ranks out of a `/market-metrics` reply.
 
     `asked` maps tastytrade's spelling of each symbol to the watchlist's, and
@@ -482,20 +424,21 @@ def parse_metrics(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str,
         level = _number(item.get("implied-volatility-index"))
         as_of = _epoch(item.get("implied-volatility-updated-at"))
         for symbol in _ours(item, asked):
-            out[symbol] = IvRank(
-                symbol=symbol, rank=rank * 100,
-                iv_index=None if level is None else level * 100, as_of=as_of)
+            out[symbol] = IvRank(rank=rank * 100,
+                                 iv_index=None if level is None else level * 100,
+                                 as_of=as_of)
     return out
 
 
-def parse_earnings(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str, Earnings]:
+def parse_reports(payload: Any,
+                  asked: Mapping[str, Iterable[str]]) -> dict[str, EarningsReport]:
     """Read each underlying's earnings report out of a `/market-metrics` reply.
 
-    Keyed like `parse_metrics`. A symbol is left out when tastytrade lists no
+    Keyed like `parse_ranks`. A symbol is left out when tastytrade lists no
     report for it (a fund), no readable date, or marks the report not `visible`,
     which is its own word for one it does not show.
     """
-    out: dict[str, Earnings] = {}
+    out: dict[str, EarningsReport] = {}
     for item in _items(payload):
         report = item.get("earnings")
         if not isinstance(report, dict) or report.get("visible") is False:
@@ -507,46 +450,43 @@ def parse_earnings(payload: Any, asked: Mapping[str, Iterable[str]]) -> dict[str
             date.fromisoformat(day)
         except ValueError:
             continue
+        timing = _TIME_OF_DAY.get(str(report.get("time-of-day") or "").upper())
         for symbol in _ours(item, asked):
-            out[symbol] = Earnings(
-                symbol=symbol, day=day,
-                timing=_TIME_OF_DAY.get(str(report.get("time-of-day") or "").upper()))
+            out[symbol] = EarningsReport(day=day, timing=timing)
     return out
 
 
-def _metrics(names: list[str], *, timeout: int) -> Any:
+def _metrics(names: list[str]) -> Any:
     """One `/market-metrics` request for `names`, in tastytrade's spelling."""
     # Their documented form: commas as they are, a slash percent-encoded.
     url = (f"{BASE_URL}/market-metrics?symbols="
            f"{urllib.parse.quote(','.join(names), safe=',')}")
 
     def ask(token: str) -> Any:
-        request = urllib.request.Request(url, headers={  # noqa: S310 - fixed https URL
-            "User-Agent": _USER_AGENT, "Accept": "application/json",
-            "Authorization": f"Bearer {token}"})
-        return _open(request, what="market-metrics", timeout=timeout)
+        return get_json(url, what="tastytrade market-metrics",
+                        headers={**_HEADERS, "Authorization": f"Bearer {token}"})
 
     try:
         try:
-            return ask(_access_token(timeout=timeout))
-        except urllib.error.HTTPError as exc:
-            if exc.code != 401:
+            return ask(_access_token())
+        except FetchError as exc:
+            if exc.status != 401:
                 raise
         # 401 is an access token that expired early or was revoked: one new
         # exchange, then the answer stands.
-        return ask(_access_token(timeout=timeout, fresh=True))
-    except urllib.error.HTTPError as exc:
-        if exc.code == 403:
+        return ask(_access_token(fresh=True))
+    except FetchError as exc:
+        if exc.status == 403:
             raise CredentialsRefused(
                 "tastytrade answered that this grant may not read market metrics "
                 "(HTTP 403): the OAuth client needs the read scope. Create a grant "
-                "with it and save both in Settings") from None
-        raise TastyError(f"market-metrics: HTTP {exc.code}") from None
+                "with it and save both in Settings", status=403) from None
+        raise
 
 
 def _fetch[T](
     symbols: Iterable[str],
-    parse: Callable[[Any, Mapping[str, Iterable[str]]], dict[str, T]], *, timeout: int,
+    parse: Callable[[Any, Mapping[str, Iterable[str]]], dict[str, T]],
 ) -> dict[str, T]:
     """`parse` over one request per `_SYMBOLS_PER_REQUEST` of `symbols`."""
     asked: dict[str, list[str]] = {}
@@ -555,29 +495,24 @@ def _fetch[T](
     names = sorted(asked)
     out: dict[str, T] = {}
     for start in range(0, len(names), _SYMBOLS_PER_REQUEST):
-        chunk = names[start:start + _SYMBOLS_PER_REQUEST]
-        out.update(parse(_metrics(chunk, timeout=timeout), asked))
+        out.update(parse(_metrics(names[start:start + _SYMBOLS_PER_REQUEST]), asked))
     return out
 
 
-def fetch_ranks(
-    symbols: Iterable[str], *, timeout: int = _TIMEOUT_S,
-) -> dict[str, IvRank]:
+def fetch_ranks(symbols: Iterable[str]) -> dict[str, IvRank]:
     """tastytrade's IV rank for each of `symbols` that has one.
 
     One request per `_SYMBOLS_PER_REQUEST` symbols. A symbol missing from the
     result has no rank at tastytrade. Raises `CredentialsMissing` or
-    `CredentialsRefused` when the reader has to save credentials first, and
-    `TastyError` when the request failed and is worth making again.
+    `CredentialsRefused` when the reader has to save credentials first, and any
+    other `FetchError` when the request failed and is worth making again.
     """
-    return _fetch(symbols, parse_metrics, timeout=timeout)
+    return _fetch(symbols, parse_ranks)
 
 
-def fetch_earnings(
-    symbols: Iterable[str], *, timeout: int = _TIMEOUT_S,
-) -> dict[str, Earnings]:
+def fetch_reports(symbols: Iterable[str]) -> dict[str, EarningsReport]:
     """tastytrade's earnings report for each of `symbols` that has one listed.
 
     The same request as `fetch_ranks`, and the same errors.
     """
-    return _fetch(symbols, parse_earnings, timeout=timeout)
+    return _fetch(symbols, parse_reports)
