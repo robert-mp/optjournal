@@ -61,13 +61,16 @@ from optjournal.stats import (
     DashboardData,
     HistoryNote,
     PeriodData,
+    StatsData,
     annual_stats,
     annual_total,
     available_months,
     dashboard_data,
     history_note,
+    month_stats,
     monthly_stats,
     period_data,
+    stats_data,
 )
 from optjournal.stored import (
     BookData,
@@ -161,6 +164,9 @@ class State(TypedDict):
     close_rule: str
     pnl_rule: str
     stats: DashboardData
+    #: The selected month's whole year, for the Dashboard's year scorecard.
+    #: None under All time, which has no year.
+    year: StatsData | None
     positions: list[ReplayablePosition]
     book: BookData
     allocation: Allocation
@@ -313,6 +319,10 @@ def build_state(
             # opening shape. A period row of Annual or Monthly has none of them.
             "stats": dashboard_data(conn, selected, view, scope=scope,
                                     shapes=fill_shapes(view_cards), today=today),
+            # The selected month's whole year over the same scope, under it.
+            "year": stats_data(month_stats(conn, selected[:4],
+                                           asset_category=view.report.asset_category,
+                                           scope=scope)) if selected else None,
             # Each row with the key of the replay it opens, its card's or its own, how
             # much of its position the archive holds (`Verdict.record`) and whether
             # it is still held: its newest episode's, the closed one for a row fills

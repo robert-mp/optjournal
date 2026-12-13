@@ -6,14 +6,14 @@ import {dayLabel, esc, infoTip, monthLabel, num, pct, plural, shortDay, signedPc
   statCard, statsGrid} from './format.js';
 import {S, TILE_LABELS, basisOf, cash, ccyNote, moneyOf, signedMo, tileKeys} from './state.js';
 
-export function dashboard(){
-  const st=S.state, s=st.stats;
-  const label=monthLabel(st.selected_month);
+/* The period tiles over one period's stats `s`, keyed by tile. A function of `s`
+   so the month grid and the year scorecard draw the same cards. */
+function tileRegistry(s){
   const nl=s.net_liq_base;
   /* Keyed by tile and drawn in the reader's order (`tileKeys`). Each renderer is
      handed its label from state.js's TILE_LABELS, the list the Settings chooser
-     shows, and its key. The registry sits inside dashboard() because every figure
-     needs the period's stats. Every tile, Net P&L included, takes one cell of a
+     shows, and its key. The registry takes the period's stats because every figure
+     needs them. Every tile, Net P&L included, takes one cell of a
      uniform grid, so the order the reader chooses is the order shown. */
   const signedTile=(k,mo,note,key)=>{const f=signedMo(mo);
     return statCard(k,f.text,note,f.cls,key);};
@@ -98,6 +98,13 @@ export function dashboard(){
           `${plural(rk.decided,'close')}, realised P&L summed`,'sm',key)
       : statCard(k,'—',none,'dim2',key);
   }
+  return R;
+}
+
+export function dashboard(){
+  const st=S.state, s=st.stats;
+  const label=monthLabel(st.selected_month);
+  const R=tileRegistry(s);
   const cards=tileKeys().map(key=>R[key](TILE_LABELS[key],key));
 
   /* The `.sub` caption says something only when it is unusual (a restatement
@@ -140,6 +147,21 @@ export function dashboard(){
       <div class="sub">Realised P&amp;L added up day by day, one dot per day with a
         fill.</div></div></div>
     ${chart(s.days)}
+  </div>
+  ${st.year?yearScorecard(st.year):''}`;
+}
+
+/* The selected month's whole year, in the dashboard's own tiles. A fixed set, not
+   the reader's order, which arranges the month above. No `data-tile` key: that
+   names the chooser's tiles, and these are not them. */
+const YEAR_TILES=['net_pnl','trades','win_rate','profit_factor',
+  'avg_win','avg_loss','commissions','gain'];
+function yearScorecard(y){
+  const R=tileRegistry(y);
+  return `<div class="card">
+    <div class="crow"><div><h2>${esc(y.month)} Scorecard</h2>
+      <div class="sub">The whole year so far, counted the same way.</div></div></div>
+    ${statsGrid(YEAR_TILES.map(key=>R[key](TILE_LABELS[key],'')))}
   </div>`;
 }
 

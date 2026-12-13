@@ -266,6 +266,13 @@ def test_the_dashboard_renders_from_the_payload(served):
         assert tile in text, f"no {tile} tile"
     assert "Winning Trades" not in text and "L / Trade" not in text
 
+    # The year scorecard under the month chart. The page opens on `month=current`,
+    # not the all-time payload read above.
+    with urllib.request.urlopen(served + "/api/state?month=current") as res:
+        opened = json.load(res)
+    assert opened["year"]["closes"], "the demo's year closed nothing, so this proves nothing"
+    assert f"{opened['year']['month']} Scorecard" in text, "the year scorecard is missing"
+
     # The header dateline, which SHIPS EMPTY in the markup and is filled by JS.
     # That is precisely the shape source analysis cannot check: a renderKicker
     # that never runs, or throws, leaves the page's most prominent small line
@@ -420,7 +427,9 @@ def test_the_header_keeps_the_months_net_pnl_and_the_body_does_not_repeat_it(
     dash, dash_text = seen["dashboard"]
     assert 'class="pfig"' in dash, "the Dashboard header lost the month's Net P&L"
     assert 'class="pfig"' in seen["calendar"][0], "Calendar lost its period figure"
-    perf = dash.split("Performance</h2>", 1)[1].split('<svg class="chart"', 1)[0]
+    # Up to the chart, or to the next card when the month has no fills to chart.
+    perf = re.split(r'<svg class="chart"|<div class="card"',
+                    dash.split("Performance</h2>", 1)[1], maxsplit=1)[0]
     assert "€" not in perf and "$" not in perf, f"a figure is back in the chart's corner: {perf}"
     pills = [re.sub(r"<[^>]+>", "", pill).strip() for pill in
              re.findall(r'<span class="pill"[^>]*>(.*?)</span>', dash, re.S)]

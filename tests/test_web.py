@@ -513,6 +513,24 @@ def test_a_month_outside_the_account_life_falls_back_to_all_time(populated):
     assert state["stats"]["month"] == "ALL"
 
 
+def test_the_year_scorecard_is_the_selected_months_whole_year(populated):
+    """The Dashboard's year scorecard is the selected month's year, and only it.
+
+    It counts every day the month does, so the two agree on the month they share;
+    under All time there is no year to score.
+    """
+    everything = build_state(ServeConfig(Home(populated, RAW_DIR), query_id=None))
+    assert everything["year"] is None
+    month = everything["months"][0]
+    state = build_state(ServeConfig(Home(populated, RAW_DIR), query_id=None), month=month)
+    year = state["year"]
+    assert year["month"] == month[:4]
+    days = [d["day"] for d in year["days"]]
+    assert days and all(day.startswith(month[:4]) for day in days)
+    assert {d["day"] for d in state["stats"]["days"]} <= set(days)
+    assert year["closes"] >= state["stats"]["closes"]
+
+
 @pytest.mark.parametrize(("trade_type", "written", "built"), [
     (None, False, 1), ("odte", False, 1), ("equities", False, 2),
     (None, True, 2), ("odte", True, 2), ("equities", True, 2),
