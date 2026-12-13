@@ -504,8 +504,8 @@ def render_watchlist(rows: list[dict]) -> str:
 
         Both, never one: the date alone makes the reader do the arithmetic, and the
         countdown alone is a bare number in a table whose every other figure is
-        measured off stored closes. Zacks' estimate is marked "~", as the page
-        marks it, so a guess from past reporting dates never reads as a date.
+        measured off stored closes. A feed's estimate is marked "~", as the page
+        marks it, so a guess never reads as a date.
 
         A past date says so in words rather than printing a negative day count.
         `-13d` in a column of countdowns reads as a countdown that ran backwards; a
@@ -587,13 +587,13 @@ def render_watchlist(rows: list[dict]) -> str:
         # than left to inference: a reader who has seen the tab's IVR column would
         # otherwise read this report's silence as "no such figure exists", when what
         # it means is "this report does not spend network requests". Every column
-        # above comes out of the database; `iv.fetch_iv_rank` costs two HTTP calls per
-        # symbol, and a reporting command that quietly reached the network would be a
-        # different kind of command.
+        # above comes out of the database; `tasty.fetch_ranks` is a request to
+        # tastytrade with the reader's credentials, and a reporting command that
+        # quietly reached the network would be a different kind of command.
         _wrapped(
             "ivr, the IMPLIED vol rank the Watchlist tab shows, is not here: it is "
-            "CBOE's figure and costs two requests per symbol, and this report reads "
-            "only the journal"
+            "tastytrade's figure, fetched with your tastytrade credentials, and this "
+            "report reads only the journal"
         ),
         _wrapped(f"bx is {PARAMS_CAPTION}; the weekly arm reads ISO weeks, "
                  f"Monday start"),
@@ -602,8 +602,8 @@ def render_watchlist(rows: list[dict]) -> str:
         # the only column here that is not measured off stored closes.
         _wrapped(
             "earnings is the date you recorded, else the one Nasdaq lists from "
-            "Zacks, fetched when the Watchlist tab refreshes; ~ marks Zacks' "
-            "estimate from past reporting dates rather than a date the company "
+            "Zacks, else the one tastytrade lists, fetched when the Watchlist tab "
+            "refreshes; ~ marks an estimate rather than a date the company "
             "announced. A dash means neither is stored: a fund has none. "
             "`optjournal watch NVDA --earnings 2026-08-27` records one, which "
             "wins; the days beside it are counted from the ET trading day on "

@@ -101,6 +101,10 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("watchlist", "earnings_confirmed", "INTEGER"),
     ("watchlist", "earnings_timing", "TEXT"),
     ("watchlist", "earnings_checked_at", "TEXT"),
+    # Which feed the fetched date came from: "nasdaq", or "tastytrade" where
+    # Nasdaq had none and the reader's tastytrade account lists an upcoming
+    # report. Null on a row fetched before this column, which was Nasdaq's.
+    ("watchlist", "earnings_feed", "TEXT"),
     # WHICH FLEX QUERY DELIVERED THIS FILL, and therefore how much to trust it.
     #
     # A Trade Confirmation query reports a fill the same session; an Activity
@@ -479,6 +483,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
   earnings_confirmed INTEGER,
   earnings_timing TEXT,
   earnings_checked_at TEXT,
+  earnings_feed TEXT,
   added_at   TEXT NOT NULL
 );
 

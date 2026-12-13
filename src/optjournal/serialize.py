@@ -20,6 +20,7 @@ is the consumer's job -- the page formats for humans, --json does not.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
@@ -1097,8 +1098,25 @@ def _days_until(recorded: str | None, *, today: date) -> int | None:
     return None if day is None else (day - today).days
 
 
+WATCH_HISTORY = 520
+
+
+def quote_bx(conn: sqlite3.Connection, symbol: str, price: float | None,
+             at: int | None) -> dict[str, Any]:
+    """Project the daily arm using one last trade for the next uncollected session."""
+    if at is None or price is None or not math.isfinite(price) or price <= 0:
+        return {}
+    series = watch_closes(conn, symbol, sessions=WATCH_HISTORY - 1)
+    if not series or et_day(at) <= series[0][0]:
+        return {}
+    value = bxtrender_short([price, *(close for _, close in series)])
+    if value is None:
+        return {}
+    return {"bx_daily": value, "bx_bucket": bucket(value), "bx_through": series[0][0]}
+
+
 def watchlist_data(
-    conn: sqlite3.Connection, *, sessions: int = 21, history: int = 520,
+    conn: sqlite3.Connection, *, sessions: int = 21, history: int = WATCH_HISTORY,
     now: datetime | None = None,
 ) -> list[Row]:
     """Watched symbols with price, realised vol, and this journal's own context.
@@ -1173,7 +1191,7 @@ def watchlist_data(
     """
     rows = conn.execute(
         "SELECT symbol, note, earnings_on, alert_above, alert_below, added_at,"
-        " earnings_next, earnings_confirmed, earnings_timing"
+        " earnings_next, earnings_confirmed, earnings_timing, earnings_feed"
         " FROM watchlist ORDER BY symbol"
     ).fetchall()
     # One ET day for the whole payload, so two rows of one response cannot land on
@@ -1298,16 +1316,21 @@ def watchlist_data(
             #: recorded.
             "earnings_on": row["earnings_on"],
             #: The date in force: the typed one when there is one, else the feed's
-            #: (Nasdaq, from Zacks). `earnings_source` says which, and for the
-            #: feed's whether it is the company's announced date or Zacks' estimate
-            #: from past reporting dates, so the page never prints a guess as a
-            #: date. `earnings_timing` is the feed's "before open" or "after close".
+            #: (Nasdaq from Zacks, else tastytrade). `earnings_source` says which,
+            #: and for the feed's whether it is the company's announced date or an
+            #: estimate, so the page never prints a guess as a date.
+            #: `earnings_timing` is the feed's own word for when in the day.
             "earnings_date": row["earnings_on"] or row["earnings_next"],
             "earnings_source": ("typed" if row["earnings_on"]
                                 else None if not row["earnings_next"]
                                 else "confirmed" if row["earnings_confirmed"]
                                 else "estimated"),
             "earnings_timing": None if row["earnings_on"] else row["earnings_timing"],
+            #: Which feed the date in force came from, "nasdaq" or "tastytrade",
+            #: so the page names it. None for a typed date and for no date. A row
+            #: fetched before the column existed was Nasdaq's.
+            "earnings_feed": (None if row["earnings_on"] or not row["earnings_next"]
+                              else row["earnings_feed"] or "nasdaq"),
             #: The reader's price alerts, verbatim. Crossed or not is the page's
             #: to say, against the price it is showing (`watch.alertState`).
             "alert_above": row["alert_above"],

@@ -272,9 +272,42 @@ def test_a_second_serve_cannot_take_the_port_the_first_is_serving_on(journal):
         first.communicate(timeout=EXIT_BUDGET_S)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a serve run by hand on Windows refuses")
+def test_restart_now_restarts_a_serve_the_launcher_does_not_run(journal, monkeypatch):
+    """From a shell or under launchd nothing reads the restart exit code, so
+    Restart now was refused there and the banner could only ask to be restarted
+    by hand. `serve` starts itself again instead: the same process, so whatever
+    waits on it keeps waiting, a second startup banner, and the port it left."""
+    monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    port = _free_port()
+    proc = _serve(journal, port)
+    try:
+        _wait_until_bound(proc, port)
+        assert _post_restart(port) == (202, {"ok": True, "kind": "restarting"})
+        # The old listener goes, then the new one binds. Missing the gap only
+        # costs the wait: by its end the new one is long since up.
+        deadline = time.monotonic() + EXIT_BUDGET_S
+        while time.monotonic() < deadline:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            except OSError:
+                break
+            time.sleep(0.02)
+        _wait_until_bound(proc, port)
+        assert proc.poll() is None, "serve exited rather than starting again"
+    finally:
+        _stop(proc)
+        output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
+    assert output.count("optjournal UI on http://127.0.0.1") == 2, output
+    assert "Restarting optjournal" in output
+    assert proc.returncode == 0, output
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a serve run by hand restarts itself here")
 def test_restart_now_is_refused_where_nothing_would_start_serve_again(journal,
                                                                      monkeypatch):
-    """Run by hand rather than by the launcher, a restart would only stop it."""
+    """Run by hand on Windows rather than by the launcher, a restart would only
+    stop it."""
     monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
     port = _free_port()
     proc = _serve(journal, port)

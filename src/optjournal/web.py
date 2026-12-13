@@ -69,7 +69,7 @@ from typing import Any
 
 from py_ibkr import FlexError, FlexLockoutError, FlexRateLimitError
 
-from optjournal import __version__, install, journal, replay, updates
+from optjournal import __version__, install, journal, replay, tasty, updates
 from optjournal import earnings as earnings_mod
 from optjournal import settings as prefs
 from optjournal.ahead import WEEKS_SHOWN, refresh_calendar
@@ -98,7 +98,6 @@ from optjournal.flex import (
 )
 from optjournal.history import build_history
 from optjournal.ingest import DEFAULT_ASSET_FILTER
-from optjournal.iv import IvFetchError, IvRank, fetch_iv_rank
 from optjournal.iv import band as iv_band
 from optjournal.jobs import (
     FIRST_COLLECTION,
@@ -133,6 +132,7 @@ from optjournal.serialize import (
     portfolio_data,
     position_marks,
     positions_data,
+    quote_bx,
     refresh_odte_bars,
     statements_data,
     watchlist_data,
@@ -322,6 +322,15 @@ def _refresh_earnings(conn: sqlite3.Connection, symbols: list[str], *,
     stamped, success or not, so a dead endpoint costs one request per symbol per
     day rather than one per refresh.
 
+    NASDAQ FIRST, THEN TASTYTRADE FOR WHAT IS LEFT. Nasdaq says in words whether
+    a date is announced or estimated, which tastytrade's reply does not (see
+    `tasty.py`), so it stays the first feed. The symbols it gave no date for, or
+    could not be asked about, go to tastytrade in one request, where the reader
+    has connected it. tastytrade lists the next report or the most recent one, so
+    a date already past is no answer; and its date counts as announced only when
+    it carries a release time, which is the one thing that set the announced
+    dates apart in the reply measured. `earnings_feed` records which answered.
+
     EVERY FETCH FIRST, THEN EVERY WRITE in one short transaction. A fetch can
     take up to `earnings._TIMEOUT_S`, and writing after each one held the
     journal's write lock across the next, so a watchlist save made meanwhile
@@ -354,6 +363,21 @@ def _refresh_earnings(conn: sqlite3.Connection, symbols: list[str], *,
             found[symbol] = asked[symbol].result()
         except earnings_mod.EarningsFetchError as exc:
             log.debug("earnings %s failed: %s", symbol, exc)
+    undated = [symbol for symbol in due if found.get(symbol) is None]
+    try:
+        listed = tasty.fetch_earnings(undated) if undated else {}
+    except tasty.TastyError as exc:
+        # Not connected, refused or failed: Nasdaq's answers stand alone.
+        log.debug("tastytrade earnings failed: %s", exc)
+        listed = {}
+    today = datetime.now(MARKET_TZ).date().isoformat()
+    theirs: set[str] = set()
+    for symbol, report in listed.items():
+        if report.day >= today:
+            found[symbol] = earnings_mod.Earnings(
+                day=report.day, confirmed=report.timing is not None,
+                timing=report.timing)
+            theirs.add(symbol)
     for symbol in due:
         if symbol not in found:
             conn.execute("UPDATE watchlist SET earnings_checked_at = ? WHERE symbol = ?",
@@ -362,10 +386,12 @@ def _refresh_earnings(conn: sqlite3.Connection, symbols: list[str], *,
         answer = found[symbol]
         conn.execute(
             "UPDATE watchlist SET earnings_next = ?, earnings_confirmed = ?,"
-            " earnings_timing = ?, earnings_checked_at = ? WHERE symbol = ?",
+            " earnings_timing = ?, earnings_feed = ?, earnings_checked_at = ?"
+            " WHERE symbol = ?",
             (answer.day if answer else None,
              (1 if answer.confirmed else 0) if answer else None,
              answer.timing if answer else None,
+             ("tastytrade" if symbol in theirs else "nasdaq") if answer else None,
              stamp, symbol),
         )
     conn.commit()
@@ -399,74 +425,85 @@ def _inverted_alert(conn: sqlite3.Connection, symbol: str,
             f"price: the level above has to be higher than the level below.")
 
 
-#: How long a fetched IV rank is reused. CBOE's quotes are delayed and its
-#: trailing-year bounds move once a day.
+#: How long a fetched IV rank is reused. tastytrade's figures move with the
+#: session, and the watchlist refreshes far more often than they change.
 IV_RANK_MAX_AGE_S = 15 * 60
 
 #: Requests in flight at once on /api/quotes. Measured live on 2026-10-16, eight
 #: answered eleven symbols in 1.9 s where one after another took 11.8 s.
 QUOTE_WORKERS = 8
 
+#: How long saving tastytrade credentials waits for tastytrade to accept them.
+#: Short, because a Save button is waiting on it; a save that cannot reach
+#: tastytrade stores them unchecked and says so.
+TASTY_CHECK_TIMEOUT_S = 10
 
-def _iv_ranks(symbols: list[str], *, held: dict[str, tuple[float, IvRank | None]],
-              pool: ThreadPoolExecutor) -> dict[str, Any]:
-    """CBOE's IV rank per symbol, and the two absences told apart.
+#: How large a tastytrade credentials POST may be: two values of up to
+#: `tasty.SECRET_MAX_LEN` each, which is past `_body`'s default.
+TASTY_BODY_LIMIT = 4 * tasty.SECRET_MAX_LEN
 
-    THREE OUTCOMES, not two, which is the whole reason this is a function rather
-    than a comprehension. A symbol can rank; or CBOE can decline to carry it, which
-    is an ANSWER and belongs in `unranked`; or the request can fail, which is a
-    FAILURE and belongs in `ranks_failed`. Collapsing the last two would let a
-    server having a bad minute render as "this symbol has no options", which is a
-    false statement about the reader's own watchlist. `iv.fetch_iv_rank` draws the
-    same line one level down: None for a 403, raise for anything else.
 
-    One dead symbol does not blank the others, matching `_quotes` above: the loop
-    keeps going and the failure is named in the reply.
+def _iv_ranks(
+    symbols: list[str], *, held: dict[str, tuple[float, tasty.IvRank | None]],
+) -> dict[str, Any]:
+    """tastytrade's IV rank per symbol, and why one is absent.
+
+    ONE request for every symbol whose answer is older than `IV_RANK_MAX_AGE_S`.
+    An answer, a rank or "tastytrade has none", is kept in `held` with the
+    monotonic time it was fetched; a failure is not kept, so the next refresh
+    asks again, and a symbol answered earlier keeps its rank through it.
+
+    Three absences. `unranked` is tastytrade's answer: it has no rank for the
+    symbol. `ranks_failed` is a request that failed, so a bad minute does not read
+    as "this symbol has no options". `ranks_setup` is a sentence, set when no rank
+    can come back until the reader saves tastytrade credentials: none stored, or
+    tastytrade refused them. It leaves `ranks_failed` empty, since asking again
+    would change nothing.
 
     `band` is computed HERE rather than in the page, so the cut point that the two
     filter chips are worded from lives once, in `iv.py`, beside the comment that
     says it is the reader's chosen line and not tastytrade's.
 
-    An answer, a rank or "not carried", is kept in `held` for `IV_RANK_MAX_AGE_S`
-    with the monotonic time it was fetched; a failure is not kept, so the next
-    refresh asks again.
+    The demo asks too, unlike a Flex fetch: a rank is market data about a ticker,
+    so nothing of the account behind the credential reaches the demo's pages.
     """
-    def ask(symbol: str) -> IvRank | None:
-        kept = held.get(symbol)
-        if kept is not None and time.monotonic() - kept[0] < IV_RANK_MAX_AGE_S:
-            return kept[1]
-        got = fetch_iv_rank(symbol)
-        held[symbol] = (time.monotonic(), got)
-        return got
-
-    asked = {symbol: pool.submit(ask, symbol) for symbol in symbols}
-    ranks: dict[str, Any] = {}
-    unranked: list[str] = []
-    ranks_failed: list[str] = []
-    for symbol in symbols:
+    out: dict[str, Any] = {"ranks": {}, "unranked": [], "ranks_failed": [],
+                           "ranks_setup": None}
+    now = time.monotonic()
+    stale = [symbol for symbol in symbols
+             if symbol not in held or now - held[symbol][0] >= IV_RANK_MAX_AGE_S]
+    unanswered: set[str] = set()
+    if stale:
         try:
-            got = asked[symbol].result()
-        except IvFetchError as exc:
-            log.debug("iv rank %s failed: %s", symbol, exc)
-            ranks_failed.append(symbol)
+            got = tasty.fetch_ranks(stale)
+        except (tasty.CredentialsMissing, tasty.CredentialsRefused) as exc:
+            out["ranks_setup"] = str(exc)
+            unanswered = set(stale)
+        except tasty.TastyError as exc:
+            log.warning("tastytrade IV ranks failed: %s", exc)
+            unanswered = set(stale)
+            out["ranks_failed"] = list(stale)
+        else:
+            for symbol in stale:
+                held[symbol] = (now, got.get(symbol))
+    for symbol in symbols:
+        if symbol in unanswered:
             continue
-        if got is None:
-            unranked.append(symbol)
+        kept = held[symbol][1]
+        if kept is None:
+            out["unranked"].append(symbol)
             continue
-        ranks[symbol] = {
-            "rank": got.rank,
-            "iv30": got.iv30,
-            #: The bounds travel WITH the rank. The same 76.7 inside a two-point
-            #: year is a different fact from one inside a seventy-point year, and
-            #: without them on screen the figure cannot be reproduced or doubted.
-            "low": got.low,
-            "high": got.high,
-            "band": iv_band(got.rank),
-            #: CBOE's own stamp, not the moment of the fetch: outside market hours
-            #: this endpoint keeps serving the last session's reading.
-            "as_of": got.as_of,
+        out["ranks"][symbol] = {
+            "rank": kept.rank,
+            #: The level travels WITH the rank: a high rank on a modest implied
+            #: vol is a different fact from one on a high implied vol.
+            "iv_index": kept.iv_index,
+            "band": iv_band(kept.rank),
+            #: tastytrade's own stamp, not the moment of the fetch: outside
+            #: market hours it keeps serving the last session's reading.
+            "as_of": kept.as_of,
         }
-    return {"ranks": ranks, "unranked": unranked, "ranks_failed": ranks_failed}
+    return out
 
 
 def _origin_is_same(origin: str | None, *, host: str, port: int) -> bool:
@@ -764,6 +801,12 @@ def build_state(
                 month_stats(conn, selected, asset_category=view_category,
                             scope=scope, report=view_report)
             ),
+            # The selected month's whole year over the same scope, for the
+            # Dashboard's year scorecard. None under All time, which has no year.
+            "year": stats_data(
+                month_stats(conn, selected[:4], asset_category=view_category,
+                            scope=scope, report=view_report)
+            ) if selected else None,
             "positions": positions_data(conn),
             "allocation": allocation_data(conn),
             # Net liquidation over time against the money put in, for the
@@ -929,6 +972,9 @@ def build_state(
         # page asks `GET /api/settings/token` from a button instead, so the cost
         # is paid by someone who wants the answer.
         "token": None,
+        # The same, for the tastytrade credentials the IV rank is read with:
+        # `GET /api/settings/tastytrade`.
+        "tastytrade": None,
     }
     # WHAT IN THIS PAYLOAD IS NOT SETTLED YET.
     #
@@ -947,9 +993,10 @@ def build_state(
     state["install"] = {
         "home": str(db_path.parent),
         "supervised": supervised,
-        # The same answer under a key only a server with `/api/restart` sends,
-        # so a page in front of an older one shows the restart banner's text alone.
-        "restartable": supervised,
+        # Whether `/api/restart` restarts rather than refuses (`restart_by`).
+        # Under a key only a server with that endpoint sends, so a page in front
+        # of an older one shows the restart banner's text alone.
+        "restartable": restart_by() is not None,
         "previous": [str(p) for p in install.previous_journals(db_path.parent)],
     }
     state["sync"] = {
@@ -1215,8 +1262,9 @@ class ServeConfig:
     #: This server's scheduler, so a settings save can ask it to collect now
     #: (`_Handler._collect_now`). None with `--no-scheduler` and in the demo.
     collector: Scheduler | None = None
-    #: CBOE's answers by symbol, kept for `IV_RANK_MAX_AGE_S`. See `_iv_ranks`.
-    iv_ranks: dict[str, tuple[float, IvRank | None]] = field(default_factory=dict)
+    #: tastytrade's answers by symbol, kept for `IV_RANK_MAX_AGE_S`. See
+    #: `_iv_ranks`.
+    iv_ranks: dict[str, tuple[float, tasty.IvRank | None]] = field(default_factory=dict)
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -1310,8 +1358,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # EVERY API GET, not a list of the ones that do work today, for the
         # reason the POST guard sits ahead of its router: a route added later is
         # covered by default. Several do work a page elsewhere could trigger with
-        # an `<img src>`: /api/quotes spends Yahoo, CBOE and Nasdaq requests and
-        # writes the journal, /api/settings/token wakes the keyring, /api/update
+        # an `<img src>`: /api/quotes spends Yahoo, tastytrade and Nasdaq requests
+        # and writes the journal, /api/settings/token wakes the keyring, /api/update
         # reaches GitHub. The page, its assets and the companion are not under
         # /api/ and stay reachable from a link.
         if path.startswith("/api/") and self._from_another_site():
@@ -1387,6 +1435,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._json(500, {"error": f"database not readable: {exc}"})
         elif path == "/api/settings/token":
             self._json(*self._token_status())
+        elif path == "/api/settings/tastytrade":
+            self._json(*self._tasty_status())
         elif path == "/api/quotes":
             self._json(*self._quotes())
         elif path == "/api/jobs/run":
@@ -1395,7 +1445,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # A GET that may reach GitHub, once per `updates.CHECK_EVERY_S`. Its
             # own route rather than a key on /api/state, so a slow or absent
             # network never delays the page itself.
-            self._json(200, updates.check())
+            #
+            # `started` is this process's, not the check's: the page waiting on a
+            # restart polls here, and a restart onto the same version changes
+            # nothing else in the reply.
+            self._json(200, {**updates.check(), "started": _STARTED})
         else:
             self._json(404, {"error": "not found"})
 
@@ -1425,30 +1479,33 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             earnings_asked = _refresh_earnings(conn, symbols)
         with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
             asked = {symbol: pool.submit(fetch_quote, symbol) for symbol in symbols}
-            ranked = _iv_ranks(symbols, held=self.cfg.iv_ranks, pool=pool)
+            # On this thread while the pool fetches the quotes: one request.
+            ranked = _iv_ranks(symbols, held=self.cfg.iv_ranks)
         quotes: dict[str, Any] = {}
         failed: list[str] = []
-        for symbol in symbols:
-            try:
-                quote = asked[symbol].result()
-            except BarFetchError as exc:
-                log.debug("quote %s failed: %s", symbol, exc)
-                failed.append(symbol)
-                continue
-            quotes[symbol] = {
-                "price": quote.price,
-                "at": quote.at,
-                "previous_close": quote.previous_close,
-                "currency": quote.currency,
-                #: The company name rides HERE rather than in `/api/state`, and
-                #: that is the split this route exists for: it is fetched fact,
-                #: already inside the reply this request pays for, so it costs
-                #: nothing extra -- while a per-symbol name on the state payload
-                #: would spend a request on every page load and every tab switch.
-                #: The consequence is designed for rather than hidden: a row shows
-                #: its bare symbol until Refresh has run.
-                "name": quote.name,
-            }
+        with open_journal(self.cfg.db_path) as conn:
+            for symbol in symbols:
+                try:
+                    quote = asked[symbol].result()
+                except BarFetchError as exc:
+                    log.debug("quote %s failed: %s", symbol, exc)
+                    failed.append(symbol)
+                    continue
+                quotes[symbol] = {
+                    "price": quote.price,
+                    "at": quote.at,
+                    "previous_close": quote.previous_close,
+                    "currency": quote.currency,
+                    #: The company name rides HERE rather than in `/api/state`, and
+                    #: that is the split this route exists for: it is fetched fact,
+                    #: already inside the reply this request pays for, so it costs
+                    #: nothing extra -- while a per-symbol name on the state payload
+                    #: would spend a request on every page load and every tab switch.
+                    #: The consequence is designed for rather than hidden: a row shows
+                    #: its bare symbol until Refresh has run.
+                    "name": quote.name,
+                    **quote_bx(conn, symbol, quote.price, quote.at),
+                }
         return 200, {
             "ok": True,
             "quotes": quotes,
@@ -1456,15 +1513,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             #: How many earnings dates were re-asked; nonzero means the state
             #: payload's dates may have moved, so the page reloads it.
             "earnings_asked": earnings_asked,
-            #: IV ranks ride this route for the reason the route exists, and they
-            #: are the most expensive thing on it: TWO requests per symbol, because
-            #: CBOE serves the current implied vol and its trailing-year bounds from
-            #: two different paths, at most once per `IV_RANK_MAX_AGE_S`. That is
-            #: why nothing on the state payload triggers it.
+            #: IV ranks ride this route for the reason the route exists: they are
+            #: fetched, one request to tastytrade for the whole watchlist at most
+            #: once per `IV_RANK_MAX_AGE_S`, and with the reader's own credentials.
+            #: That is why nothing on the state payload triggers it.
             #:
             #: A SEPARATE KEY, not a field on each quote, and the reason is
             #: provenance rather than tidiness: a quote is Yahoo's and a rank is
-            #: CBOE's, and the page prints whose each figure is. Merging them into
+            #: tastytrade's, and the page prints whose each figure is. Merging them into
             #: one per-symbol dict would put two sources under one name and make the
             #: attribution a thing the renderer has to remember rather than a thing
             #: the shape carries.
@@ -1744,6 +1800,91 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                              "collection starts by itself" if not has_query
                         else "stored in the OS keyring — press Sync to try it against "
                              "IBKR, which is the only thing that can confirm it works"),
+        }
+
+    def _tasty_status(self) -> tuple[int, dict[str, Any]]:
+        """Whether tastytrade credentials are in the OS keyring. On demand, bounded.
+
+        `_token_status`'s shape and its three answers: stored, missing, or the
+        keyring could not be read, which is not "missing". Presence only: neither
+        value is returned by any endpoint, and whether tastytrade still accepts
+        them is answered by the next watchlist refresh.
+        """
+        import getpass
+
+        account = getpass.getuser()
+        try:
+            tasty.read_credentials(account, timeout_s=KEYRING_TIMEOUT_S)
+        except tasty.CredentialsMissing as exc:
+            return 200, {"ok": True, "kind": "tastytrade", "present": False,
+                         "account": account, "message": str(exc)}
+        except tasty.TastyError as exc:
+            log.warning("keyring unreadable: %s", exc)
+            return 200, {"ok": False, "kind": "keyring", "present": None,
+                         "account": account, "message": str(exc)}
+        return 200, {"ok": True, "kind": "tastytrade", "present": True,
+                     "account": account,
+                     "message": "credentials are stored for this account"}
+
+    def _tasty_write(self) -> tuple[int, dict[str, Any]]:
+        """Store tastytrade's client secret and refresh token from the settings page.
+
+        `_token_write`'s trade, for the same reason: `do_POST` has checked `Origin`
+        before this runs, the fields are `type=password` and cleared on success,
+        and no endpoint returns either value. Neither is logged, and no message
+        here quotes one.
+
+        CHECKED BEFORE IT IS STORED, which the Flex token cannot be: exchanging
+        the pair for an access token costs nothing and spends no budget. A pair
+        tastytrade refuses is not stored, so a bad paste cannot replace a working
+        one. A pair it could not be asked about (offline) is stored, and the reply
+        says it is unchecked.
+        """
+        import getpass
+
+        account = getpass.getuser()
+
+        def unstored(status: int, kind: str, message: str) -> tuple[int, dict[str, Any]]:
+            return status, {"ok": False, "kind": kind, "present": None,
+                            "account": account, "message": message}
+
+        body = self._body(limit=TASTY_BODY_LIMIT)
+        try:
+            creds = tasty.Credentials(
+                client_secret=tasty.clean_secret(
+                    str(body.get("client_secret") or ""), "client secret"),
+                refresh_token=tasty.clean_secret(
+                    str(body.get("refresh_token") or ""), "refresh token"),
+            )
+        except ValueError as exc:
+            return unstored(400, "tastytrade", f"{exc}.")
+        checked = True
+        try:
+            tasty.exchange(creds, timeout=TASTY_CHECK_TIMEOUT_S)
+        except tasty.CredentialsRefused:
+            return unstored(400, "tastytrade",
+                            "tastytrade refused that client secret and refresh token, "
+                            "so nothing was stored. Copy both again: the secret from "
+                            "the OAuth client, the refresh token from its grant.")
+        except tasty.TastyError as exc:
+            log.warning("could not check tastytrade credentials: %s", exc)
+            checked = False
+        try:
+            tasty.write_credentials(creds.client_secret, creds.refresh_token, account,
+                                    timeout_s=KEYRING_TIMEOUT_S)
+        except tasty.CredentialsUnreadable as exc:
+            log.warning("keyring refused a write: %s", exc)
+            return unstored(503, "keyring", f"{exc} Nothing was stored.")
+        # Answers held from before these credentials, "no rank" among them, are
+        # asked again on the next refresh.
+        self.cfg.iv_ranks.clear()
+        log.info("stored tastytrade credentials for account %s", account)
+        return 200, {
+            "ok": True, "kind": "tastytrade", "present": True, "account": account,
+            "message": ("tastytrade accepted them, and they are in the OS keyring"
+                        if checked else
+                        "stored in the OS keyring, but tastytrade could not be "
+                        "reached to check them: the Watchlist's next refresh will"),
         }
 
     def _collect_now(self) -> bool:
@@ -2192,7 +2333,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _restart(self) -> tuple[int, dict[str, Any]]:
         """Restart onto the code on disk, for the restart banner's Restart now."""
-        if not os.environ.get("OPTJOURNAL_SUPERVISED"):
+        if restart_by() is None:
             return 409, {"ok": False, "kind": "refused",
                          "message": "this optjournal was not opened with its Start "
                                     "file, so nothing would start it again. Stop it "
@@ -2361,6 +2502,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/settings/token":
             self._json(*self._token_write())
             return
+        if path == "/api/settings/tastytrade":
+            self._json(*self._tasty_write())
+            return
         if path == "/api/update":
             self._json(*self._update_apply())
             return
@@ -2443,7 +2587,7 @@ def serve(
 
     Returns True when it stopped for a restart (an update or a journal import
     is waiting for the launcher, or the page asked), False when it was asked to
-    stop.
+    stop. The caller starts it again: see `restart_by`.
 
     `scheduler=True` starts the 60-second reconciler in this process, which is what
     makes `serve` the application rather than a viewer. In-process for one measured
@@ -2729,6 +2873,28 @@ def _code_mtime() -> float:
 #: `_code_mtime()` when this module was imported. Newer on disk means the code
 #: changed under a running process, and only a restart loads it.
 _CODE_MTIME = _code_mtime()
+
+
+#: When this process imported the server. A restart is a new process, so a
+#: page waiting on one sees this change even where the version does not.
+_STARTED = time.time()
+
+
+def restart_by() -> str | None:
+    """What starts `serve` again once the page's Restart now has stopped it.
+
+    "launcher" where the Start file's launcher runs it: `serve` exits with
+    `cli.EXIT_RESTART` and the launcher starts it again. "self" for a `serve`
+    run any other way on POSIX, a shell or a launchd agent: it replaces itself
+    with the same command (`cli.cmd_serve`). None on Windows run by hand, where
+    replacing a process starts a second one the console no longer holds.
+
+    An update and a journal import need the launcher itself, which swaps files
+    in between two runs, so they ask `OPTJOURNAL_SUPERVISED` and not this.
+    """
+    if os.environ.get("OPTJOURNAL_SUPERVISED"):
+        return "launcher"
+    return "self" if os.name == "posix" else None
 
 
 def companion_html() -> str:

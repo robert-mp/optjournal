@@ -369,7 +369,8 @@ def test_the_earnings_column_prints_the_typed_date_and_a_dash_for_none(watched):
     )
 
     prose = _prose(out)
-    assert "earnings is the date you recorded, else the one Nasdaq lists" in prose
+    assert ("earnings is the date you recorded, else the one Nasdaq lists from "
+            "Zacks, else the one tastytrade lists") in prose
     assert "A dash means neither is stored" in prose, (
         "a blank earnings cell means nothing stored, never nothing due, and the "
         "report is the only place that distinction can be stated"

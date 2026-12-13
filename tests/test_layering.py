@@ -53,15 +53,16 @@ MAY_MODEL = {"replay", "demo"}
 #: `trend.py` is the most recent module that could have been used to argue for
 #: widening `MAY_MODEL`, and the count above is still two.
 #:
-#: `iv` is the third watchlist leaf and the one that looks like it belongs in
-#: `MAY_MODEL` and does not. It carries an IMPLIED volatility, which `vol.py`'s
-#: docstring says is unreachable here -- but what is unreachable is an implied vol
-#: this journal would SOLVE. `iv.py` solves nothing: it reads three numbers CBOE
-#: publishes (a 30-day implied vol and the high and low of that same series over
-#: the trailing year) and divides. The quarantine is a rule against modelling, not
-#: against the word "implied", so the count above is still two.
+#: `tasty` and `iv` are the watchlist's implied-vol leaves, and the ones that look
+#: like they belong in `MAY_MODEL` and do not. They carry an IMPLIED volatility
+#: rank, which `vol.py`'s docstring says is unreachable here -- but what is
+#: unreachable is an implied vol this journal would SOLVE. `tasty.py` solves
+#: nothing: it reads the rank tastytrade publishes and passes it on, and `iv.py`
+#: holds the line the reader filters it at. The quarantine is a rule against
+#: modelling, not against the word "implied", so the count above is still two.
 LEAVES = {"money", "notes", "blackscholes", "clock", "config", "marketdata",
-          "compat", "fills", "events", "vol", "trend", "iv", "locks", "logs"}
+          "compat", "fills", "events", "vol", "trend", "iv", "tasty", "locks",
+          "logs"}
 
 #: Modules that may import leaves and nothing else. Weaker than `LEAVES`, and
 #: load-bearing because such a module stays testable against a literal only

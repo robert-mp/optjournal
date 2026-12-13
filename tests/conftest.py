@@ -305,6 +305,25 @@ def _no_release_check(monkeypatch):
     monkeypatch.setattr(updates, "_last", None)
 
 
+@pytest.fixture(autouse=True)
+def _no_tastytrade(monkeypatch):
+    """Refreshing quotes reads the tastytrade credentials from the OS keyring and
+    asks tastytrade for IV ranks with them. AUTOUSE so no test reads the
+    developer's own keyring entry or spends their account's requests: the suite
+    reads as a machine with nothing stored. A test about the credentials or the
+    fetch patches its own over this. The session is forgotten on both sides, so
+    one test's access token or remembered refusal cannot reach the next."""
+    from optjournal import tasty  # noqa: PLC0415 - local to the fixture
+
+    def nothing_stored(*_a, **_k):
+        raise tasty.CredentialsMissing("no tastytrade credentials in tests")
+
+    monkeypatch.setattr(tasty, "read_credentials", nothing_stored)
+    tasty.forget_session()
+    yield
+    tasty.forget_session()
+
+
 def _is_loopback(host: object) -> bool:
     if isinstance(host, bytes):
         host = host.decode()

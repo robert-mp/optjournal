@@ -222,6 +222,7 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  * @property {string} trade_type
  * @property {string} trade_type_label
  * @property {Stats} stats -- the selected period
+ * @property {Stats|null} year -- the selected month's whole year; null under all time
  * @property {Array} positions -- Position rows, newest snapshot
  * @property {Allocation} allocation -- the account by holding (serialize.allocation_data)
  * @property {Portfolio} portfolio -- net liquidation over time against the money put
@@ -290,6 +291,9 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  *   measured at 8.2s with a locked keychain, so presence is never read on a page
  *   load: it arrives from /api/settings/token, either from the check button or as
  *   a save's reply, and is held here afterwards
+ * @property {Object|null} tastytrade -- the same, for the tastytrade credentials
+ *   the Watchlist's IV rank is read with: ALWAYS null on load, a TokenStatus from
+ *   /api/settings/tastytrade afterwards
  */
 
 /** @typedef {Object} TokenStatus -- /api/settings/token: the GET's reply
@@ -909,9 +913,13 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  *   first; null where a session is inside the warm-up window
  * @property {string|null} earnings_date -- the date in force: typed, else fetched
  * @property {string|null} earnings_source -- typed | confirmed | estimated: whose
- *   date it is, and for the feed's whether the company announced it or Zacks
- *   estimated it from past reporting dates
- * @property {string|null} earnings_timing -- the feed's "before open" / "after close"
+ *   date it is, and for the feed's whether the company announced it or the feed
+ *   estimated it
+ * @property {string|null} earnings_timing -- the feed's "before open", "during
+ *   market hours" or "after close"
+ * @property {string|null} earnings_feed -- nasdaq | tastytrade: which feed the
+ *   date in force came from. tastytrade's only where Nasdaq had none. Null for a
+ *   typed date and for none
  * @property {string|null} earnings_on -- the next earnings date, YYYY-MM-DD, as
  *   the reader TYPED it. Not fetched and not derivable: nothing this journal
  *   reaches publishes one (see db.py's column comment for what was probed), so
@@ -1145,6 +1153,8 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  *   which has no fill to file writing under. Index into State.journal
  * @property {Array} links -- [order, order] pairs the reader joined by hand
  *   (campaigns.Campaign.links), so the card can offer to undo exactly those
+ * @property {number} rolls -- how many times the position was rolled: its Roll
+ *   events, and each hand link, which is a roll the window could not see
  * @property {number} episodes
  * @property {number} fills
  * @property {Money} proceeds
@@ -1309,6 +1319,9 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  * @property {number|null} price -- null when the source gave no dated price
  * @property {number|null} at -- epoch UTC of the last trade. The page renders the
  *   AGE from this; a price without it is discarded server-side rather than shown
+ * @property {number} [bx_daily] -- daily reading projected at the quote
+ * @property {string} [bx_bucket] -- band of the projected reading
+ * @property {string} [bx_through] -- latest settled session used for the projection
  * @property {number|null} previous_close -- the source's own prior settle
  * @property {string|null} currency
  * @property {string|null} name -- the company or fund name, from the same meta
@@ -1316,26 +1329,21 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  *   row falls back to the bare symbol rather than reserving space for it
  */
 
-/** @typedef {Object} IvRank -- one symbol's implied vol and its place in its own
- *  year, from QuoteReply.ranks (web._iv_ranks, iv.IvRank). CBOE's figures, not
- *  this journal's: it publishes iv30 and the high and low of that same series over
- *  the trailing year, so all that happens here is a division -- which is why an
- *  IMPLIED number can sit on this tab without the modelled-number quarantine
- *  growing. See iv.py. Never stored, for Quote's reason
- * @property {number} rank -- 0 to 100, CLAMPED. tastytrade's formula:
- *   (iv30 - low) / (high - low) * 100. Clamped because CBOE's bounds move on a
- *   slower cadence than its live iv30, so the live figure can sit outside its own
- *   published year -- measured on TSLA at a raw -0.2
- * @property {number} iv30 -- the 30-day implied vol itself, percent, so the reader
- *   can see a high rank on a modest level for what it is
- * @property {number} low -- the trailing year's lowest iv30, percent
- * @property {number} high -- and its highest. Both travel WITH the rank: the same
- *   76.7 inside a two-point year is a different fact from one inside a
- *   seventy-point year, and the rank alone cannot be doubted
+/** @typedef {Object} IvRank -- one symbol's IV rank as tastytrade publishes it,
+ *  from QuoteReply.ranks (web._iv_ranks, tasty.IvRank). tastytrade's figure, not
+ *  this journal's: nothing is computed here, so an IMPLIED number can sit on this
+ *  tab without the modelled-number quarantine growing. See tasty.py. Never
+ *  stored, for Quote's reason
+ * @property {number} rank -- percent, as tastytrade sent it: not clamped, so a
+ *   reading past 100 is theirs
+ * @property {number|null} iv_index -- their implied-volatility index, the level
+ *   the rank places, percent, so the reader can see a high rank on a modest level
+ *   for what it is. Null when they sent a rank without one
  * @property {string|null} band -- upper|lower from iv.band, cut at iv.IVR_HIGH.
  *   The SERVER decides it so the cut point lives once
- * @property {string} as_of -- CBOE's own timestamp, verbatim. Not the moment of the
- *   fetch: outside market hours this endpoint keeps serving the last session
+ * @property {number|null} as_of -- when tastytrade last updated its implied-vol
+ *   figures, an epoch. Not the moment of the fetch: outside market hours it keeps
+ *   serving the last session. Null when they sent no stamp
  */
 
 /** @typedef {Object} QuoteReply -- the /api/quotes reply
@@ -1350,11 +1358,14 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  * @property {number} asked_at -- the SERVER's clock when it answered, so the page
  *   renders an age without trusting its own clock against the source's
  * @property {Object} ranks -- symbol -> IvRank. Only the symbols that HAVE one
- * @property {Array} unranked -- symbols CBOE does not carry (HTTP 403, measured).
- *   An ANSWER, not a failure, and permanent: nothing to retry
+ * @property {Array} unranked -- symbols tastytrade has no rank for. An ANSWER,
+ *   not a failure: nothing to retry
  * @property {Array} ranks_failed -- symbols whose rank request failed. Kept apart
  *   from `unranked` because a server having a bad minute must not render as "this
  *   symbol has no options", which would be false about the reader's own watchlist
+ * @property {string|null} ranks_setup -- why no rank can come back until the
+ *   reader saves tastytrade credentials in Settings, as a sentence: none stored,
+ *   or tastytrade refused them. Null when the credentials work
  */
 
 /** @typedef {Object} Install -- the launcher's view of this install (web.build_state)
@@ -1368,6 +1379,8 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
 
 /** @typedef {Object} UpdateCheck -- GET /api/update (updates.check), off the state payload
  * @property {string} current
+ * @property {number} [started] -- when the answering process started, an epoch,
+ *   so a restart onto the same version still reads as one (web._STARTED)
  * @property {boolean} available
  * @property {string|null} cannot_apply -- why the button would not work here, or null
  * @property {string} [latest]
@@ -1442,7 +1455,7 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  * @payload pd0:PortfolioDay pdn:PortfolioDay
  * @local Math S TABS RAIL THEMES b m r el location window qs hs ids
  * @local leaves PERIOD_TABS TYPE_TABS pop quotes steps TILES
- * @local TSHOW found
+ * @local TSHOW found YEAR_TILES y
  * @local draft dr order known tilesave tilereset Array
  * @local JFIELDS entered closed options STATE_KEYS_REQUIRED
  * @local cells days buckets evs glegs lcs mons month
@@ -1455,7 +1468,7 @@ import {SIGMA_LABEL, VIX_DIVISOR, expectedMove, ladderRows, parseNumber,
  * @local parts names err
  * @local COST_OPTIONS bits cost fees on wh
  * @local state SCOPE_KEYS
- * @local qidsave cqidsave tokcheck toksave
+ * @local qidsave cqidsave tokcheck toksave ttsave ttcheck ttin
  * @local WMETER WRING arc tin tout sb
  * @local events
  * @local COLLECT_BANNER c adv
@@ -1587,9 +1600,9 @@ const S={tab:'dashboard',month:null,state:null,showCog:false,ccy:null,type:null,
      `quoting` is true while one is out; see quotesDue. */
   quotes:null,quotesAt:null,wqat:0,quoting:false,
   /* IV ranks, from the SAME reply as the quotes, and the whole reply rather than
-     just its ranks: `{ranks, unranked, ranks_failed}`. The two lists are kept
-     because they are what lets a dash say WHICH absence it is -- not fetched, not
-     carried, or failed -- and those have three different remedies. Null, not `{}`,
+     just its ranks: `{ranks, unranked, ranks_failed, setup}`. The rest is kept
+     because it is what lets a dash say WHICH absence it is -- not fetched, no
+     credentials, not ranked, or failed -- and those have different remedies. Null, not `{}`,
      until a fetch has happened: null means "never asked" and an empty `ranks` means
      "asked, and nothing came back", which the empty-state prose distinguishes. */
   ivr:null,
@@ -2249,9 +2262,9 @@ function tileChooser(){
       <button class="btn sm" id="tilereset"
         ${(S.state.settings||{}).tiles||dirty?'':'disabled'}>Default</button></div>`;
 }
-function dashboard(){
-  const st=S.state, s=st.stats;
-  const label=monthLabel(s.month);
+/* The dashboard's tiles over one period's stats, keyed as TILES is. A function
+   of `s` so the month grid and the year scorecard draw the same cards. */
+function tileRegistry(s){
   const opt=s.asset_category==='OPT';
   const nl=s.net_liq_base;
   /* For options, the headline trade count is CLOSES, the same population the
@@ -2381,8 +2394,13 @@ function dashboard(){
           `${plural(rk.decided,'close')}, realised P&L summed`,'sm',key)
       : statCard(k,'—',none,'dim2',key);
   }
+  return R;
+}
+function dashboard(){
+  const st=S.state, s=st.stats;
+  const label=monthLabel(s.month);
+  const R=tileRegistry(s);
   const cards=tileKeys().map(k=>R[k]()).join('');
-
   /* WHAT THIS PANEL SAYS ON SIGHT, AND WHAT IT SAYS ON ASK.
    *
    * The `.sub` used to open with two sentences that rendered on EVERY load without
@@ -2438,6 +2456,22 @@ function dashboard(){
       <div class="sub">Realised P&amp;L added up day by day, one dot per day with a
         fill.</div></div></div>
     ${chart(s.days)}
+  </div>
+  ${st.year?yearScorecard(st.year):''}`;
+}
+
+/* The selected month's whole year, in the dashboard's own tiles. A fixed set
+   rather than the reader's chosen order: the chooser arranges the month above.
+   `data-tile` is dropped because it names the chooser's tiles, and these are not
+   them. */
+const YEAR_TILES=['net_pnl','trades','win_rate','profit_factor',
+  'avg_win','avg_loss','commissions','gain'];
+function yearScorecard(y){
+  const R=tileRegistry(y);
+  return `<div class="card">
+    <div class="crow"><div><h2>${esc(y.month)} Scorecard</h2>
+      <div class="sub">The whole year so far, counted the same way.</div></div></div>
+    <div class="stats">${YEAR_TILES.map(k=>R[k]().replace(/ data-tile="[^"]*"/,'')).join('')}</div>
   </div>`;
 }
 
@@ -3388,6 +3422,21 @@ function heldFor(lc){
   return !Number.isFinite(days)?'':days===0?'same day':days===1?'1 day':`${days} days`;
 }
 
+/* How many times a position was rolled, beside its name, so a rolled position
+   is told from a plain one without opening its card. Nothing on a position
+   never rolled, which is most of them. The sentence is the tooltip and the
+   accessible name; the figure alone is what the row shows. */
+const ROLL_ICON='M20 12a8 8 0 1 1-2.34-5.66L20 8.7 M20 4v4.7h-4.7';
+function rollMark(lc){
+  const n=Number(lc.rolls)||0;
+  if(!n) return '';
+  const why=`Rolled ${n===1?'once':n===2?'twice':n+' times'}${
+    lc.status==='open'?' so far':''}`;
+  return ` <span class="rolls" role="img" aria-label="${why}" title="${why}"
+    ><svg class="rollico" viewBox="0 0 24 24" aria-hidden="true"><path d="${
+    ROLL_ICON}"/></svg>${n}</span>`;
+}
+
 function trades(){
   /* One row per POSITION LIFECYCLE: a short put opened in July and bought
      back in August is one position with two events, not two unrelated
@@ -3415,7 +3464,8 @@ function trades(){
     const open=S.topen.has(lc.replay_key), openLc=lc.status==='open', uz=lc.unrealized;
     return `<tr class="rk${open?' on':''}" data-topen="${esc(lc.replay_key)}" tabindex="0"
         aria-expanded="${open}">
-      <td><span class="caret${open?' open':''}">▸</span> <b>${esc(lc.underlying||'?')}</b></td>
+      <td><span class="caret${open?' open':''}">▸</span> <b>${esc(lc.underlying||'?')}</b>${
+        rollMark(lc)}</td>
       <td class="dim">${esc(lc.label)}</td>
       <td>${openLc?'<span class="pill">OPEN</span>':'<span class="pill dim">CLOSED</span>'}</td>
       <td>${esc(tradeDates(lc))}</td>
@@ -4778,12 +4828,12 @@ const BX_BANDS="band at +/-30, the reference implementation's default and the ou
    there. */
 const IVR_HIGH=30;
 const IVR_BANDS="your own screening line, not tastytrade's: they lean on 50 for selling premium, call 80 and above extreme and under 20 depressed. 30 is the wider net";
-/* WHOSE number the rank is, printed wherever the rank is. CBOE computes iv30 and
-   computes the year's high and low of its own iv30 series, so all this journal does
-   is divide -- which is the whole reason an implied number can sit on this tab at
-   all without the modelled-number quarantine growing (see iv.py). Attributed for
-   `market_events.impact`'s reason: a figure this journal did not measure says so. */
-const IVR_SOURCE="CBOE's own 30-day implied vol, ranked between the high and low of that same series over the trailing year. tastytrade's formula, CBOE's numbers, delayed";
+/* WHOSE number the rank is, printed wherever the rank is. It is tastytrade's own,
+   passed on as sent, so this journal computes nothing -- which is the whole reason
+   an implied number can sit on this tab at all without the modelled-number
+   quarantine growing (see tasty.py). Attributed for `market_events.impact`'s
+   reason: a figure this journal did not measure says so. */
+const IVR_SOURCE="tastytrade's own IV rank, the figure their platform shows: where implied vol sits between its low and high of the past 52 weeks. Read from your tastytrade account";
 /* How near is "reporting soon", for the one filter that reads a typed date. 28
    days rather than a month because it is four whole weeks of expiries, which is
    the unit an options seller actually holds; a calendar month would make the
@@ -4807,26 +4857,26 @@ const WIVR_LABEL={upper:'IVR > '+num(IVR_HIGH,0),lower:'IVR <= '+num(IVR_HIGH,0)
 
 /* One symbol's IV rank, and WHY it is absent when it is.
  *
- * Three absences, told apart, because they have three different remedies and a
- * single dash would send the reader looking for the wrong one. Not fetched yet is a
- * button press away; not carried by CBOE is permanent and nothing to fix; a failed
- * request is worth retrying. `/api/quotes` returns the three separately for exactly
- * this -- see `web._iv_ranks`, which refuses to collapse the last two because a
- * server having a bad minute would otherwise render as "this symbol has no options",
- * a false statement about the reader's own watchlist.
+ * Four absences, told apart, because they have different remedies and a single
+ * dash would send the reader looking for the wrong one. Not fetched yet is a
+ * button press away; no working tastytrade credentials is a trip to Settings,
+ * and the server's sentence says which trip; no rank at tastytrade is nothing to
+ * fix; a failed request is worth retrying. `/api/quotes` returns them separately
+ * for exactly this -- see `web._iv_ranks`.
  *
- * Absent until Refresh, like the company name and for the same reason: this costs
- * two HTTP requests per symbol, so nothing on a page load may trigger it. */
+ * Absent until Refresh, like the company name and for the same reason: it is a
+ * request to tastytrade, so nothing on a page load may trigger it. */
 const ivrOf=sym=>(S.ivr&&S.ivr.ranks||{})[sym]||null;
-const ivrWhy=sym=>{
-  if(!S.ivr) return 'no IV rank yet: press Refresh prices. It costs two requests '
-    +'per symbol, so no page load spends them';
+function ivrWhy(sym){
+  if(!S.ivr) return 'no IV rank yet: press Refresh prices. It is a request to '
+    +'tastytrade, so no page load spends it';
+  if((S.ivr.unranked||[]).includes(sym)) return 'tastytrade has no IV rank for '+sym
+    +'. Nothing to fix';
+  if(S.ivr.setup) return S.ivr.setup;
   if((S.ivr.ranks_failed||[]).includes(sym)) return 'the IV rank request for '+sym
     +' failed. Press Refresh prices to try again';
-  if((S.ivr.unranked||[]).includes(sym)) return 'CBOE does not carry '+sym
-    +', so it has no implied vol to rank. Nothing to fix';
   return 'no IV rank for '+sym;
-};
+}
 
 /* The meter's box AND its domain, as one object, because the two must not drift:
    the numbers printed at the ends of the scale and the knob's position between
@@ -4921,10 +4971,15 @@ function watchSort(rows){
 /* The earnings cell: the countdown IAG prints ("36d"), with the typed date in its
    title. A past date says so rather than counting backwards, and an empty cell
    means none RECORDED, never none due, so its dash says where to record one. */
-/* Whose date it is, in words, for the title and the drawer. An estimate says it
-   is one: Zacks derives it from past reporting dates and it moves when the
-   company announces. */
+/* Whose date it is, in words, for the title and the drawer: the feed is named,
+   Nasdaq, or tastytrade where Nasdaq had none. An estimate says it is one: it
+   moves when the company announces, and Zacks' is derived from past reporting
+   dates. tastytrade does not say which kind its date is, so one it lists with
+   no release time is shown as an estimate and says why. */
 const wearnWhose=w=>w.earnings_source==='typed'?'recorded by you'
+  :w.earnings_feed==='tastytrade'?(w.earnings_source==='confirmed'
+    ?`listed by tastytrade, ${w.earnings_timing||'with a release time'}`
+    :'listed by tastytrade with no release time yet, so it may be an estimate')
   :w.earnings_source==='confirmed'?`announced${w.earnings_timing
     ?', '+w.earnings_timing:''} (Nasdaq, from Zacks)`
   :'estimated by Zacks from past reporting dates, not yet announced';
@@ -4987,6 +5042,17 @@ function wnamed(){
   return Object.values(S.quotes||{}).some(wq=>!!(wq&&wq.name));
 }
 
+function hasQuoteBx(w,wq){
+  return wq?.bx_daily!=null && wq.bx_through===w.closes_through;
+}
+
+function watchQuoteRow(w,wq){
+  if(!hasQuoteBx(w,wq)) return w;
+  return {...w,bx_daily:wq.bx_daily,bx_bucket:wq.bx_bucket,
+    bx_daily_delta:w.bx_daily==null?null:wq.bx_daily-w.bx_daily,
+    bx_recent:[...(w.bx_recent||[]).slice(1),wq.bx_daily]};
+}
+
 /* Which rows the table shows: the filters, then the sort.
  *
  * NARROWING ONLY: every figure is already in the payload, so filtering is a pure
@@ -5010,7 +5076,7 @@ function watchRows(){
     return named&&!!wq&&String(wq.name||'').toUpperCase().includes(needle);
   };
   const soon=w=>earningsSoon(w.earnings_in_days,WEARN_SOON);
-  return watchSort(ws.filter(w=>finds(w)
+  return watchSort(ws.map(w=>watchQuoteRow(w,qs[w.symbol])).filter(w=>finds(w)
     &&(!S.wbx||w.bx_bucket===S.wbx)
     &&(!S.wivr||(ivrOf(w.symbol)||{}).band===S.wivr)
     &&!(S.wearn==='out'&&soon(w))
@@ -5129,10 +5195,10 @@ function watchFilters(){
  * the button's click bubbles to that same handler exactly once.
  *
  * The IV rank column is drawn only once some symbol has a rank. Ranks are never
- * stored: `/api/quotes` asks CBOE for them when the tab opens, two requests per
- * symbol, about ten seconds for eleven, and until that reply lands (or if every
- * request fails) the column was a column of dashes. The drawer still says which
- * absence a symbol has. */
+ * stored: `/api/quotes` asks tastytrade for them when the tab opens, and until
+ * that reply lands (or if the request fails, or no credentials are saved) the
+ * column was a column of dashes. The drawer still says which absence a symbol
+ * has, and the header says when Settings is where the fix is. */
 function watchTable(rows,open){
   const qs=S.quotes||{};
   const ranked=(S.state.watchlist||[]).some(w=>ivrOf(w.symbol)), cols=ranked?7:6;
@@ -5184,16 +5250,16 @@ function watchTable(rows,open){
     ${plain('bxtrender','the daily short arm over the last five sessions, newest '
       +'on the right: up is positive, down negative, and a lighter bar is one '
       +'moving back toward zero. '+PARAMS_CAPTION,'whist')}
-    ${th('bxtrender','bx daily','B-Xtrender\'s daily short arm at the newest close: '
+    ${th('bxtrender','bx daily','B-Xtrender\'s daily short arm at the latest quote or settled close: '
       +'a momentum reading around zero, not a price change','n')}
     ${ranked?th('ivr','ivr','IV rank, 1y: where implied vol sits between this symbol\'s '
       +'own yearly low and high, 0 to 100. In the drawer, '
       +'realised vol is what the stock DID; IVR is what the '
       +'market CHARGES for what it might do. '
       +IVR_SOURCE,'n'):''}
-    ${th('earn','earnings','days to the earnings date: '
-      +'earnings dates are ones you recorded, not fetched ones, '
-      +'since nothing this journal reaches publishes one','n')}
+    ${th('earn','earnings','days to the earnings date: the one you recorded, '
+      +'else the one Nasdaq lists, else tastytrade. Each date says whose it '
+      +'is, and ~ marks an estimate','n')}
     ${plain('alert','your price alert: lit when set, and marked when the price '
       +'on screen has crossed it','center')}
   </tr></thead><tbody>${body||none}</tbody></table>`;
@@ -5322,7 +5388,7 @@ function watchDetail(w){
         cls(w.bx_daily_delta,1)}">${num(w.bx_daily_delta,1)}${way?WDIR[way]:''}</span>`}
       <span class="wkl" title="${esc(PARAMS_CAPTION)}">daily</span></div>
     ${wmeter(w)}
-    ${kv('weekly',w.bx_weekly==null?wdash(`${w.weeks} of ${BX_SETTLED} ISO weeks stored`)
+    ${kv('weekly · settled closes',w.bx_weekly==null?wdash(`${w.weeks} of ${BX_SETTLED} ISO weeks stored`)
       :`<span class="${cls(w.bx_weekly,1)}">${num(w.bx_weekly,1)}</span>`,
       w.bx_weekly_week==null?'no closes stored yet, so there is no week to read'
         :`${w.bx_weekly_week}, ${plural(w.bx_weekly_sessions||0,'session')} of a full week's `
@@ -5332,10 +5398,10 @@ function watchDetail(w){
   const vol=sec('volatility',
     `<div class="wvolrow">${wring(w)}<div>
       ${kv('ivr · iv rank, 1y',ivr?num(ivr.rank,1):wdash(ivrWhy(w.symbol)),
-        ivr?`implied vol is ${num(ivr.iv30,1)}%, ${num(ivr.rank,1)}% of the way from `
-          +`this year's low, ${num(ivr.low,1)}%, to its high, ${num(ivr.high,1)}%. `
-          +`${IVR_SOURCE}, as of ${`${shortDay(ivr.as_of)} ${
-            String(ivr.as_of).slice(11,16)}`.trim()}`:ivrWhy(w.symbol))}
+        ivr?`${ivr.iv_index==null?'':`implied vol is ${num(ivr.iv_index,1)}%. `}`
+          +`${IVR_SOURCE}${ivr.as_of==null?'':`, updated ${
+            ago(Math.max(0,(S.quotesAt||Date.now()/1000)-ivr.as_of))}`}`
+          :ivrWhy(w.symbol))}
       ${kv('realised vol',w.realised_vol==null
         ?wdash(`${plural(w.closes,'session')} stored; six closes is the fewest a standard `
           +`deviation is worth reporting over`)
@@ -5402,7 +5468,8 @@ function watchlist(){
     <div class="wtitle"><h2>Watchlist</h2><span class="pill gap">BETA</span>
       <button id="wquote" class="btn wrefresh" title="Refresh prices and IV ranks"
         aria-label="Refresh prices and IV ranks">${wicon('refresh')}</button>${
-        quoteNote()}</div>
+        quoteNote()}${S.ivr&&S.ivr.setup?`<button class="btn sm" data-wtasty
+          title="${esc(S.ivr.setup)}">IV rank: connect tastytrade</button>`:''}</div>
     <div class="wshow dim">${ws.length?`${watchRows().length} of ${ws.length}`:''}</div>
   </div>`;
   if(!ws.length) return `<div class="card">${header}${watchFilters()}
@@ -6095,8 +6162,9 @@ async function keepPlace(redraw){
    one to answer, then reload onto it. The old one keeps answering until a running
    job lets its scheduler stop, up to about ten seconds, and a reload in that
    window landed on a process about to exit. Gone is a poll that fails, or one
-   that names another version (a restart quicker than a poll); after twenty
-   seconds of neither, the restart is taken as done. The first start after an
+   that names another version or another process (a restart quicker than a poll,
+   which a server restarting itself in place usually is); after twenty seconds
+   of neither, the restart is taken as done. The first start after an
    update installs dependencies, so the wait for it to answer is generous. */
 async function awaitRestart(){
   const pause=()=>new Promise(r=>setTimeout(r,1000));
@@ -6110,7 +6178,7 @@ async function awaitRestart(){
   for(let i=0;was&&i<20;i++){
     await pause();
     const upd=await ask();
-    if(!upd||upd.current!==was.current) break;
+    if(!upd||upd.current!==was.current||upd.started!==was.started) break;
   }
   for(let i=0;i<180;i++){
     if(await ask()){location.reload(); return;}
@@ -6214,28 +6282,33 @@ function freshNote(){
     .toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
 }
 
-function settingsPanel(){
-  const st=S.state, se=st.settings||{};
-  const src=se.query_id_source;
-  const overridden=src==='override';
-  const tok=se.token;
-  /* The token is PRESENCE only, fetched on demand -- see the Settings typedef on
-     why it is not on the payload. Three states, not two: null means nobody has
-     asked yet, and rendering that as "missing" would tell a reader with a
-     perfectly good token to go and re-enter it. */
-  const tokLine=tok===null||tok===undefined
+/* Whether a keyring entry is there, in words: the Flex token's line and the
+   tastytrade credentials'. PRESENCE only, fetched on demand -- see the Settings
+   typedef on why it is not on the payload. Three states, not two: null means
+   nobody has asked yet, and rendering that as "missing" would tell a reader with
+   a perfectly good entry to go and re-enter it. */
+function storedLine(tok,how){
+  return tok===null||tok===undefined
     ? `<span class="dim2">not checked</span>`
     : tok.present===true
       ? `<span class="pos">stored</span> <span class="dim">for ${esc(tok.account||'')}</span>`
       : tok.present===false
-        ? `<span class="neg">missing</span> <span class="dim">(paste it below)</span>`
+        ? `<span class="neg">missing</span> <span class="dim">(${how})</span>`
         : `<span class="neg">unreadable</span> <span class="dim">${esc(
            tok.message||'')}</span>`;
+}
+
+function settingsPanel(){
+  const st=S.state, se=st.settings||{};
+  const src=se.query_id_source;
+  const overridden=src==='override';
+  const tokLine=storedLine(se.token,'paste it below');
   return `<div class="card">
     <div class="crow"><div><h2>Settings</h2>
       <div class="sub">Stored beside the journal in <code>.optjournal.json</code>,
-      so they survive a restart. The Flex <b>token</b> is the exception: it goes to
-      the OS keyring, and this page can replace it but never read it back.
+      so they survive a restart. The Flex <b>token</b> and the tastytrade
+      credentials are the exception: they go to the OS keyring, and this page can
+      replace them but never read them back.
       </div></div></div>
 
     <h2 class="sub3 mt-5">IBKR connection</h2>
@@ -6290,6 +6363,36 @@ function settingsPanel(){
      it was given, and only a real fetch can say whether IBKR still accepts it. The
      fetch a save starts is that check, and the dot on the Sync button says how it
      went.`
+    )}</div>
+
+    <h2 class="sub3 mt-5">tastytrade connection</h2>
+    <div class="setrow">
+      <label class="flabel" for="ttsecret">Client secret</label>
+      <input id="ttsecret" class="tin mono" type="password" autocomplete="off"
+        placeholder="paste to replace">
+    </div>
+    <div class="setrow mt-4">
+      <label class="flabel" for="ttrefresh">Refresh token</label>
+      <input id="ttrefresh" class="tin mono" type="password" autocomplete="off"
+        placeholder="paste to replace">
+      <button id="ttsave">Save</button>
+      <span id="ttmsg" class="dim"></span>
+    </div>
+    <div class="setrow">
+      <span class="flabel"></span>
+      <span>${storedLine(se.tastytrade,'paste both above')}</span>
+      <button id="ttcheck">Check keyring</button>
+      <span class="dim">presence only, and never the values</span>
+    </div>
+    <div class="note">Optional. The Watchlist's <b>IV rank</b> is tastytrade's own
+    figure, and it is read with these.${infoTip(
+    `On tastytrade's website, under Manage → My Profile → API → OAuth Applications,
+     create an OAuth client with the <b>read</b> scope only: this journal never
+     places an order. Its client secret is shown once.
+     <br><br>Then <b>Manage → Create Grant</b> on that client shows the refresh
+     token.
+     <br><br>Saving asks tastytrade whether it accepts the pair, and stores
+     nothing it refuses. To cut the journal off, delete the grant there.`
     )}</div>
 
     ${tileChooser()}
@@ -6729,6 +6832,56 @@ function draw(push){
     }finally{
       toksave.disabled=false;
     }
+  };
+  const ttsave=$('#ttsave');
+  if(ttsave) ttsave.onclick=async()=>{
+    const ttin=[$('#ttsecret'),$('#ttrefresh')], msg=$('#ttmsg');
+    const [secret,refresh]=ttin.map(el=>(el&&el.value||'').trim());
+    if(!secret||!refresh){
+      if(msg) msg.textContent='paste the client secret and the refresh token first';
+      return;
+    }
+    ttsave.disabled=true;
+    if(msg) msg.textContent='asking tastytrade...';
+    try{
+      /* Its own endpoint, like the Flex token's and for its reason: these go to
+         the OS keyring, not to the settings file. */
+      const r=await fetch('/api/settings/tastytrade',{method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({client_secret:secret,refresh_token:refresh})});
+      const tok=await r.json();
+      if(!tok.ok){
+        /* The SERVER's message, and no `draw()`, as for the token: the fields
+           keep what was pasted, so one stray character is fixed in place. */
+        if(msg) msg.textContent=tok.message||'failed';
+        return;
+      }
+      /* CLEARED, so neither secret sits in a form field in a tab left open. */
+      ttin.forEach(el=>{if(el) el.value='';});
+      if(S.state&&S.state.settings) S.state.settings.tastytrade=tok;
+      note('tastytrade: '+esc(tok.message||'stored')+'.','ok');
+      /* The ranks these were saved for, where the Watchlist has been asked for
+         prices already; it redraws. Elsewhere the tab asks when it opens. */
+      if(S.quotesAt) await loadQuotes(false); else draw();
+    }catch(err){
+      if(msg) msg.textContent='could not reach the journal: '+err;
+    }finally{
+      ttsave.disabled=false;
+    }
+  };
+  const ttcheck=$('#ttcheck');
+  if(ttcheck) ttcheck.onclick=async()=>{
+    ttcheck.disabled=true;
+    try{
+      const r=await fetch('/api/settings/tastytrade');
+      const tok=await r.json();
+      if(S.state&&S.state.settings) S.state.settings.tastytrade=tok;
+    }catch(err){
+      note('Could not reach the journal to check the keyring: '+err,'bad');
+    }finally{
+      ttcheck.disabled=false;
+    }
+    draw();
   };
   const tokcheck=$('#tokcheck');
   if(tokcheck) tokcheck.onclick=async()=>{
@@ -7201,6 +7354,9 @@ function bindWatchlist(){
     b.onclick=()=>{S.wbx=S.wbx===b.dataset.wbx?null:b.dataset.wbx;draw();});
   document.querySelectorAll('[data-wivr]').forEach(b=>
     b.onclick=()=>{S.wivr=S.wivr===b.dataset.wivr?null:b.dataset.wivr;draw();});
+  /* To where the tastytrade credentials are saved, which is what the rank waits on. */
+  document.querySelectorAll('[data-wtasty]').forEach(b=>
+    b.onclick=()=>{S.showCog=true;draw();});
   document.querySelectorAll('[data-wearn]').forEach(b=>
     b.onclick=()=>{S.wearn=S.wearn===b.dataset.wearn?null:b.dataset.wearn;draw();});
   document.querySelectorAll('[data-wtier]').forEach(b=>
@@ -7340,7 +7496,7 @@ async function loadQuotes(announce){
        never asked and `{}` means asked-and-nothing-came-back, and only the second
        one lets the IV rank chips enable themselves honestly. */
     S.ivr={ranks:qres.ranks||{},unranked:qres.unranked||[],
-           ranks_failed:qres.ranks_failed||[]};
+           ranks_failed:qres.ranks_failed||[],setup:qres.ranks_setup||null};
     if(qres.earnings_asked) await load();
     if(qres.failed&&qres.failed.length)
       note('No quote for '+esc(qres.failed.join(', ')),'warn');
@@ -7375,19 +7531,24 @@ const STATE_KEYS_REQUIRED=['journal','restart_needed'];
    numbers that DO arrive are correct, so the page renders and says which figures
    cannot be trusted and what to do about it. */
 function staleServerCheck(state){
-  const restart='Bitácora was updated while it was running, so the figures on '
-    +'this page may be from the old version. Close its window and open '
-    +'<b>Start optjournal</b> again.';
+  const stale='Bitácora was updated while it was running, so the figures on '
+    +'this page may be from the old version. ';
+  /* What to do about it where the page cannot: a server too old to restart
+     itself, or one nothing would start again. */
+  const restart=stale+'Close its window and open <b>Start optjournal</b> again.';
   /* First, because it is the server's own answer rather than an inference from
      what it left out. A server from before `restart_needed` existed cannot say
      so, which is what the two checks below are still for. */
   if(state&&state.restart_needed){
     /* Offered only here. A server that cannot send `restart_needed` predates
-       `/api/restart` too, so the two checks below stay text alone. */
+       `/api/restart` too, so the two checks below stay text alone. Where the
+       button is offered it is the whole instruction: the sentence about the
+       Start file would ask for by hand what the button does. */
     const ins=state.install||{};
-    note(restart+(ins.restartable
-      ?' <button class="btn" id="restartgo">Restart now</button>':''),'bad');
-    const b=ins.restartable&&$('#restartgo');
+    if(!ins.restartable){note(restart,'bad');return;}
+    note(stale+'Restart it to load the new one. '
+      +'<button class="btn" id="restartgo">Restart now</button>','bad');
+    const b=$('#restartgo');
     if(b) b.onclick=()=>bannerPost(b,'/api/restart',null,'Could not restart: ',
       ()=>'Restarting. The page reloads by itself.');
     return;
@@ -7500,6 +7661,9 @@ async function load(){
      collection put "not checked" back under a token just stored. */
   const tok=S.state&&S.state.settings&&S.state.settings.token;
   if(tok&&st.settings&&st.settings.token==null) st.settings.token=tok;
+  /* The same, for the tastytrade credentials' presence. */
+  const held=S.state&&S.state.settings&&S.state.settings.tastytrade;
+  if(held&&st.settings&&st.settings.tastytrade==null) st.settings.tastytrade=held;
   S.state=st; S.checkedAt=Date.now();
   staleServerCheck(S.state);
   /* Before the heal below, so a day in a month the account never had still heals

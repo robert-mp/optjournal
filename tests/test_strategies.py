@@ -275,6 +275,66 @@ def test_a_roll_event_chains_lifecycles_into_one_campaign():
     assert {e["label"] for e in lc["events"]} == {"Short put", "Roll"}
 
 
+def test_a_card_counts_the_times_it_was_rolled():
+    """The Trades row says how often a position was rolled, so the count is the
+    card's: one per Roll event, and nothing for a position opened and closed."""
+    opening = _order("10", "2026-07-24 10:00:00", [_leg()])
+    near = _leg(buy_sell="BUY", open_close="C")
+    first = _order("11", "2026-08-20 10:00:00", [
+        near, _leg(expiry="20261016", open_close="O")])
+    second = _order("12", "2026-10-09 10:00:00", [
+        _leg(expiry="20261016", buy_sell="BUY", open_close="C"),
+        _leg(expiry="20261120", open_close="O")])
+    closing = _order("13", "2026-11-10 10:00:00", [
+        _leg(expiry="20261120", buy_sell="BUY", open_close="C")])
+    eps = [
+        _Ep("C1", ["t1", "t2"], closed=True, closed_at="2026-08-20 10:00:00"),
+        _Ep("C2", ["t3", "t4"], closed=True, closed_at="2026-10-09 10:00:00"),
+        _Ep("C3", ["t5", "t6"], closed=True, closed_at="2026-11-10 10:00:00"),
+    ]
+    (lc,) = _lifecycles(
+        [opening, first, second, closing], episodes=eps,
+        trade_to_order={"t1": "10", "t2": "11", "t3": "11", "t4": "12",
+                        "t5": "12", "t6": "13"})
+    assert lc["status"] == "closed"
+    assert lc["rolls"] == 2
+
+    plain = [_order("10", "2026-07-24 10:00:00", [_leg()]),
+             _order("11", "2026-08-03 10:00:00", [near])]
+    (lc,) = _lifecycles(
+        plain, episodes=[_Ep("C1", ["t1", "t2"], closed=True,
+                             closed_at="2026-08-03 10:00:00")],
+        trade_to_order={"t1": "10", "t2": "11"})
+    assert lc["rolls"] == 0
+
+
+def test_a_roll_joined_by_hand_counts_as_a_roll():
+    """Closed one day and re-opened the next is two events the window reads
+    apart, neither of them a Roll. The reader's link is what says it was one, so
+    it counts."""
+    orders = [
+        _order("10", "2026-07-24 10:00:00", [_leg()]),
+        _order("11", "2026-08-20 10:00:00", [_leg(buy_sell="BUY", open_close="C")]),
+        _order("12", "2026-08-21 10:00:00", [_leg(expiry="20261016")]),
+    ]
+    eps = [
+        _Ep("C1", ["t1", "t2"], closed=True, closed_at="2026-08-20 10:00:00"),
+        _Ep("C2", ["t3"], closed=False),
+    ]
+    order_of_trade = {"t1": "10", "t2": "11", "t3": "12"}
+
+    def cards(links):
+        return position_groups(orders, episodes=eps, campaign_list=link(
+            eps, order_of_trade=order_of_trade, links=links,
+            order_groups=cluster_orders(
+                (str(o["ib_order_id"]), o["first_fill_at"], "META") for o in orders)))
+
+    assert sorted(lc["rolls"] for lc in cards([])) == [0, 0]
+    (lc,) = cards([("10", "12")])
+    assert {e["label"] for e in lc["events"]} == {"Short put", "Short put close"}
+    assert lc["rolls"] == 1
+
+
 def test_a_card_holds_only_its_own_campaigns_orders():
     """Two positions expiring together: IBKR's expirations share a timestamp, so
     the Trades tab's event grouping puts them in one event even once the

@@ -126,6 +126,13 @@ def test_the_dashboard_renders_from_the_payload(served, tmp_path):
         assert tile in text, f"no {tile} tile"
     assert "Winning Trades" not in text and "L / Trade" not in text
 
+    # The year scorecard under the month chart.
+    # The page opens on `month=current`, not the all-time payload read above.
+    with urllib.request.urlopen(served + "/api/state?month=current") as res:
+        opened = json.load(res)
+    assert opened["year"]["closes"], "the demo's year closed nothing, so this proves nothing"
+    assert f"{opened['year']['month']} Scorecard" in text, "the year scorecard is missing"
+
     # The header dateline, which SHIPS EMPTY in the markup and is filled by JS.
     # That is precisely the shape source analysis cannot check: a renderKicker
     # that never runs, or throws, leaves the page's most prominent small line
@@ -314,7 +321,8 @@ def test_the_header_keeps_the_months_net_pnl_and_the_body_does_not_repeat_it(
     dash, dash_text = seen["dashboard"]
     assert 'class="pfig"' in dash, "the Dashboard header lost the month's Net P&L"
     assert 'class="pfig"' in seen["calendar"][0], "Calendar lost its period figure"
-    perf = dash.split("Performance</h2>", 1)[1].split('<svg class="chart"', 1)[0]
+    perf = re.split(r'<svg class="chart"|<div class="card"',
+                    dash.split("Performance</h2>", 1)[1], maxsplit=1)[0]
     assert "€" not in perf and "$" not in perf, f"a figure is back in the chart's corner: {perf}"
     pills = [re.sub(r"<[^>]+>", "", pill).strip() for pill in
              re.findall(r'<span class="pill"[^>]*>(.*?)</span>', dash, re.S)]
@@ -562,15 +570,15 @@ def test_a_replay_card_seeks_to_the_frame_that_reveals_its_fill(replayed, tmp_pa
 
 def test_the_watchlist_draws_an_iv_rank_column_only_once_a_rank_is_in(
         tmp_path, monkeypatch):
-    """The IVR column was a column of dashes for the ten seconds CBOE takes to
-    answer for eleven symbols, and for good when every request failed: ranks are
-    fetched when the tab opens and never stored. It is drawn once a rank is in.
-    The daily reading beside it is labelled "bx daily", since a bare "daily" over
-    -39.0 reads as a percentage change.
+    """The IVR column was a column of dashes until the ranks' reply landed, and
+    for good when the request failed or no tastytrade credentials were saved:
+    ranks are fetched when the tab opens and never stored. It is drawn once a rank
+    is in. The daily reading beside it is labelled "bx daily", since a bare "daily"
+    over -39.0 reads as a percentage change.
     """
     if not browser.browsers():
         no_browser("no Chrome/Chromium on this machine")
-    from optjournal import iv  # noqa: PLC0415 - the server's own binding
+    from optjournal import tasty  # noqa: PLC0415 - the server's own binding
     statement = write_demo_statement(tmp_path / "demo", tmp_path / "demo.db")
     conn = connect_migrated(tmp_path / "demo.db")
     ingest_file(conn, statement)
@@ -590,15 +598,15 @@ def test_the_watchlist_draws_an_iv_rank_column_only_once_a_rank_is_in(
         raise BarFetchError("offline")
 
     monkeypatch.setattr(web, "fetch_quote", no_quote)
-    # Both loads ask CBOE: the second must not reuse the first's "not carried".
+    # Both loads ask tastytrade: the second must not reuse the first's "no rank".
     monkeypatch.setattr(web, "IV_RANK_MAX_AGE_S", 0)
     with web.serve_ephemeral(db_path=tmp_path / "demo.db",
                              archive_dir=statement.parent) as base:
-        monkeypatch.setattr(web, "fetch_iv_rank", lambda symbol: None)
+        monkeypatch.setattr(web.tasty, "fetch_ranks", lambda symbols: {})
         unranked = headers("unranked")
-        monkeypatch.setattr(web, "fetch_iv_rank", lambda symbol: iv.IvRank(
-            symbol=symbol, iv30=40.0, low=20.0, high=60.0, rank=50.0,
-            as_of="2026-10-15 10:00:00"))
+        monkeypatch.setattr(web.tasty, "fetch_ranks", lambda symbols: {
+            symbol: tasty.IvRank(symbol=symbol, rank=50.0, iv_index=40.0,
+                                 as_of=1796914123) for symbol in symbols})
         ranked = headers("ranked")
     assert "bx daily" in unranked and "daily" not in unranked
     assert "ivr" not in unranked, f"a column with no rank in it was drawn: {unranked}"

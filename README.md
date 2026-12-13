@@ -121,7 +121,26 @@ because the running copy is still the old code.
 
 It does not restart a running `serve`. The server re-reads the page on every
 request but loads its Python once at startup, so a code update needs a restart,
-which the command tells you about.
+which the command tells you about. The page says so too, in a banner with a
+**Restart now** button. Opened with its Start file, the launcher starts
+optjournal again; a `serve` run from a shell or under launchd starts itself
+again in place, as the same process (macOS and Linux; run by hand on Windows
+it has to be stopped and started).
+
+### The Watchlist's IV rank and earnings dates
+
+The IV rank on the Watchlist is tastytrade's own figure, the one their platform
+shows, read from their API with your account. It is optional: without it the
+column is not drawn. Connected, tastytrade is also the second source for an
+earnings date: Nasdaq is asked first, because it says whether a date is announced
+or estimated, and tastytrade fills in a symbol Nasdaq has no date for. A date you
+typed outranks both. To connect it, on tastytrade's website go to Manage → My
+Profile → API → OAuth Applications and create an OAuth client with the **read**
+scope only: the journal never places an order. The redirect URI can be any
+address on localhost, since a personal grant never uses it. Save the client
+secret it shows once, then use Manage → Create Grant on that client for the
+refresh token, and paste both into Settings. Saving asks tastytrade whether it accepts them and
+stores nothing it refuses. To cut the journal off, delete the grant there.
 
 ## Commands
 
@@ -159,6 +178,7 @@ optjournal friction --month 2026-08       one month (or a year: 2026)
 | Flex token | OS keyring | `optjournal setup`, or Settings in the page |
 | Flex Query ID | `.optjournal.json` | `optjournal setup`, or Settings in the page |
 | Confirms Query ID | `.optjournal.json` | Settings in the page, or `$OPTJOURNAL_CONFIRM_QUERY_ID`. Optional |
+| tastytrade client secret and refresh token | OS keyring | Settings in the page. Optional: the Watchlist's IV rank and earnings dates |
 | Database, archive, settings | the journal's home (below) | `--db` / `--archive`, `$OPTJOURNAL_HOME` |
 
 The query id also reads from `--query-id` and `$OPTJOURNAL_QUERY_ID`, in that
@@ -231,6 +251,7 @@ Nothing is uploaded and the server binds loopback only. What lives on disk:
 - `journal.db` — derived from `raw/`, rebuildable with `optjournal ingest`,
   also not version controlled.
 - The Flex token — OS keyring only, never a file in this tree, never printed.
+- The tastytrade client secret and refresh token — the same.
 
 See [docs/contributing.md](docs/contributing.md#data-safety) for the full rules,
 including what a broad `git add -A` has swept in before.

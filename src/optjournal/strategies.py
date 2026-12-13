@@ -56,6 +56,20 @@ def _underlying(order: Row) -> str | None:
     return names.pop() if len(names) == 1 else None
 
 
+def _markers(legs: list[Row]) -> set[str]:
+    """The legs' open/close markers, as IBKR wrote them."""
+    return {str(leg.get("open_close") or "").upper() for leg in legs}
+
+
+def _is_roll(event: Row) -> bool:
+    """Whether an event both closed and opened: what `classify` names a Roll.
+
+    Read from the markers, as `classify` reads them, and not from the label.
+    """
+    return len(_markers([leg for order in event.get("orders", ())
+                         for leg in order.get("legs", ())])) > 1
+
+
 def classify(legs: list[Row]) -> str:
     """Name the shape the combined legs form.
 
@@ -64,7 +78,7 @@ def classify(legs: list[Row]) -> str:
     """
     if not legs:
         return "Empty"
-    oc = {str(leg.get("open_close") or "").upper() for leg in legs}
+    oc = _markers(legs)
     if len(oc) > 1:
         return "Roll"
     closing = oc == {"C"}
@@ -394,6 +408,10 @@ def position_groups(
             # Hand-made links that built this card, so the page can offer to
             # undo exactly those and nothing the window decided.
             "links": [list(pair) for pair in camp.links] if camp else [],
+            # How many times the position was rolled: its Roll events, and each
+            # hand link, which is a roll placed too far apart for the window to
+            # read as one (`campaigns.link`).
+            "rolls": sum(map(_is_roll, members)) + (len(camp.links) if camp else 0),
             "episodes": len(eps),
             "fills": sum(e.get("fills") or 0 for e in members),
             "proceeds": Money.from_rows(legs, "proceeds").payload(),

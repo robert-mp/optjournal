@@ -690,17 +690,52 @@ def test_the_restart_banner_is_drawn_from_the_payload():
     assert "Start optjournal" in out["notes"][0]["text"]
 
 
-@pytest.mark.parametrize("supervised", [True, False])
-def test_restartable_follows_the_launchers_variable(populated, monkeypatch, supervised):
+@pytest.mark.parametrize(("supervised", "system", "by"), [
+    (True, "posix", "launcher"), (True, "nt", "launcher"),
+    (False, "posix", "self"), (False, "nt", None),
+])
+def test_what_restarts_serve_is_the_launcher_or_serve_itself(
+        monkeypatch, supervised, system, by):
+    """Restart now was refused for any `serve` the Start file's launcher did not
+    run, so a journal run from a shell or under launchd could only say "restart
+    me". There `serve` replaces itself with the same command, which Windows
+    cannot do under a console, so by hand there it still has nothing to do it."""
+    from types import SimpleNamespace  # noqa: PLC0415 - local to this test
+
+    monkeypatch.setattr(web, "os", SimpleNamespace(
+        name=system, environ={"OPTJOURNAL_SUPERVISED": "1"} if supervised else {}))
+    assert web.restart_by() == by
+
+
+@pytest.mark.parametrize("by", ["launcher", "self", None])
+def test_restart_now_is_offered_exactly_where_it_restarts(populated, monkeypatch, by):
     """The page offers Restart now on `restartable`, so it must be true exactly
-    where `/api/restart` restarts rather than refuses."""
-    if supervised:
-        monkeypatch.setenv("OPTJOURNAL_SUPERVISED", "1")
-    else:
-        monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    where `/api/restart` restarts rather than refuses. `supervised` stays the
+    launcher's alone: an update and a journal import need the launcher itself."""
+    monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    monkeypatch.setattr(web, "restart_by", lambda: by)
     install = build_state(db_path=populated, archive_dir=RAW_DIR,
                           query_id=None)["install"]
-    assert install["restartable"] is supervised
+    assert (install["restartable"], install["supervised"]) == (by is not None, False)
+    asked = []
+    monkeypatch.setattr(web._Handler, "_restart_soon", lambda self: asked.append(1))
+    with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base:
+        status, reply = _post(base, "/api/restart")
+    assert (status, reply["kind"], len(asked)) == (
+        (202, "restarting", 1) if by else (409, "refused", 0))
+
+
+def test_the_update_poll_names_the_process_that_answered(populated):
+    """A server restarting itself in place is back inside a second, on the same
+    version, so the page waiting for it could see nothing change and sat out its
+    whole twenty seconds. The poll carries when its process started."""
+    import urllib.request  # noqa: PLC0415 - local to this test
+
+    with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR) as base, \
+            urllib.request.urlopen(f"{base}/api/update", timeout=10) as response:  # noqa: S310
+        reply = json.loads(response.read())
+    assert reply["started"] == web._STARTED
+    assert "current" in reply
 
 
 def test_restart_now_is_offered_only_by_a_server_that_has_it():
@@ -726,7 +761,8 @@ def test_restart_now_is_offered_only_by_a_server_that_has_it():
         *_page_fns("staleServerCheck", "bannerPost"),
         "const drawn=state=>{notes=[]; wired=[]; staleServerCheck(state);",
         "  return [notes.map(n=>n.kind).join(),",
-        "    notes[0].text.includes('Restart now'), wired.some(b=>b.onclick)];};",
+        "    notes[0].text.includes('Restart now'), wired.some(b=>b.onclick),",
+        "    notes[0].text.includes('Start optjournal')];};",
         "const stale={stats:{},journal:{},restart_needed:true};",
         "const out={",
         "  older:drawn({...stale,install:{supervised:true}}),",
@@ -740,8 +776,10 @@ def test_restart_now_is_offered_only_by_a_server_that_has_it():
         "console.log(JSON.stringify(out));",
     ])
     for case in ("older", "unsupervised", "missing_keys", "no_stats"):
-        assert out[case] == ["bad", False, False], case
-    assert out["restartable"] == ["bad", True, True]
+        assert out[case] == ["bad", False, False, True], case
+    # The button is the whole instruction: no "close its window and open the
+    # Start file" beside a button that does it.
+    assert out["restartable"] == ["bad", True, True, False]
     assert (out["fetched"], out["restarts"]) == ([["/api/restart", "POST"]], 1)
     assert out["last"]["kind"] == "ok"
 
@@ -1291,6 +1329,34 @@ def test_month_filter_narrows_the_payload(populated):
     assert scoped["selected_month"] == months[0]
     for day in scoped["stats"]["days"]:
         assert day["day"].startswith(months[0])
+
+
+def test_the_year_scorecard_is_the_selected_months_whole_year(populated):
+    """The Dashboard's year scorecard is the selected month's year, and only it.
+
+    It counts every day the month does, so the two agree on the month they share;
+    under All time there is no year to score.
+    """
+    from optjournal.db import connect
+    from optjournal.stats import available_months
+
+    conn = connect(populated)
+    months = available_months(conn)
+    conn.close()
+    if not months:
+        pytest.skip("no months with trades")
+
+    state = build_state(
+        db_path=populated, archive_dir=RAW_DIR, query_id=None, month=months[0]
+    )
+    year = state["year"]
+    assert year["month"] == months[0][:4]
+    days = [d["day"] for d in year["days"]]
+    assert days and all(day.startswith(months[0][:4]) for day in days)
+    assert set(d["day"] for d in state["stats"]["days"]) <= set(days)
+    assert year["closes"] >= state["stats"]["closes"]
+    assert build_state(db_path=populated, archive_dir=RAW_DIR,
+                       query_id=None)["year"] is None
 
 
 def test_a_month_outside_the_account_life_falls_back_to_all_time(populated):
@@ -4130,7 +4196,7 @@ def test_dashboard_commission_reads_the_same_as_the_tables():
         "the shared charge helper is gone"
     # The Dashboard card reads the payload key directly; both tables render
     # through `statsRow`, which is the only place a stats row's cells exist.
-    assert "chargeMo(s.commissions)" in _fn("dashboard").replace(" ", ""), \
+    assert "chargeMo(s.commissions)" in _fn("tileRegistry").replace(" ", ""), \
         "the dashboard card does not use the shared helper"
     row = _fn("statsRow").replace(" ", "").replace("\n", "")
     assert "chargeMo(s.commissions)" in row, \
@@ -4146,7 +4212,7 @@ def test_dashboard_commission_reads_the_same_as_the_tables():
         assert "commissions" not in _fn(fn), \
             f"{fn} reads commissions directly again instead of through statsRow"
     # Magnitude, not sign: the tint went with the sign it no longer shows.
-    assert "cls(s.commissions.base)" not in _fn("dashboard").replace(" ", "")
+    assert "cls(s.commissions.base)" not in _fn("tileRegistry").replace(" ", "")
 
 
 def test_commission_shows_the_charge_when_the_reader_is_in_that_currency():
@@ -4173,7 +4239,7 @@ def test_commission_shows_the_charge_when_the_reader_is_in_that_currency():
     # to any Money-shaped key, so a new gated figure needs no new helper and
     # cannot arrive with a subtly different rule of its own.
     assert "constchargeMo=mo=>mo==null?cash(null):chargeOf(mo.native,mo.ccy,mo.base);" in js
-    assert "chargeMo(s.commissions)" in _fn("dashboard").replace(" ", "").replace("\n", "")
+    assert "chargeMo(s.commissions)" in _fn("tileRegistry").replace(" ", "").replace("\n", "")
 
 
 def test_net_pnl_is_shown_as_realised_not_restated(state):
@@ -4309,7 +4375,7 @@ def test_proceeds_and_friction_follow_the_same_charge_rule_as_commission():
     assert "legProceedsOf" not in js, "the second entry point is back"
     assert "constmoneyOf=mo=>mo==null?cash(null):isNativeCharge(mo.native,mo.ccy)" in js, \
         "moneyOf no longer asks the shared as-charged rule"
-    card = _fn("dashboard").replace(" ", "").replace("\n", "")
+    card = _fn("tileRegistry").replace(" ", "").replace("\n", "")
     assert "moneyOf(s.open_premium)" in card
     assert "cash(s.open_premium.base)}</b>" not in card, "tile bypasses the rule"
     assert "moneyOf(l.money.proceeds)" in _fn("legRow").replace(" ", "")
@@ -4462,7 +4528,7 @@ def test_commission_is_tinted_as_a_cost_and_sized_like_its_neighbours():
     neighbours, which reads as a different typeface. Long figures shrink, by the
     same length rule Net P&L uses.
     """
-    dash = _fn("dashboard").replace(" ", "").replace("\n", "")
+    dash = _fn("tileRegistry").replace(" ", "").replace("\n", "")
     assert "'neg'+(String(chargeMo(s.commissions)).length>10?'sm':'')" in dash, (
         "the Commissions card lost its cost tint or its conditional sizing"
     )
@@ -5441,7 +5507,7 @@ def _tile_registry() -> tuple[list[str], list[str], int]:
     js = _js()
     table = js.split("const TILES=[", 1)[1].split("];", 1)[0]
     keys = re.findall(r"\['([a-z_]+)','", table)
-    renderers = re.findall(r"^\s{4}([a-z_]+):\(\)=>", _fn("dashboard"), re.M)
+    renderers = re.findall(r"^\s{4}([a-z_]+):\(\)=>", _fn("tileRegistry"), re.M)
     step = int(re.search(r"const TILE_STEP=(\d+);", js).group(1))
     return keys, renderers, step
 
@@ -5665,7 +5731,7 @@ def test_an_empty_loss_population_reads_as_a_fact_not_a_missing_number():
     real average loss still renders as a number and a journal with nothing
     closed still shows the em-dash it should.
     """
-    body = _fn("dashboard")
+    body = _fn("tileRegistry")
     assert "s.losses===0&&s.closes>0" in body.replace(" ", ""), (
         "the empty-population case is gone, so Avg Loss shows a bare em-dash "
         "again when there are no losses"
@@ -6489,10 +6555,10 @@ def test_every_implied_vol_on_the_tab_is_attributed_to_whoever_measured_it():
     What stood here before was an absence grep: the tab must never render the letters
     IV, because implied vol is not reachable for a symbol this journal does not hold.
     That premise was true of an implied vol this journal would COMPUTE, and it is
-    still true -- `iv.py` computes none. It was never true of one this journal is
-    TOLD. CBOE publishes iv30 and the high and low of its own iv30 over the trailing
-    year, so the tab now carries a real IV rank, and the rule that replaces the
-    absence is the one that made the absence necessary in the first place:
+    still true -- nothing here computes one. It was never true of one this journal
+    is TOLD. tastytrade publishes its own IV rank per underlying (`tasty.py`), so
+    the tab carries a real one, and the rule that replaces the absence is the one
+    that made the absence necessary in the first place:
 
         A FIGURE THIS JOURNAL DID NOT MEASURE MUST SAY WHOSE IT IS.
 
@@ -6510,26 +6576,27 @@ def test_every_implied_vol_on_the_tab_is_attributed_to_whoever_measured_it():
     # three going missing is a rank on screen with nobody's name on it.
     assert labels.count("IVR_SOURCE") >= 3, (
         f"IVR_SOURCE is spent {labels.count('IVR_SOURCE')} times across the header, "
-        f"the tile and the filter caption; every surface that prints CBOE's rank has "
-        f"to print whose rank it is"
+        f"the tile and the filter caption; every surface that prints tastytrade's "
+        f"rank has to print whose rank it is"
     )
     # And that sentence actually names them, rather than being an empty slot.
     source = re.search(r'const IVR_SOURCE="([^"]*)"', _js())
     assert source, "IVR_SOURCE is gone, so nothing on the tab attributes the rank"
-    for word in ("CBOE", "trailing year", "delayed"):
+    for word in ("tastytrade's own", "52 weeks", "your tastytrade account"):
         assert word in source.group(1), (
             f"the attribution no longer says {word!r}: a reader cannot tell whose "
-            f"figure this is, over what window, or how fresh"
+            f"figure this is, over what window, or how it got here"
         )
 
-    # The bounds travel WITH the rank, which is what makes it reproducible. The same
-    # 76.7 inside a two-point year is a different fact from one inside a
-    # seventy-point year, and the rank alone can be neither checked nor doubted.
+    # The level and the age travel WITH the rank. tastytrade sends its implied-vol
+    # index and when it last updated it, and no year's low or high, so those two
+    # are what the caption can state: the same rank on a modest level and on a
+    # violent one are different trades, and a stale one must not read as current.
     detail = _fn("watchDetail")
-    for part in ("ivr.iv30", "ivr.low", "ivr.high", "ivr.as_of"):
+    for part in ("ivr.iv_index", "ivr.as_of"):
         assert part in detail, (
             f"the rank's caption dropped {part}, so the figure no longer states the "
-            f"range it is a position inside or how old it is"
+            f"level it is a position of or how old it is"
         )
 
     # The two ranks stay distinguishable on screen. Realised and implied are
@@ -6576,8 +6643,8 @@ def test_the_attribution_sentence_survives_the_rewrite():
     )
     # Collection runs by itself, so the page never sends a reader to a terminal.
     assert "optjournal bars" not in body
-    # And the typed column says it is typed, which is slice 4's clause.
-    assert "earnings dates are ones you recorded" in body
+    # And the earnings column says whose dates it holds, in the order they win.
+    assert "the one you recorded, " in body and "Nasdaq lists, else tastytrade" in body
 
 
 def _submit_watch_search(typed: str, accepted: bool) -> dict:
@@ -7082,10 +7149,10 @@ def test_the_ivr_chips_and_the_ring_tick_read_one_constant():
 def test_the_ring_caption_names_its_window_and_its_bounds():
     """A 0-to-100 arc in an options journal reads as IV rank to anyone who has one.
 
-    So the tile states, in words, every part of what it measured: the window (a
-    trailing year, in the label), the figure, the year's low and its high, and how
-    many windows it ranked against. The bounds matter most -- a rank hides an outlier
-    inside a rate, and printing both ends is what makes 67 checkable.
+    So the tile states, in words, what it shows: the window (a trailing year, in
+    the label), the figure, and the implied vol it is a position of. The year's
+    low and high are not here: the rank is tastytrade's own, and their reply
+    carries the rank and the level without the bounds it was placed between.
 
     NO VERDICT WORD. "Elevated" is a claim about a level against some normal, and
     nothing here establishes a normal; the slot prints the measurement instead.
@@ -7094,9 +7161,7 @@ def test_the_ring_caption_names_its_window_and_its_bounds():
     assert "ivr · iv rank, 1y" in ring, (
         "the tile no longer names what it ranks or over what window"
     )
-    for part in ("ivr.iv30", "ivr.low", "ivr.high"):
-        assert part in ring, f"the caption dropped {part}"
-    assert "this year's low" in ring and "to its high" in ring
+    assert "ivr.iv_index" in ring, "the caption dropped the level the rank places"
     # The LEVEL beside the rank, which is the pair that makes a rank legible: 78.7 on
     # an implied vol of 33.6% and 78.7 on one of 90% are the same position and
     # completely different trades.
@@ -7104,8 +7169,8 @@ def test_the_ring_caption_names_its_window_and_its_bounds():
         "the caption no longer prints the implied vol the rank is a position of, so a "
         "high rank on a modest level is indistinguishable from one on a violent level"
     )
-    # Absent, it is a dash whose title says WHICH absence -- not fetched, not carried,
-    # or failed -- because those have three different remedies.
+    # Absent, it is a dash whose title says WHICH absence -- not fetched, no
+    # credentials, not ranked, or failed -- because those have different remedies.
     assert "wdash(ivrWhy(w.symbol))" in ring.replace(" ", "")
     # NO VERDICT WORD, even now that one would be attributable. tastytrade's "premium
     # selling favored" belongs to their 50, and this tab cuts at the reader's 30: a
@@ -7549,7 +7614,7 @@ def test_an_unexpected_error_is_a_json_500_on_both_verbs(tmp_path, monkeypatch):
         raise RuntimeError("something nobody planned for")
 
     monkeypatch.setattr(web, "fetch_quote", boom)
-    monkeypatch.setattr(web, "fetch_iv_rank", boom)
+    monkeypatch.setattr(web.tasty, "fetch_ranks", boom)
     monkeypatch.setattr(ahead, "fetch_events", boom)
     db = tmp_path / "j.db"
     with open_journal(db) as conn:
@@ -7958,11 +8023,11 @@ def _trades_rows(lifecycles: list[dict], **view: Any) -> list[list[str]]:
         "const cash=(v,d)=>money(conv(v),DISP(),d);",
         *(_page_stmt(n) for n in ("isNativeCharge", "moneyOf", "MKT", "etday",
                                   "NO_PRICE", "NO_PRICE_WHY", "TSHOW", "EST_WHY",
-                                  "estMark")),
+                                  "estMark", "ROLL_ICON")),
         "function scopeNote(){return '';} function orphanNotes(){return '';}",
         f"const S=Object.assign({{topen:new Set(),state:{{lifecycles:{json.dumps(lifecycles)}}}}},",
         f"  {json.dumps(state)});",
-        *_page_fns("shortDay", "tradeDates", "heldFor", "trades"),
+        *_page_fns("shortDay", "tradeDates", "heldFor", "rollMark", "trades"),
         "const html=trades();",
         "const rows=[...html.matchAll(/<tr class=\"rk[^>]*>([\\s\\S]*?)<\\/tr>/g)]",
         "  .map(m=>[...m[1].matchAll(/<td[^>]*>([\\s\\S]*?)<\\/td>/g)]",
@@ -8016,6 +8081,27 @@ def test_the_trades_list_filters_by_status_and_symbol():
     assert names(_trades_rows(_BOOK, tshow="open", tsearch=" crw ")) == ["CRWD"]
     assert _trades_rows(_BOOK, tshow="open", tsearch="goog") == [
         ["No open position matches “GOOG”."]]
+
+
+def test_a_rolled_position_shows_its_roll_count_beside_its_name():
+    """A position rolled three times and one never rolled drew the same row, so
+    the rolls were found only by opening each card. The row carries the count
+    after the symbol, and a position never rolled carries nothing. The sentence
+    behind it says "so far" while the position is open, since it can roll again."""
+    book = [{**_lc("GOOG", "closed", "2026-09-24", "2026-10-09"), "rolls": 3},
+            {**_lc("CRWD", "open", "2026-10-14"), "rolls": 1},
+            {**_lc("META", "closed", "2026-09-25", "2026-10-12"), "rolls": 0},
+            _lc("SPX", "closed", "2026-09-28", "2026-09-28")]
+    assert [r[0] for r in _trades_rows(book)] == [
+        "▸ CRWD 1", "▸ META", "▸ GOOG 3", "▸ SPX"]
+    said = _node_run([
+        _page_stmt("ROLL_ICON"), *_page_fns("rollMark"),
+        "const say=lc=>{const html=rollMark(lc);",
+        "  const lab=html.match(/aria-label=\"([^\"]*)\"/), tip=html.match(/title=\"([^\"]*)\"/);",
+        "  return lab?[lab[1],tip[1]===lab[1]]:html;};",
+        f"console.log(JSON.stringify({json.dumps(book)}.map(say)));",
+    ])
+    assert said == [["Rolled 3 times", True], ["Rolled once so far", True], "", ""]
 
 
 def test_a_trades_card_says_what_happened_and_keeps_the_order_ids_for_a_tooltip():
@@ -8632,8 +8718,8 @@ def _get_as(base: str, path: str, **headers: str) -> tuple[int, dict]:
 def test_a_get_from_another_site_is_refused_before_it_does_any_work(
     tmp_path, monkeypatch, site,
 ):
-    """M21: `/api/quotes` spends Yahoo, CBOE and Nasdaq requests and writes the
-    journal, and `/api/settings/token` wakes the keyring, so an `<img src>` on
+    """M21: `/api/quotes` spends Yahoo, tastytrade and Nasdaq requests and writes
+    the journal, and the two settings checks wake the keyring, so an `<img src>` on
     any page could trigger them. The browser labels such a request with
     `Sec-Fetch-Site`, and only this server's own pages (`same-origin`) and a
     typed URL (`none`) may use the API. `same-site` is refused too: another
@@ -8645,13 +8731,17 @@ def test_a_get_from_another_site_is_refused_before_it_does_any_work(
                         lambda service, account: touched.append("keyring"))
     monkeypatch.setattr(web, "fetch_quote",
                         lambda symbol, **_: touched.append("quote"))
+    monkeypatch.setattr(web.tasty, "read_credentials",
+                        lambda *_a, **_k: touched.append("tastytrade keyring"))
+    monkeypatch.setattr(web.tasty, "fetch_ranks",
+                        lambda symbols, **_: touched.append("tastytrade"))
     db = tmp_path / "j.db"
     with open_journal(db) as conn:
         conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('AMD', 'x')")
         conn.commit()
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
-        for path in ("/api/quotes", "/api/settings/token", "/api/state",
-                     "/api/update", "/api/jobs/run?id=1"):
+        for path in ("/api/quotes", "/api/settings/token", "/api/settings/tastytrade",
+                     "/api/state", "/api/update", "/api/jobs/run?id=1"):
             status, reply = _get_as(base, path, **{"Sec-Fetch-Site": site})
             assert (status, reply["kind"]) == (403, "origin"), path
     assert touched == [], f"a refused request still did its work: {touched}"
@@ -10524,7 +10614,6 @@ def test_the_quotes_are_asked_together_and_a_failure_stays_its_symbols(
                      currency="USD", name=None)
 
     monkeypatch.setattr(web, "fetch_quote", quote)
-    monkeypatch.setattr(web, "fetch_iv_rank", lambda symbol, **_: None)
     db = _watching(tmp_path, "AAA", "BBB", "CCC")
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
         status, reply = _get(base, "/api/quotes")
@@ -10533,32 +10622,141 @@ def test_the_quotes_are_asked_together_and_a_failure_stays_its_symbols(
     assert reply["failed"] == ["BBB"]
 
 
+def test_watchlist_uses_projected_bx_only_until_history_catches_up():
+    result = _node_run([
+        *_page_fns("hasQuoteBx", "watchQuoteRow"),
+        "const w={closes_through:'2026-12-09',bx_daily:3,bx_recent:[1,2,1,2,3]};",
+        "const q={bx_through:w.closes_through,bx_daily:-25,bx_bucket:'low'};",
+        "const projected=watchQuoteRow(w,q);",
+        "w.closes_through='2026-12-10';",
+        "console.log(JSON.stringify([projected,watchQuoteRow(w,q)===w,w.bx_daily]));",
+    ])
+    projected, settled, original = result
+    assert projected["bx_recent"] == [2, 1, 2, 3, -25]
+    assert (projected["bx_bucket"], projected["bx_daily_delta"]) == ("low", -28)
+    assert settled and original == 3
+
+
+def test_quote_projects_one_daily_bx_until_the_session_settles(tmp_path, monkeypatch):
+    from optjournal.bars import upsert_bars  # noqa: PLC0415
+    from optjournal.marketdata import Bar, Quote  # noqa: PLC0415
+    from optjournal.trend import bxtrender_short  # noqa: PLC0415
+
+    db = _watching(tmp_path, "AAA")
+    start = 1704207600
+    closes = [100.0 + i % 13 for i in range(120)]
+    bars = [Bar(ts=start + i * 86400, open=c, high=c, low=c, close=c, volume=1)
+            for i, c in enumerate(closes)]
+    with open_journal(db) as conn:
+        upsert_bars(conn, conid="watch:AAA", symbol="AAA", bar_size="1d",
+                    source="yahoo", bars=bars)
+        conn.commit()
+    at = bars[-1].ts + 86400
+    price = 115.0
+
+    def quote(symbol):
+        return Quote(symbol=symbol, price=price, at=at, previous_close=closes[-1],
+                     currency="USD", name=None)
+
+    monkeypatch.setattr(web, "fetch_quote", quote)
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
+        for price in (115.0, 96.0):
+            _, reply = _get(base, "/api/quotes")
+            assert reply["quotes"]["AAA"]["bx_daily"] == bxtrender_short([price, *reversed(closes)])
+        at = bars[-1].ts
+        _, reply = _get(base, "/api/quotes")
+        assert "bx_daily" not in reply["quotes"]["AAA"]
+    with open_journal(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM price_bars").fetchone()[0] == len(bars)
+
+
+def _rank(symbol: str, rank: float = 50.0):
+    from optjournal.tasty import IvRank  # noqa: PLC0415 - local helper
+
+    return IvRank(symbol=symbol, rank=rank, iv_index=40.0, as_of=1796914123)
+
+
 def test_an_iv_rank_is_kept_a_quarter_hour_and_a_failure_is_asked_again(
         tmp_path, monkeypatch):
-    """Every five-minute refresh downloaded each symbol's CBOE quote and year
-    again, for figures that are delayed and whose bounds move once a day."""
-    from optjournal.iv import IvFetchError, IvRank  # noqa: PLC0415
+    """Every five-minute refresh asked for figures that move with the session.
+    One request covers every symbol due, an answer is kept a quarter of an hour
+    ("no rank" included), and a failed request is asked again on the next
+    refresh, for the symbols it left unanswered only."""
+    from optjournal.tasty import TastyError  # noqa: PLC0415
 
-    asked: list[str] = []
+    asked: list[list[str]] = []
+    down = [True]
 
-    def rank(symbol, **_):
-        asked.append(symbol)
-        if symbol == "BAD":
-            raise IvFetchError("BAD quote: HTTP 500")
-        return IvRank(symbol=symbol, iv30=40.0, low=20.0, high=60.0, rank=50.0,
-                      as_of="2026-10-16 10:00:00")
+    def ranks(symbols, **_):
+        asked.append(sorted(symbols))
+        if down[0]:
+            raise TastyError("market-metrics: HTTP 500")
+        return {"AMD": _rank("AMD")}
 
     _offline_quotes(monkeypatch)
-    monkeypatch.setattr(web, "fetch_iv_rank", rank)
-    db = _watching(tmp_path, "AMD", "BAD")
+    monkeypatch.setattr(web.tasty, "fetch_ranks", ranks)
+    db = _watching(tmp_path, "AMD", "NONE")
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
-        _get(base, "/api/quotes")
+        _, first = _get(base, "/api/quotes")
+        assert (first["ranks"], first["ranks_failed"], first["unranked"]) == (
+            {}, ["AMD", "NONE"], [])
+        down[0] = False
         _, second = _get(base, "/api/quotes")
-        assert sorted(asked) == ["AMD", "BAD", "BAD"], "the rank was asked again"
-        assert (second["ranks"]["AMD"]["rank"], second["ranks_failed"]) == (50.0, ["BAD"])
+        _, third = _get(base, "/api/quotes")
+        assert asked == [["AMD", "NONE"], ["AMD", "NONE"]], "an answer was asked again"
+        for reply in (second, third):
+            assert reply["ranks"]["AMD"] == {
+                "rank": 50.0, "iv_index": 40.0, "band": "upper", "as_of": 1796914123}
+            assert (reply["unranked"], reply["ranks_failed"], reply["ranks_setup"]) == (
+                ["NONE"], [], None)
         monkeypatch.setattr(web, "IV_RANK_MAX_AGE_S", 0)
         _get(base, "/api/quotes")
-    assert asked.count("AMD") == 2, "a rank past its age is asked again"
+    assert len(asked) == 3, "a rank past its age is asked again"
+
+
+def test_a_failed_refresh_keeps_the_ranks_already_in_hand(tmp_path, monkeypatch):
+    """A symbol added between two refreshes is asked for alone. When that request
+    fails, the symbols answered earlier still carry their ranks."""
+    from optjournal.tasty import TastyError  # noqa: PLC0415
+
+    def ranks(symbols, **_):
+        if "NEW" in symbols:
+            raise TastyError("market-metrics: HTTP 500")
+        return {"AMD": _rank("AMD", 12.5)}
+
+    _offline_quotes(monkeypatch)
+    monkeypatch.setattr(web.tasty, "fetch_ranks", ranks)
+    db = _watching(tmp_path, "AMD")
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
+        _get(base, "/api/quotes")
+        with open_journal(db) as conn:
+            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('NEW', 'x')")
+            conn.commit()
+        _, reply = _get(base, "/api/quotes")
+    assert (reply["ranks"]["AMD"]["rank"], reply["ranks"]["AMD"]["band"]) == (12.5, "lower")
+    assert reply["ranks_failed"] == ["NEW"]
+
+
+@pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused"])
+def test_ranks_that_wait_on_credentials_say_so_and_are_not_failures(
+        tmp_path, monkeypatch, problem):
+    """With no tastytrade credentials saved, or a pair tastytrade refuses, no
+    retry brings a rank back. The reply carries the sentence that says what to do
+    in Settings, and lists nothing as failed, which the page words as "press
+    Refresh to try again"."""
+    from optjournal import tasty  # noqa: PLC0415
+
+    def ranks(symbols, **_):
+        raise getattr(tasty, problem)("save the pair in Settings")
+
+    _offline_quotes(monkeypatch)
+    monkeypatch.setattr(web.tasty, "fetch_ranks", ranks)
+    db = _watching(tmp_path, "AMD")
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
+        status, reply = _get(base, "/api/quotes")
+    assert status == 200
+    assert (reply["ranks"], reply["unranked"], reply["ranks_failed"]) == ({}, [], [])
+    assert reply["ranks_setup"] == "save the pair in Settings"
 
 
 def _stale_earnings_row(db: Path) -> None:
@@ -10574,17 +10772,17 @@ def _stale_earnings_row(db: Path) -> None:
 
 def _offline_quotes(monkeypatch) -> None:
     """The quote and IV-rank halves of /api/quotes, failing without the network."""
-    from optjournal.iv import IvFetchError  # noqa: PLC0415 - local helper
     from optjournal.marketdata import BarFetchError  # noqa: PLC0415
+    from optjournal.tasty import TastyError  # noqa: PLC0415 - local helper
 
     def no_quote(symbol, **_):
         raise BarFetchError("no network in tests")
 
-    def no_rank(symbol, **_):
-        raise IvFetchError("no network in tests")
+    def no_ranks(symbols, **_):
+        raise TastyError("no network in tests")
 
     monkeypatch.setattr(web, "fetch_quote", no_quote)
-    monkeypatch.setattr(web, "fetch_iv_rank", no_rank)
+    monkeypatch.setattr(web.tasty, "fetch_ranks", no_ranks)
 
 
 def test_a_nasdaq_error_reply_keeps_the_stored_earnings_date(tmp_path, monkeypatch):
@@ -10683,6 +10881,118 @@ def test_the_earnings_refresh_asks_nasdaq_for_its_symbols_side_by_side(tmp_path,
     assert asked == len(symbols)
     assert rows == {s: ("2026-01-15" if s in ("S2", "S5") else "2026-10-28", True)
                     for s in symbols}
+
+
+def _earnings_rows(db: Path) -> dict[str, tuple]:
+    with open_journal(db) as conn:
+        return {r["symbol"]: (r["earnings_next"], r["earnings_confirmed"],
+                              r["earnings_timing"], r["earnings_feed"])
+                for r in conn.execute("SELECT * FROM watchlist")}
+
+
+def test_tastytrade_fills_in_the_earnings_dates_nasdaq_does_not_have(
+        tmp_path, monkeypatch):
+    """Nasdaq is asked first, since it says whether a date is announced or
+    estimated. The symbols it has no date for, and the one it could not be asked
+    about, go to tastytrade in ONE request. tastytrade lists the next report or
+    the most recent one, so a date already past is no answer; one with a release
+    time is taken as announced and one without as an estimate. Each row records
+    which feed answered."""
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415 - local to this test
+
+    from optjournal import earnings, tasty  # noqa: PLC0415
+
+    today = datetime.now(UTC).date()
+    ahead = (today + timedelta(days=30)).isoformat()
+    gone = (today - timedelta(days=30)).isoformat()
+    symbols = ["DOWN", "FIRM", "FUND", "GONE", "LOOSE", "NASDAQ"]
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in symbols:
+            conn.execute("INSERT INTO watchlist (symbol, added_at, earnings_next,"
+                         " earnings_confirmed) VALUES (?, '2026-01-01', '2098-01-01', 1)",
+                         (symbol,))
+        conn.commit()
+    asked_tasty: list[list[str]] = []
+
+    def nasdaq(symbol, **_):
+        if symbol == "DOWN":
+            raise earnings.EarningsFetchError("DOWN earnings: URLError")
+        return earnings.Earnings(day="2099-01-15", confirmed=False, timing=None) \
+            if symbol == "NASDAQ" else None
+
+    def theirs(symbols, **_):
+        asked_tasty.append(sorted(symbols))
+        return {
+            "FIRM": tasty.Earnings(symbol="FIRM", day=ahead, timing="after close"),
+            "LOOSE": tasty.Earnings(symbol="LOOSE", day=ahead, timing=None),
+            "GONE": tasty.Earnings(symbol="GONE", day=gone, timing="after close"),
+        }
+
+    monkeypatch.setattr(earnings, "fetch_earnings", nasdaq)
+    monkeypatch.setattr(web.tasty, "fetch_earnings", theirs)
+    with open_journal(db) as conn:
+        assert web._refresh_earnings(conn, symbols) == len(symbols)
+    assert asked_tasty == [["DOWN", "FIRM", "FUND", "GONE", "LOOSE"]], (
+        "tastytrade is asked once, and not about a symbol Nasdaq dated")
+    assert _earnings_rows(db) == {
+        # Neither feed answered: the stored date stays.
+        "DOWN": ("2098-01-01", 1, None, None),
+        "FIRM": (ahead, 1, "after close", "tastytrade"),
+        "FUND": (None, None, None, None),
+        "GONE": (None, None, None, None),
+        "LOOSE": (ahead, 0, None, "tastytrade"),
+        "NASDAQ": ("2099-01-15", 0, None, "nasdaq"),
+    }
+
+
+@pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused",
+                                     "TastyError"])
+def test_without_tastytrade_every_earnings_date_is_nasdaqs_as_before(
+        tmp_path, monkeypatch, problem):
+    """A reader with no tastytrade account, or tastytrade having a bad minute,
+    gets exactly what Nasdaq alone gave: its date where it has one, none where
+    it has none."""
+    from optjournal import earnings, tasty  # noqa: PLC0415 - local to this test
+
+    def theirs(symbols, **_):
+        raise getattr(tasty, problem)("not this time")
+
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in ("AMD", "SPY"):
+            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, 'x')",
+                         (symbol,))
+        conn.commit()
+    monkeypatch.setattr(web.tasty, "fetch_earnings", theirs)
+    monkeypatch.setattr(earnings, "fetch_earnings", lambda symbol, **_: (
+        None if symbol == "SPY" else earnings.Earnings(
+            day="2099-01-15", confirmed=True, timing="before open")))
+    with open_journal(db) as conn:
+        web._refresh_earnings(conn, ["AMD", "SPY"])
+    assert _earnings_rows(db) == {"AMD": ("2099-01-15", 1, "before open", "nasdaq"),
+                                  "SPY": (None, None, None, None)}
+
+
+def test_an_earnings_date_says_which_feed_it_came_from():
+    """The page's own `wearnWhose`: tastytrade's date is not attributed to Zacks,
+    and one it lists with no release time says it may be an estimate, since
+    tastytrade does not say which kind its date is."""
+    out = _node_run([
+        _page_stmt("wearnWhose"),
+        "const say=(earnings_source,earnings_feed,earnings_timing)=>",
+        "  wearnWhose({earnings_source,earnings_feed,earnings_timing});",
+        "console.log(JSON.stringify([say('typed',null,null),",
+        "  say('confirmed','tastytrade','after close'),say('estimated','tastytrade',null),",
+        "  say('confirmed','nasdaq','before open'),say('estimated','nasdaq',null)]));",
+    ])
+    assert out == [
+        "recorded by you",
+        "listed by tastytrade, after close",
+        "listed by tastytrade with no release time yet, so it may be an estimate",
+        "announced, before open (Nasdaq, from Zacks)",
+        "estimated by Zacks from past reporting dates, not yet announced",
+    ]
 
 
 def test_each_job_row_says_how_many_requests_one_run_spends():
@@ -10891,6 +11201,25 @@ def test_after_a_restart_the_page_reloads_onto_the_new_server(replies, reload_on
     assert out["reloaded"] == reload_on, out
 
 
+def test_a_restart_onto_the_same_version_is_seen_by_its_new_process():
+    """A server that restarts itself in place can be back between two polls, on
+    the version it left, and the page then waited out twenty seconds on a server
+    that had already restarted. The poll names the process, so the reload lands
+    on the first reply from another one."""
+    out = _node_run([
+        "const replies=[100,100,100,200,200]; let polls=0, reloaded=null;",
+        "const setTimeout=f=>f();",
+        "const location={reload(){reloaded=polls-1;}};",
+        "function note(){}",
+        "async function fetch(){const v=replies[Math.min(polls++,replies.length-1)];",
+        "  return {ok:true,json:async()=>({current:'0.5.4',started:v})};}",
+        *_page_fns("awaitRestart"),
+        "await awaitRestart();",
+        "console.log(JSON.stringify({reloaded,polls}));",
+    ])
+    assert out["reloaded"] == 4, out
+
+
 @pytest.mark.parametrize("first", ["state", "update"])
 def test_a_journal_the_server_cannot_read_still_offers_the_update(first):
     """A release whose migration fails on one friend's journal answers every
@@ -11002,3 +11331,232 @@ def test_the_app_banners_wrap_on_a_phone():
                      _fn("appBanners"), re.S), (
         "the found-journal sentence is not one span, so its full stop is a flex "
         "item that wraps alone")
+
+
+# --- tastytrade credentials, from the settings page ----------------------------
+
+#: The real read, captured before `conftest._no_tastytrade` replaces it per test.
+_READ_TASTY = web.tasty.read_credentials
+
+_TT_SECRET = "sekrit-client-secret"
+_TT_REFRESH = "refresh-token-that-never-expires"
+
+
+@pytest.fixture
+def tasty_ring(monkeypatch):
+    """`tasty`'s own keyring calls over a dict, and a tastytrade that accepts
+    every pair. Returns the dict and the pairs tastytrade was asked about."""
+    import getpass  # noqa: PLC0415 - local to the fixture
+
+    held: dict[tuple[str, str], str] = {}
+
+    class Ring:
+        @staticmethod
+        def get_password(service, account):
+            return held.get((service, account))
+
+        @staticmethod
+        def set_password(service, account, value):
+            held[(service, account)] = value
+
+    asked: list[tuple[str, str]] = []
+
+    def accept(creds, **_):
+        asked.append((creds.client_secret, creds.refresh_token))
+        return "access", 900.0
+
+    monkeypatch.setattr(web.tasty, "keyring", Ring)
+    monkeypatch.setattr(web.tasty, "read_credentials", _READ_TASTY)
+    monkeypatch.setattr(web.tasty, "exchange", accept)
+    monkeypatch.setattr(getpass, "getuser", lambda: "me")
+    return held, asked
+
+
+def test_saving_tastytrade_credentials_checks_them_then_stores_them(
+        tmp_path, tasty_ring, caplog):
+    """A pair tastytrade accepts goes to the OS keyring as one entry. Neither
+    value comes back in a reply or reaches the log, and the check afterwards
+    reports presence only."""
+    held, asked = tasty_ring
+    with caplog.at_level("DEBUG"), web.serve_ephemeral(
+            db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        _, before = _get(base, "/api/settings/tastytrade")
+        status, saved = _post(base, "/api/settings/tastytrade", {
+            "client_secret": f"  {_TT_SECRET}\n", "refresh_token": _TT_REFRESH})
+        _, after = _get(base, "/api/settings/tastytrade")
+    assert (before["ok"], before["present"]) == (True, False)
+    assert (status, saved["ok"], saved["present"], saved["account"]) == (
+        200, True, True, "me")
+    assert "tastytrade accepted them" in saved["message"]
+    assert (after["ok"], after["present"]) == (True, True)
+    assert asked == [(_TT_SECRET, _TT_REFRESH)], "checked as pasted, stripped"
+    assert json.loads(held[("tastytrade-oauth", "me")]) == {
+        "client_secret": _TT_SECRET, "refresh_token": _TT_REFRESH}
+    said = json.dumps([before, saved, after]) + caplog.text
+    assert _TT_SECRET not in said and _TT_REFRESH not in said
+
+
+def test_a_pair_tastytrade_refuses_is_not_stored_over_a_working_one(
+        tmp_path, tasty_ring, monkeypatch):
+    """A bad paste must not replace credentials that work: the refusal is
+    reported and the keyring keeps what it had."""
+    held, _asked = tasty_ring
+    held[("tastytrade-oauth", "me")] = json.dumps(
+        {"client_secret": "working", "refresh_token": "pair"})
+
+    def refuse(creds, **_):
+        raise web.tasty.CredentialsRefused("HTTP 400")
+
+    monkeypatch.setattr(web.tasty, "exchange", refuse)
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _post(base, "/api/settings/tastytrade", {
+            "client_secret": _TT_SECRET, "refresh_token": _TT_REFRESH})
+    assert (status, reply["ok"], reply["present"]) == (400, False, None)
+    assert "nothing was stored" in reply["message"]
+    assert json.loads(held[("tastytrade-oauth", "me")])["client_secret"] == "working"
+
+
+def test_a_pair_tastytrade_could_not_be_asked_about_is_stored_unchecked(
+        tmp_path, tasty_ring, monkeypatch):
+    """Offline, the save still stores, and says the check did not happen, rather
+    than refusing a pair it knows nothing against."""
+    held, _asked = tasty_ring
+
+    def offline(creds, **_):
+        raise web.tasty.TastyError("token: URLError: offline")
+
+    monkeypatch.setattr(web.tasty, "exchange", offline)
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _post(base, "/api/settings/tastytrade", {
+            "client_secret": _TT_SECRET, "refresh_token": _TT_REFRESH})
+    assert (status, reply["ok"], reply["present"]) == (200, True, True)
+    assert "could not be reached" in reply["message"]
+    assert ("tastytrade-oauth", "me") in held
+
+
+@pytest.mark.parametrize(("body", "word"), [
+    ({}, "client secret"),
+    ({"client_secret": _TT_SECRET}, "refresh token"),
+    ({"client_secret": _TT_SECRET, "refresh_token": "two words"}, "refresh token"),
+    ({"client_secret": "x" * 2049, "refresh_token": _TT_REFRESH}, "client secret"),
+])
+def test_a_tastytrade_save_missing_a_value_names_it_and_asks_nobody(
+        tmp_path, tasty_ring, body, word):
+    held, asked = tasty_ring
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _post(base, "/api/settings/tastytrade", body)
+    assert (status, reply["ok"], reply["present"]) == (400, False, None)
+    assert word in reply["message"]
+    assert (held, asked) == ({}, []), "an unusable pair was checked or stored"
+
+
+def test_an_unreadable_keyring_is_not_reported_as_no_tastytrade_credentials(
+        tmp_path, tasty_ring, monkeypatch):
+    """Telling a reader whose pair is stored that it is missing sends them to
+    make a new grant. Unreadable is a third answer."""
+    def locked(service, account):
+        raise RuntimeError("keychain is locked")
+
+    monkeypatch.setattr(web.tasty.keyring, "get_password", locked)
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _get(base, "/api/settings/tastytrade")
+    assert (status, reply["ok"], reply["kind"], reply["present"]) == (
+        200, False, "keyring", None)
+
+
+def test_saving_tastytrade_credentials_asks_for_the_ranks_again(
+        tmp_path, tasty_ring, monkeypatch):
+    """Before the save every symbol was answered "no credentials", and a kept
+    "no rank" would have hidden the column for a quarter of an hour after it."""
+    asked: list[list[str]] = []
+
+    def ranks(symbols, **_):
+        asked.append(list(symbols))
+        return {} if len(asked) == 1 else {"AMD": _rank("AMD")}
+
+    _offline_quotes(monkeypatch)
+    monkeypatch.setattr(web.tasty, "fetch_ranks", ranks)
+    db = _watching(tmp_path, "AMD")
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
+        _, first = _get(base, "/api/quotes")
+        _post(base, "/api/settings/tastytrade", {
+            "client_secret": _TT_SECRET, "refresh_token": _TT_REFRESH})
+        _, second = _get(base, "/api/quotes")
+    assert (first["unranked"], sorted(second["ranks"])) == (["AMD"], ["AMD"])
+
+
+def test_another_sites_page_cannot_save_tastytrade_credentials(tmp_path, tasty_ring):
+    """The Origin guard sits ahead of every POST route, this one included: a page
+    open in another tab must not be able to point the journal at its own grant."""
+    import urllib.error  # noqa: PLC0415 - local to this test
+    import urllib.request  # noqa: PLC0415
+
+    held, asked = tasty_ring
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        request = urllib.request.Request(
+            f"{base}/api/settings/tastytrade", method="POST",
+            data=json.dumps({"client_secret": _TT_SECRET,
+                             "refresh_token": _TT_REFRESH}).encode(),
+            headers={"Content-Type": "application/json",
+                     "Origin": "https://evil.example"})
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=10)  # noqa: S310 - loopback
+    assert refused.value.code == 403
+    assert (held, asked) == ({}, [])
+
+
+def test_the_tastytrade_fields_are_masked_and_cleared_once_saved():
+    """As for the Flex token: password fields that render no value, cleared on
+    success only, with the server's own message on a failure."""
+    panel = _fn("settingsPanel")
+    for field in ("ttsecret", "ttrefresh"):
+        tag = panel[panel.index(f'id="{field}"'):]
+        tag = tag[:tag.index(">")]
+        assert 'type="password"' in tag and 'autocomplete="off"' in tag, field
+        assert "value=" not in tag, f"{field} renders a value"
+    js = _code_only(_js())
+    handler = js[js.index("ttsave.onclick"):js.index("const ttcheck")]
+    assert "'/api/settings/tastytrade'" in handler and "method:'POST'" in handler
+    assert "tok.message" in handler, "the page invents its own failure message"
+    assert handler.index("if(!tok.ok)") < handler.index("el.value=''"), (
+        "the fields are cleared before the server has accepted them")
+
+
+def test_a_missing_rank_says_which_absence_it_is():
+    """The page's own `ivrWhy`: a rank waiting on credentials reads the server's
+    sentence, which names Settings; a symbol tastytrade has no rank for says
+    there is nothing to fix even then; a failed request says to try again."""
+    out = _node_run([
+        "let S={ivr:null};",
+        *_page_fns("ivrWhy"),
+        "const why=ivr=>{S.ivr=ivr; return ivrWhy('AMD');};",
+        "console.log(JSON.stringify({",
+        "  unasked:why(null),",
+        "  setup:why({ranks:{},unranked:[],ranks_failed:[],setup:'add them in Settings'}),",
+        "  none:why({ranks:{},unranked:['AMD'],ranks_failed:[],setup:'add them'}),",
+        "  failed:why({ranks:{},unranked:[],ranks_failed:['AMD'],setup:null}),",
+        "}));",
+    ])
+    assert "Refresh prices" in out["unasked"]
+    assert out["setup"] == "add them in Settings"
+    assert "tastytrade has no IV rank for AMD" in out["none"]
+    assert "failed" in out["failed"] and "try again" in out["failed"]
+
+
+def test_a_reload_keeps_the_tastytrade_status_already_in_hand():
+    """Like the token's: presence is never on `/api/state`, so a reload must not
+    put "not checked" back under credentials stored a moment before."""
+    out = _node_run([
+        f"import {{esc}} from '{_static('format.js')}';",
+        "const S={state:{settings:{tastytrade:{ok:true,present:true,account:'me'}}},",
+        "  month:null,type:null,cost:null,calday:null};",
+        "function note(){} function draw(){} function staleServerCheck(){}",
+        "const fetch=async()=>({ok:true,status:200,json:async()=>(",
+        "  {stats:{},settings:{token:null,tastytrade:null}})});",
+        _page_const("SCOPE_KEYS"), "let LOADED={}, READ_NOTE=null;",
+        "const $=()=>({innerHTML:'',className:''});",
+        *_page_fns("stateQuery", "pinDayMonth", "load"),
+        "await load();",
+        "console.log(JSON.stringify(S.state.settings.tastytrade));",
+    ])
+    assert out == {"ok": True, "present": True, "account": "me"}

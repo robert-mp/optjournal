@@ -23,6 +23,10 @@ to carry no earnings date at all: the chart meta block has no earnings key, its
 ``events`` parameter serves dividends and splits, and ``quoteSummary`` answers 401. The
 date is attributed on screen to Nasdaq and Zacks, because this journal did not
 measure it.
+
+NO LONGER THE ONLY FEED: for a symbol this one has no date for, or could not be
+asked about, tastytrade's is used where the reader has connected it
+(`tasty.fetch_earnings`). See `web._refresh_earnings`.
 """
 
 from __future__ import annotations
