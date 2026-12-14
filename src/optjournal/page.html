@@ -106,6 +106,10 @@
        choosing Equities reloads the payload and the panel stays open on the new
        state rather than vanishing under the reader's pointer. -->
   <div class="vpop" id="vpop" popover role="dialog" aria-label="View options"></div>
+  <!-- The month picker the period label opens, outside #period for the reason
+       #vpop is outside #vbtn: a redraw refills it rather than closing it. Filled
+       by `renderPeriod`. -->
+  <div class="mpop" id="mpop" popover role="dialog" aria-label="Choose a month"></div>
 
   <!-- A live region, so a screen reader hears "Watching SPY." or a refusal without
        leaving the control that caused it. `polite` because the banner reports, and

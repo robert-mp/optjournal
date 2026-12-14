@@ -588,6 +588,27 @@ html body :where(:focus-visible){border-radius:var(--r1)}
   font-size:var(--t4);font-weight:var(--w-label);
   padding:var(--s2) var(--s5)}
 .plabel.nofill{color:var(--dim)}
+/* The label is the month picker's button: the stepper's button rule is put back
+   to the label's look, with one hint that it opens. */
+.pstep .plabel{anchor-name:--plabel;background:var(--bg2);color:var(--fg);
+  font-size:var(--t4);padding:var(--s2) var(--s5)}
+.pstep .plabel.nofill{color:var(--dim)}
+.pstep .plabel::after{content:" ▾";color:var(--dim)}
+/* The picker hangs under the label, anchored as #vpop is to its button. */
+.mpop{position-anchor:--plabel;top:anchor(bottom);left:anchor(left);
+  bottom:auto;right:auto;margin:var(--s2) 0 0 0;
+  padding:var(--s5);border-radius:var(--r3);border:1px solid var(--line2);
+  background:var(--overlay);color:var(--fg);box-shadow:0 8px 28px var(--shadow)}
+.mpop:popover-open{display:flex;flex-direction:column;gap:var(--s4)}
+.myear{display:flex;align-items:center;gap:var(--s4)}
+.myl{width:3em;font-size:var(--t1);color:var(--dim)}
+.mgrid{display:grid;grid-template-columns:repeat(6,3.4em);gap:var(--s1)}
+.mpop button{font:inherit;font-size:var(--t2);padding:var(--s2) 0;cursor:pointer;
+  background:none;color:var(--fg);border:1px solid transparent;border-radius:var(--r1)}
+.mpop button:hover{border-color:var(--line2)}
+.mpop button.nofill{color:var(--dim)}
+.mpop button[aria-pressed="true"]{background:var(--panel2);border-color:var(--accent)}
+.mpop .mall{align-self:flex-start;padding:var(--s2) var(--s4)}
 /* `nowrap` on the figure: without it the one-row header (above 1320px) beside a
    long kicker breaks the line between the `+` and the number (measured from 1321
    to 1388px of viewport with the longest kicker the header writes). */

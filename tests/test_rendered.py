@@ -241,7 +241,8 @@ def test_the_dashboard_renders_from_the_payload(served):
     # when the account is one month old. The reference app opens the same way.
     step = re.search(r'<div class="pstep">(.*?)</div>', markup, re.S)
     assert step, "the period stepper never rendered"
-    back, fwd = re.findall(r"<button([^>]*)>", step.group(1))
+    # The label between them is a button too, the month picker's, with no month.
+    back, fwd = [b for b in re.findall(r"<button([^>]*)>", step.group(1)) if "data-month" in b]
     assert "disabled" in fwd, "at the current month there is nowhere forward to go"
     rng = payload["month_range"]
     if rng:
