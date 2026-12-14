@@ -390,7 +390,7 @@ def open_by_underlying(campaigns: Sequence[Campaign]) -> dict[str, list[Episode]
                                 []).append(episode)
 
     def soonest(name: str) -> tuple[str, str]:
-        return min(str(e.expiry or "") for e in held[name]) or "9", name
+        return min(e.expiry or "" for e in held[name]) or "9", name
 
     return {name: sorted(held[name], key=lambda e: e.symbol)
             for name in sorted(held, key=soonest)}

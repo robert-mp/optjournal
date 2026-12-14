@@ -294,12 +294,13 @@ def supervised() -> bool:
 
 def cannot_relaunch() -> str | None:
     """Why the launcher will not start this process again, or None when it will
-    (`supervised`). What an update and a journal import need, since the launcher
-    swaps files in between two runs, and the sentence they are refused with."""
+    (`supervised`). What an update and a journal import need, since only the
+    launcher puts files in place between two runs, and the sentence they are
+    refused with."""
     if supervised():
         return None
-    return ("this optjournal was not opened with its Start file, so nothing would start it "
-            "again.")
+    return ("this optjournal was not opened with its Start file, and only the Start file "
+            "starts it again with an update or another journal in place.")
 
 
 #: Whether a process here can replace itself with another and stay the same

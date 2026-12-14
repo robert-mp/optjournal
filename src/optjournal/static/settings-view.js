@@ -24,6 +24,8 @@ export const P={advOpen:false,tiledraft:null,tiledrag:null,held:{},
    it: presence only, and null is nobody having asked yet. */
 function tastyLine(tok){
   return tok===null?`<span class="dim2">not checked</span>`
+    :tok.usable===false
+      ?`<span class="neg">unusable</span> <span class="dim">${esc(tok.message)}</span>`
     :tok.present===true
       ?`<span class="pos">stored</span> <span class="dim">for ${esc(tok.account)}</span>`
     :tok.present===false
@@ -496,11 +498,6 @@ export const settingsView={render:settingsPanel,
         await ctx.load();
       });
     },
-    /* A GET, which reads the keyring and writes nothing, out in the write map all
-       the same: a keyring read can take seconds, and a redraw must not offer it
-       again meanwhile. The answer is held in the panel's state so the next redraw
-       still shows it, and never persisted, because a keyring can change under a
-       running server. */
     '#ttsave':(el,ev,ctx)=>{
       const fields=[$('#ttsecret'),$('#ttrefresh')];
       const [client_secret,refresh_token]=fields.map(f=>f.value.trim());
@@ -525,7 +522,7 @@ export const settingsView={render:settingsPanel,
         /* The ranks these were saved for: the Watchlist asks again at once where
            it is open, and as it opens otherwise. */
         STALE.add('quotes');
-        ctx.note('tastytrade: '+tok.message,'ok');
+        ctx.note(tok.message,'ok');
       });
     },
     /* As `#tokcheck` below: a keyring read, out in the write map so a redraw does
@@ -535,6 +532,11 @@ export const settingsView={render:settingsPanel,
       if(tok.kind==='unreachable') ctx.note('Could not check the keyring: '+tok.message,'bad');
       else P.tasty=tok;
     }),
+    /* A GET, which reads the keyring and writes nothing, out in the write map all
+       the same: a keyring read can take seconds, and a redraw must not offer it
+       again meanwhile. The answer is held in the panel's state so the next redraw
+       still shows it, and never persisted, because a keyring can change under a
+       running server. */
     '#tokcheck':(el,ev,ctx)=>once('token-check',ctx.draw,async()=>{
       const tok=await api('/api/settings/token');
       if(tok.kind==='unreachable') ctx.note('Could not check the keyring: '+tok.message,'bad');

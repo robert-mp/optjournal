@@ -50,14 +50,17 @@ const NO_PRICE='no price yet';
 const NO_PRICE_WHY='The newest statement has no price for a contract this position '
   +'holds, usually because it opened after that statement. The next one prices it.';
 const RETURN_WHY='The P&L as a share of the net credit the position took in (or the '
-  +'net debit it paid): the opening plus what each roll netted. On a closed position, '
-  +'what it realised. On an open one, so far: what its rolls and closes realised plus '
-  +'the newest statement\'s mark on what it still holds. Blank where the opening is '
-  +'not on record, the rolls left no credit, or an open position has no mark yet.';
+  +'net debit it paid), after commission: the opening plus what each roll netted. On '
+  +'a closed position, what it realised. On an open one, so far: what its rolls and '
+  +'closes realised plus the newest statement\'s mark on what it still holds. Blank '
+  +'where the opening is not on record, the rolls left no credit, an open position '
+  +'has no mark yet, or it has traded since the statement that marked it: the next '
+  +'statement fills it in.';
 /* One roll's or close's own return, which the row's does not add up from. */
 const STEP_WHY='What this step booked, as a share of what the contracts it closed '
-  +'were sold (or bought) for. The row\'s Return is the whole position\'s, over its '
-  +'net credit, so the steps do not add up to it.';
+  +'were sold (or bought) for, after the commission of opening them. The row\'s '
+  +'Return is the whole position\'s, over its net credit, so the steps do not add up '
+  +'to it; a position opened and closed once shows one figure on both.';
 /* An open position's return, which moves until it closes. */
 const SO_FAR_WHY=day=>`So far, not final: realised plus the mark on what is still held, `
   +`as the statement of ${shortDay(day)} priced it. It moves until the position closes.`;
@@ -132,9 +135,9 @@ export function trades(){
       <td>${esc(tradeDates(lc))}</td>
       <td class="n">${esc(heldFor(lc))}</td>
       <td class="n">${estMark(lc.pnl_estimated)}<span class="${real.cls}">${real.text}</span></td>
-      <td class="n">${lc.return_pct==null?'':openLc
+      <td class="n">${lc.return_pct==null?'':`${estMark(lc.pnl_estimated)}${openLc
         ?`<span class="sofar" title="${esc(SO_FAR_WHY(lc.marked_on))}">${ret.text}</span>`
-        :`${estMark(lc.pnl_estimated)}<span class="${ret.cls}">${ret.text}</span>`}</td>
+        :`<span class="${ret.cls}">${ret.text}</span>`}`}</td>
       <td class="n ${un.cls}"${openLc&&!uz?` title="${esc(NO_PRICE_WHY)}"`:''}>${
         !openLc?'':uz?un.text:`— <span class="dim2">${NO_PRICE}</span>`}</td>
     </tr>${open?`<tr class="ldrawer"><td colspan="${cols}">${tradeCard(lc)}</td></tr>`:''}`;
@@ -187,7 +190,8 @@ function tradeCard(lc){
       <div class="gh"><span class="gl mono" title="${esc(ids.length?`order${ids.length>1?'s':''} ${
         ids.join(', ')}`:'no order id')}">${esc(shortDay(g.first_fill_at))} — ${esc(evl)}</span>
         ${g.realized_pnl?`<span class="gfig">${g.return_pct==null?'':`<span class="pill fig gret ${
-          gret.cls}" title="${esc(STEP_WHY)}">${gret.text}</span>`}${estMark(g.pnl_estimated)}<span
+          gret.cls}" title="${esc(STEP_WHY)}">${estMark(g.pnl_estimated)}${gret.text}</span>`}${
+          estMark(g.pnl_estimated)}<span
           class="fig ${gpnl.cls}">${gpnl.text}</span></span>`:''}</div>
       ${glegs.map(l=>legRow(l)).join('')}
     </div>`;}).join('')}
@@ -290,8 +294,8 @@ function draftFrom(a){
    another row, or fold the card into another. A draft whose row no card shows, or
    whose card shows another row now, is a stray, listed with its text and saved
    nowhere: Save would write it over another write-up. A stray holding no value, one
-   that only emptied fields, is dropped: the list has no text of its to show. A draft whose card
-   has a write out stays: if it is typed over the row that write was sent over, it
+   that only emptied fields, is dropped: the list could show nothing of it. A draft
+   whose card has a write out stays: if it is typed over the row that write was sent over, it
    is typed over the row the write makes (`wrote`), and a reload landing first
    shows that row. */
 function placeDrafts(){
@@ -303,7 +307,7 @@ function placeDrafts(){
     const to=from.key&&Object.keys(J().entries).find(b=>sameRow(showing(b),from.key));
     if(to&&!(to in T.jdraft)){
       T.jdraft[to]=draft; T.jfrom[to]=from;
-      if(T.topen.has(a)) T.topen.add(to);
+      T.topen.add(to);
       if(T.jrnl===a) T.jrnl=to;
     }else if(J().fields.some(jf=>draft[jf.name])) T.jstray.push({...from,anchor:a,draft});
   }
@@ -341,7 +345,7 @@ function strayDrafts(){
       <div class="sub">${plural(rows.length,'draft')}, kept as typed. To keep a draft, copy
         its text into a card's write-up and save it there.</div></div></div>
     ${rows.map(([from,draft,back,drop])=>`<div class="note"><b>${esc(from.underlying||'?')}</b>
-      <span class="dim2 mono">${esc(from.label||'')} · opened ${esc(openedDay(from.opened_at))}</span>
+      <span class="dim2 mono">${esc(from.label)} · opened ${esc(openedDay(from.opened_at))}</span>
       ${J().fields.filter(jf=>draft[jf.name]).map(jf=>
         `<div><span class="dim">${esc(jf.label)}:</span> ${esc(draft[jf.name])}</div>`
       ).join('')}${back}

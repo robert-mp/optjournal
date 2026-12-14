@@ -59,11 +59,11 @@ from typing import Any, Literal, TypedDict
 
 from optjournal import ibkr
 from optjournal.bars import (
+    MoneyReach,
     close_series,
     opens,
     option_series,
     series_key,
-    session_closes,
     underlying_conids,
 )
 from optjournal.blackscholes import bs_delta, bs_price, implied_vol
@@ -83,14 +83,13 @@ from optjournal.marketdata import (
     BarSize,
     OptionParts,
     day_epoch,
-    money_reach,
     option_parts,
     window,
 )
 from optjournal.money import Money, MoneyData, payload_of
 from optjournal.stored import Fill, Snapshot, position_of
 from optjournal.strategies import Card, Event, Kind
-from optjournal.vol import TRADING_DAYS, realised_vol
+from optjournal.vol import TRADING_DAYS
 
 #: Every option whose daily closes are stored, by root and expiry, as
 #: `bars.option_series` reads them.
@@ -403,12 +402,12 @@ class MoneyVols:
     At each session's close it is solved from the contract nearest the money of
     every one stored on that expiry (`bars.option_series`): the ones the journal
     traded and the reference ones fetched beside them (`barplan`). One further
-    out than `marketdata.money_reach`, at the underlying's realised vol over
-    every close stored, as `barplan` measures it, is not at the money, and one
-    whose close solves no plausible vol is a print and not a price (`_plausible`).
-    A session with none has no observation, and the band holds the last one
-    forward for as long as it is fresh (`_fresh`). Of two as near, the one out of
-    the money is read, where the trading is.
+    out than the reach `barplan` names them by (`bars.MoneyReach`) is not at the
+    money, and one whose close solves no plausible vol is a print and not a price
+    (`_plausible`). A session with none, or whose underlying closed at 0.0, which
+    no strike is near, has no observation, and the band holds the last one forward
+    for as long as it is fresh (`_fresh`). Of two as near, the one out of the
+    money is read, where the trading is.
 
     Solved on the trading clock (`_trading_years`), the one the band spends it
     on, so at a close the two cancel and the band is what the option's price
@@ -439,8 +438,8 @@ class MoneyVols:
 
     def _solve(self, underlying_conid: str, listing: tuple[str, str]) -> list[tuple[int, float]]:
         expiry, contracts = expiry_epoch(listing[1]), self.series.get(listing)
-        realised = realised_vol(
-            [close for _day, close in session_closes(self.conn, underlying_conid)])
+        measure = MoneyReach.of(self.conn, underlying_conid)
+        realised = measure.realised
         if expiry is None or not contracts or realised is None:
             return []
         daily = dict(close_series(self.conn, underlying_conid, bar_size=VOL_GRID))
@@ -449,10 +448,8 @@ class MoneyVols:
         observed: list[tuple[int, float]] = []
         for stamp in sorted({stamp for by_stamp in closes.values() for stamp in by_stamp}):
             spot, at = daily.get(stamp), _closed_at(stamp, VOL_GRID)
-            if spot is None or at >= expiry:
+            if spot is None or (reach := measure.at(stamp, expiry, spot)) is None:
                 continue
-            reach = money_reach((expiry - at) / YEAR_S, realised)
-            assert reach is not None, "an underlying with a realised vol has a reach"
             nearest = sorted(
                 (abs(parts.strike / spot - 1), _in_the_money(parts, spot), conid)
                 for conid, parts in contracts.items() if stamp in closes[conid])
@@ -601,9 +598,11 @@ def expected_move_band(
 
     The vol is the one AT THE MONEY on that expiry (`MoneyVols`), spent on the
     trading clock it was solved on. Where the journal holds none by that bar it
-    is the average of the vols of the legs held, on the calendar clock those are
-    solved on (`_vol_series`): the strikes' own vols, which carry their skew, so
-    the payload says which a band read (`BandFrom`).
+    is the average of the vols of the legs held on that expiry, on the calendar
+    clock those are solved on (`_vol_series`): the strikes' own vols, which carry
+    their skew, so the payload says which a band read (`BandFrom`). A leg on a
+    later expiry plays no part in either, since its vol is what the market charges
+    to that later date.
 
     The edges are a standard deviation of the LOG of the price either side of
     it, ``spot * exp(-sd)`` and ``spot * exp(sd)``, because a price moves by
@@ -630,7 +629,8 @@ def expected_move_band(
         else:
             observed = [
                 vol
-                for vol in (_held_forward(vols.get(leg.conid, []), at) for leg, _ in basis)
+                for vol in (_held_forward(vols.get(leg.conid, []), at)
+                            for leg, expiry in basis if expiry == horizon)
                 if vol is not None
             ]
             if not observed:
@@ -775,7 +775,11 @@ def replay_model(
     The legs' vols are solved once here and handed to both, so where the band
     falls back on them it cannot disagree with the P&L series drawn inside it
     about what the market charged for a contract (see the module docstring).
+
+    A bar whose underlying closed at 0.0 is modelled at nothing: it is no price
+    the underlying traded at, so no option is priced against it.
     """
+    points = [(stamp, spot) for stamp, spot in points if spot > 0]
     if not points or bar_size is None:
         return [], [], None
     vols = _vol_series(conn, legs, points, underlying_conid, bar_size)

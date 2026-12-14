@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Any, Literal, TypedDict
@@ -210,6 +210,26 @@ def _closed_return(legs: Sequence[OrderLeg]) -> float | None:
     return None if abs(opened) < 0.005 else 100 * pnl / abs(opened)
 
 
+def _cash(leg: OrderLeg) -> tuple[Money | None, Money | None]:
+    """What a leg moved in cash: its proceeds, and its commission as money paid out."""
+    cost = leg.commission
+    return leg.proceeds, None if cost is None else Money(
+        base=-cost.base, native=None if cost.native is None else -cost.native,
+        currency=cost.currency)
+
+
+def _read(figures: Iterable[Money | None]) -> float:
+    """What `figures` add up to on the reading a return divides by: as charged
+    where one currency states every one, IBKR's base translation where they mix
+    (`Card.return_pct`). So the sign of a USD premium is the dollars', whatever
+    rates the days it was taken in converted it at."""
+    held = [figure for figure in figures if figure is not None]
+    currencies = {figure.currency for figure in held}
+    if len(currencies) == 1 and None not in currencies:
+        return sum(figure.native or 0.0 for figure in held)
+    return sum(figure.base for figure in held)
+
+
 def _event(orders: Sequence[Order]) -> Event:
     legs = [leg for order in orders for leg in order.legs]
     return Event(classify(legs), kind(legs), tuple(orders))
@@ -278,21 +298,27 @@ class Card:
         cash plus each roll's whole cash, the buyback with the new sale. So a
         roll adds only what it netted, and the credit that paid for its buyback
         is not counted as premium twice. Positive for a credit, negative for a
-        debit; before commission, which the P&L is net of.
+        debit; net of the commission those fills paid, as the P&L is, so a
+        position opened and closed once returns on its row what its close returns
+        (`_closed_return`).
 
         None when its opening fill is not on record (a position opened before the
-        archive began), or when the rolls netted it past zero against its opening:
-        then no credit, or no debit, is left to measure against. A fill that went
-        through zero needs no exception, since a card's legs carry only their own
-        half of it (`position_groups`).
+        archive began), or when the rolls netted it to nothing or past zero against
+        its opening, read as the return divides it (`_read`): then no credit, or no
+        debit, is left to measure against. A fill that went through zero needs no
+        exception, since a card's legs carry only their own half of it
+        (`position_groups`).
         """
         if self.opened_at is None:
             return None
-        cash = [leg.proceeds for event in self.events if event.kind != "close"
-                for leg in event.legs]
+        cash = [figure for event in self.events if event.kind != "close"
+                for leg in event.legs for figure in _cash(leg)]
         net = Money.charged(cash)
-        first = Money.charged(leg.proceeds for leg in self.opening.legs)
-        if not cash or net.base * first.base <= 0:
+        left = _read(cash)
+        # Under half a cent is nothing: cent amounts that net to zero rarely add
+        # to 0.0 as floats.
+        if not cash or abs(left) < 0.005 or left * _read(
+                figure for leg in self.opening.legs for figure in _cash(leg)) <= 0:
             return None
         return net
 
@@ -307,13 +333,16 @@ class Card:
         As charged when the P&L and the premium are both in the one currency, so
         a USD trade's return does not move with the EUR rate; IBKR's base
         translation otherwise. None where either is not stated (an open card the
-        newest statement holds no mark for), or the premium nets to nothing (a
-        zero-cost spread has no base to measure against).
+        newest statement holds no mark for, or one traded since that statement:
+        its mark still holds what a close since then took, which the realised P&L
+        counts too), or the premium nets to nothing (a zero-cost spread has no
+        base to measure against).
         """
         premium = self.premium
         if self.is_decided:
             pnl = self.realized_pnl
-        elif self.unrealized is None:
+        elif self.unrealized is None or self.marked_on is None or any(
+                leg.last_trade_date > self.marked_on for leg in self.legs):
             pnl = None
         else:
             pnl = Money.summed([self.realized_pnl or Money.restated(0.0), self.unrealized])

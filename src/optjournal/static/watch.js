@@ -86,8 +86,8 @@ export function bxDirection(delta) {
   return delta > 0 ? "up" : delta < 0 ? "down" : "flat";
 }
 
-/** Whether a row's earnings date, the one you recorded or else the one Nasdaq lists,
- * is `within` days from now.
+/** Whether a row's earnings date, the one you recorded or else the one a feed lists
+ * (Nasdaq's, else tastytrade's), is `within` days from now.
  *
  * `days` is the payload's `earnings_in_days`, which is signed and derived from the ET
  * trading day when the payload was built. Three answers, and only the first excludes a row
@@ -281,11 +281,13 @@ export function bxStrong(values) {
  * always the rightmost. `min` floors a tiny reading at a visible dash.
  *
  * `d` is the bar as an SVG path, so the rounding is drawn rather than approximated
- * by a fully rounded rect.
+ * by a fully rounded rect. `value` is the reading the bar draws, for the caller to
+ * hue as it prints the figure: a reading that prints as zero has no sign to wear,
+ * though its bar stands on one side.
  *
  * @param {Array<number|null>} values oldest first
  * @param {{w: number, h: number, gap: number, cap: number, min: number, r: number}} box
- * @returns {Array<{pos: boolean, strong: boolean, d: string}>}
+ * @returns {Array<{value: number, strong: boolean, d: string}>}
  */
 export function histBars(values, box) {
   const n = values.length;
@@ -309,7 +311,7 @@ export function histBars(values, box) {
       + `H${(x + width - r).toFixed(2)}`
       + `Q${(x + width).toFixed(2)} ${edge.toFixed(2)} ${(x + width).toFixed(2)} `
       + `${(edge + inward).toFixed(2)}V${mid}Z`;
-    out.push({pos, strong: i === newest && strong, d});
+    out.push({value, strong: i === newest && strong, d});
   });
   return out;
 }

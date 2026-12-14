@@ -98,3 +98,21 @@ test("a watch added while the quotes ask is out is asked for at the first tick a
   await advance(5000);
   assert.equal(asked(), before + 1, "the new watch waits a whole interval for its quote");
 });
+
+test("ranks waiting on tastytrade credentials lead to Settings at the field to paste into, and back there once it is open", async () => {
+  const setup = "no tastytrade credentials are stored: add the client secret and the "
+    + "refresh token in Settings";
+  quotes = { ...UNQUOTED, ranks_setup: setup };
+  quoted(quotes);
+  await advance(0);
+  const way = () => $("button[data-settings]");
+  assert.deepEqual([text("button[data-settings]"), way().getAttribute("title")],
+    ["IV rank: connect tastytrade", setup]);
+  await press("button[data-settings]");
+  assert.ok($("#ttsecret"), "Settings is not open");
+  assert.equal(document.activeElement, $("#ttsecret"));
+  $("#wquote").focus();
+  await press("button[data-settings]");
+  assert.equal(document.activeElement, $("#ttsecret"), "a press with Settings open does nothing");
+  await press("#cog");
+});

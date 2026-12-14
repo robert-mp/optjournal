@@ -1233,8 +1233,6 @@ def test_a_typed_field_is_written_when_present_and_left_alone_when_absent(tmp_pa
     Over a scratch journal, because this rule needs no statement.
     """
     db = tmp_path / "j.db"
-    with open_journal(db):
-        pass  # migrate a journal into existence; the endpoint needs no rows
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         _, added = _post(base, "/api/watchlist", {
             "action": "add", "symbol": "amd", "note": "a note", "earnings_on": "2026-08-27"})
@@ -1273,8 +1271,6 @@ def test_a_refused_date_writes_nothing_at_all(tmp_path):
     the other half, and no way to tell which half landed.
     """
     db = tmp_path / "j.db"
-    with open_journal(db):
-        pass
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         _post(base, "/api/watchlist", {"action": "add", "symbol": "AMD", "note": "keep me"})
         status, payload = _post(base, "/api/watchlist", {
@@ -1312,8 +1308,6 @@ def test_an_alert_level_is_refused_unless_it_is_ascii(tmp_path, typed):
 def test_an_alert_level_is_stored_as_a_number(tmp_path):
     """What is stored is the parsed level, never the typed text."""
     db = tmp_path / "j.db"
-    with open_journal(db):
-        pass
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         status, _ = _post(base, "/api/watchlist", {"action": "add", "symbol": "AMD",
                                                    "alert_above": "1e3", "alert_below": "650.5"})
@@ -1335,8 +1329,6 @@ def test_an_inverted_alert_pair_is_refused(tmp_path, first, second):
     holds, because the page saves one row's two boxes together but a request
     may carry only one."""
     db = tmp_path / "j.db"
-    with open_journal(db):
-        pass
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         if first:
             assert _post(base, "/api/watchlist",
@@ -3529,8 +3521,6 @@ def test_no_malformed_request_ends_with_an_empty_reply(tmp_path):
     its handler has `BaseHTTPRequestHandler` close the connection with no reply at
     all."""
     db = tmp_path / "j.db"
-    with open_journal(db):
-        pass
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path) as base:
         # 60,000 `[` fits the journal endpoint's larger cap, and json.loads
         # raises RecursionError on it, which is not a ValueError.
@@ -6719,7 +6709,7 @@ def test_adding_a_symbol_fetches_its_earnings_date(populated):
 
     def fake(symbol, **_):
         asked.append(symbol)
-        return earnings.Earnings(day="2026-10-28", confirmed=False, timing=None)
+        return earnings.Earnings(day="2099-10-28", confirmed=False, timing=None)
 
     feeds = replace(Feeds.offline(), bars=lambda *_a, **_k: [], earnings=fake)
     with web.serve_ephemeral(db_path=populated, archive_dir=RAW_DIR, feeds=feeds) as base:
@@ -6727,7 +6717,7 @@ def test_adding_a_symbol_fetches_its_earnings_date(populated):
         _, state = _get(base, "/api/state")
     assert asked == ["ZZZQ"]
     row = next(w for w in state["watchlist"] if w["symbol"] == "ZZZQ")
-    assert (row["earnings_date"], row["earnings_source"]) == ("2026-10-28", "estimated")
+    assert (row["earnings_date"], row["earnings_source"]) == ("2099-10-28", "estimated")
 
 
 def test_a_refresh_asks_for_an_earnings_date_once_a_day(populated):
@@ -6827,6 +6817,70 @@ def test_the_quotes_are_asked_together_and_a_failure_stays_its_symbols(tmp_path)
     assert reply["failed"] == ["BBB"]
 
 
+def _strict(body: bytes) -> Any:
+    """`body` as a browser's `JSON.parse` reads it: Python's `json` also takes
+    NaN and Infinity, which are no JSON."""
+    def refuse(token: str) -> Any:
+        raise ValueError(f"{token} is not JSON")
+
+    return json.loads(body, parse_constant=refuse)
+
+
+def test_a_figure_a_feed_sends_as_nan_or_infinity_is_no_figure(tmp_path):
+    """Python's `json` reads `NaN` and `Infinity` as floats. Taken as a price, one
+    symbol's would go into the quotes reply as a token the page cannot parse, and
+    every symbol's quote would be lost with it."""
+    import urllib.request
+
+    from optjournal.marketdata import parse_quote
+
+    def quote(symbol, **_):
+        price = {"AAA": "NaN", "BBB": "Infinity"}.get(symbol, "10.5")
+        meta = {"regularMarketPrice": "@price", "regularMarketTime": 1786114925,
+                "chartPreviousClose": "@close"}
+        sent = json.dumps({"chart": {"error": None, "result": [{"meta": meta}]}})
+        return parse_quote(json.loads(sent.replace('"@price"', price).replace(
+            '"@close"', "-Infinity")), symbol=symbol)
+
+    db = _watching(tmp_path, "AAA", "BBB", "CCC")
+    feeds = replace(Feeds.offline(), quote=quote, ranks=lambda symbols: {})
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path, feeds=feeds) as base, \
+            urllib.request.urlopen(f"{base}/api/quotes", timeout=10) as response:
+        reply = _strict(response.read())
+    assert {name: (q["price"], q["previous_close"]) for name, q in reply["quotes"].items()
+            } == {"AAA": (None, None), "BBB": (None, None), "CCC": (10.5, None)}
+
+
+def test_a_close_a_feed_sends_as_infinity_is_not_stored_as_one(tmp_path):
+    """A bar whose close is `Infinity` was stored as one, and the realised vol
+    read over it failed every state read until the bar was replaced."""
+    import urllib.request
+
+    from optjournal.marketdata import parse_chart
+
+    sessions = [datetime.now(UTC) - timedelta(days=back) for back in range(40, 0, -1)]
+    stamps = [int(day.replace(hour=14, minute=30).timestamp())
+              for day in sessions if day.weekday() < 5]
+    closes: list[float | str] = [100.0 + n for n in range(len(stamps))]
+    closes[-3] = "@infinity"
+    quote = {"open": closes, "close": closes}
+    chart = json.dumps({"chart": {"error": None, "result": [
+        {"timestamp": stamps, "indicators": {"quote": [quote]}}]}}).replace(
+        '"@infinity"', "Infinity")
+
+    def bars(symbol, *, bar_size, start, end):
+        return parse_chart(json.loads(chart), symbol=symbol, bar_size=bar_size)
+
+    db = tmp_path / "j.db"
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path,
+                             feeds=replace(Feeds.offline(), bars=bars)) as base:
+        _, added = _post(base, "/api/watchlist", {"action": "add", "symbol": "AAA"})
+        assert (added["ok"], added["fetch_error"]) == (True, None), added
+        with urllib.request.urlopen(f"{base}/api/state", timeout=10) as response:
+            state = _strict(response.read())
+    (row,) = state["watchlist"]
+    assert row["realised_vol"] is not None, "premise: the vol is read over the closes"
+
 def _rank(rank: float = 50.0):
     from optjournal.tasty import IvRank
 
@@ -6888,11 +6942,13 @@ def test_a_failed_refresh_keeps_the_ranks_already_in_hand(tmp_path):
     assert reply["ranks_failed"] == ["NEW"]
 
 
-@pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused"])
+@pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused",
+                                     "CredentialsUnreadable"])
 def test_ranks_that_wait_on_credentials_say_so_and_are_not_failures(tmp_path, problem):
-    """With no tastytrade credentials saved, or a pair tastytrade refuses, no
-    retry brings a rank back. The reply carries the sentence that says what to do
-    in Settings, and lists nothing as failed, which the page words as "press
+    """With no tastytrade credentials saved, a pair tastytrade refuses, or a
+    keyring that cannot be read, no retry brings a rank back until the reader
+    acts, and nothing was asked of tastytrade. The reply carries the sentence that
+    says what to do, and lists nothing as failed, which the page words as "press
     Refresh to try again"."""
     from optjournal import tasty
 
@@ -6949,7 +7005,7 @@ def test_the_earnings_refresh_holds_no_write_lock_while_it_asks_nasdaq(tmp_path)
                 probe.close()
         if symbol == "BBB":
             raise FetchError("BBB earnings: URLError")
-        return earnings.Earnings(day="2026-10-28", confirmed=True, timing=None)
+        return earnings.Earnings(day="2099-10-28", confirmed=True, timing=None)
 
     stored = watchlist.refresh_earnings(db, ["AAA", "BBB", "CCC"],
                                         replace(Feeds.offline(), earnings=fetch))
@@ -6958,8 +7014,8 @@ def test_the_earnings_refresh_holds_no_write_lock_while_it_asks_nasdaq(tmp_path)
                 for r in conn.execute("SELECT * FROM watchlist")}
     assert blocked == [], f"a fetch ran while the journal was write-locked: {blocked}"
     assert stored == 2
-    assert rows == {"AAA": ("2026-10-28", True), "BBB": (None, False),
-                    "CCC": ("2026-10-28", True)}
+    assert rows == {"AAA": ("2099-10-28", True), "BBB": (None, False),
+                    "CCC": ("2099-10-28", True)}
 
 
 def _earnings_rows(db: Path) -> dict[str, tuple]:
@@ -7024,8 +7080,38 @@ def test_tastytrade_fills_in_the_earnings_dates_nasdaq_does_not_have(tmp_path, c
     }
 
 
+def test_a_date_already_past_is_no_answer_from_either_feed(tmp_path, clock):
+    """Nasdaq can name the report a company has just made. Stored, it would read
+    "past" on every refresh and keep the symbol from tastytrade, which may list
+    the next one."""
+    from optjournal import earnings, tasty
+
+    clock["t"] = datetime(2026, 12, 10, 15, 0, tzinfo=UTC)
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in ("GONE", "LATE"):
+            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, 'x')",
+                         (symbol,))
+        conn.commit()
+    asked: list[list[str]] = []
+
+    def nasdaq(symbol):
+        return earnings.Earnings(day="2026-12-08", confirmed=True, timing="after close")
+
+    def theirs(symbols):
+        asked.append(sorted(symbols))
+        return {"LATE": tasty.EarningsReport(day="2027-03-04", timing=None)}
+
+    watchlist.refresh_earnings(
+        db, ["GONE", "LATE"], replace(Feeds.offline(), earnings=nasdaq, reports=theirs))
+    assert asked == [["GONE", "LATE"]]
+    assert _earnings_rows(db) == {
+        "GONE": (None, None, None, None, True),
+        "LATE": ("2027-03-04", 0, None, "tastytrade", True)}
+
+
 @pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused",
-                                     "FetchError"])
+                                     "CredentialsUnreadable", "FetchError"])
 def test_without_tastytrade_every_earnings_date_is_nasdaqs_as_before(tmp_path, problem):
     """A reader with no tastytrade account, or tastytrade having a bad minute,
     gets exactly what Nasdaq alone gave: its date where it has one, none where
@@ -7075,7 +7161,7 @@ def test_the_earnings_refresh_asks_nasdaq_for_its_symbols_side_by_side(tmp_path)
             alone.append(symbol)
         if symbol in ("S2", "S5"):
             raise FetchError(f"{symbol} earnings: URLError")
-        return earnings.Earnings(day="2026-10-28", confirmed=True, timing=None)
+        return earnings.Earnings(day="2099-10-28", confirmed=True, timing=None)
 
     stored = watchlist.refresh_earnings(db, symbols, replace(Feeds.offline(), earnings=fetch))
     with open_journal(db) as conn:
@@ -7083,7 +7169,7 @@ def test_the_earnings_refresh_asks_nasdaq_for_its_symbols_side_by_side(tmp_path)
                 for r in conn.execute("SELECT * FROM watchlist")}
     assert alone == [], "the symbols were asked one after another"
     assert stored == len(symbols) - 2
-    assert rows == {s: ("2026-01-15", False) if s in ("S2", "S5") else ("2026-10-28", True)
+    assert rows == {s: ("2026-01-15", False) if s in ("S2", "S5") else ("2099-10-28", True)
                     for s in symbols}
 
 
@@ -8282,7 +8368,7 @@ def tasty_ring(monkeypatch):
     and the feeds a server is handed to ask it."""
     import keyring
 
-    from optjournal import tasty
+    from optjournal import keychain, tasty
 
     held: dict[tuple[str, str], str] = {}
     asked: list[tuple[str, str]] = []
@@ -8295,7 +8381,7 @@ def tasty_ring(monkeypatch):
         (service, account)))
     monkeypatch.setattr(keyring, "set_password", lambda service, account, value: (
         held.__setitem__((service, account), value)))
-    monkeypatch.setattr(tasty, "keyring_account", lambda: "me")
+    monkeypatch.setattr(keychain, "keyring_account", lambda: "me")
     tasty.forget_session()
     return held, asked, replace(Feeds.offline(), tasty_exchange=accept)
 
@@ -8372,6 +8458,20 @@ def test_a_tastytrade_save_missing_a_value_names_it_and_asks_nobody(
     assert (held, asked) == ({}, []), "an unusable pair was checked or stored"
 
 
+@pytest.mark.parametrize("entry", ["not json", '{"client_secret": "x"}'])
+def test_an_entry_this_journal_did_not_write_is_stored_but_unusable(
+        tmp_path, tasty_ring, entry):
+    """As for a Flex token that cannot be one: there is something stored to
+    replace, so "missing" would be false, and the server's sentence says what to
+    do."""
+    held, _asked, _feeds = tasty_ring
+    held[("tastytrade-oauth", "me")] = entry
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        status, reply = _get(base, "/api/settings/tastytrade")
+    assert (status, reply["present"], reply.get("usable")) == (200, True, False), reply
+    assert "save the client secret and the refresh token again" in reply["message"]
+
+
 def test_an_unreadable_keyring_is_not_reported_as_no_tastytrade_credentials(
         tmp_path, tasty_ring, monkeypatch):
     """Telling a reader whose pair is stored that it is missing sends them to
@@ -8388,21 +8488,34 @@ def test_an_unreadable_keyring_is_not_reported_as_no_tastytrade_credentials(
     assert "present" not in reply
 
 
-def test_a_keyring_that_refuses_the_tastytrade_write_says_nothing_was_stored(
-        tmp_path, tasty_ring, monkeypatch):
+@pytest.mark.parametrize("path", ["/api/settings/token", "/api/settings/tastytrade"])
+def test_a_failed_write_and_a_failed_read_name_no_secret(
+        tmp_path, tasty_ring, monkeypatch, caplog, path):
+    """Neither credential's reply nor its log quotes what was pasted or what is
+    stored: not when a backend refusing the write echoes the value it was handed,
+    nor when what the keyring holds cannot be used."""
     import keyring
 
-    def echo(service, account, value):
-        raise RuntimeError(f"cannot store {value}")
+    held, _asked, feeds = tasty_ring
+    token = "123456789012345"
+    sent = {"token": token} if path.endswith("/token") else _TT_PAIR
+    held[("ibkr-flex-token", "me")] = f"{token} 678"
+    held[("tastytrade-oauth", "me")] = json.dumps(
+        {"client_secret": _TT_SECRET, "refresh": _TT_REFRESH})
 
-    _held, _asked, feeds = tasty_ring
+    def echo(service, account, value):
+        raise RuntimeError(f"cannot store {value!r}")
+
     monkeypatch.setattr(keyring, "set_password", echo)
-    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path,
-                             feeds=feeds) as base:
-        status, reply = _post(base, "/api/settings/tastytrade", _TT_PAIR)
-    assert (status, reply["kind"]) == (503, "keyring")
-    assert "Nothing was stored" in reply["message"]
-    assert _TT_SECRET not in reply["message"] and _TT_REFRESH not in reply["message"]
+    with caplog.at_level("DEBUG"), web.serve_ephemeral(
+            db_path=tmp_path / "j.db", archive_dir=tmp_path, feeds=feeds) as base:
+        wrote_status, wrote = _post(base, path, sent)
+        read_status, read = _get(base, path)
+    assert (wrote_status, wrote["kind"]) == (503, "keyring"), wrote
+    assert "refused the write" in wrote["message"], wrote
+    assert (read_status, read["ok"]) == (200, True), read
+    said = json.dumps([wrote, read]) + caplog.text
+    assert [secret for secret in sent.values() if secret in said] == [], said
 
 
 def test_saving_tastytrade_credentials_asks_for_the_ranks_again(tmp_path, tasty_ring):
@@ -8422,4 +8535,98 @@ def test_saving_tastytrade_credentials_asks_for_the_ranks_again(tmp_path, tasty_
         _post(base, "/api/settings/tastytrade", _TT_PAIR)
         _, second = _get(base, "/api/quotes")
     assert (first["unranked"], sorted(second["ranks"])) == (["AMD"], ["AMD"])
+
+
+def test_saving_tastytrade_credentials_asks_again_for_the_dates_nasdaq_had_none_for(
+        tmp_path, tasty_ring):
+    """Before the save, a symbol Nasdaq had no date for was checked with
+    tastytrade not connected, and would have waited a day for the date tastytrade
+    lists. A symbol with a date is not asked again."""
+    from optjournal import earnings, tasty
+
+    _held, _asked, feeds = tasty_ring
+    connected = [False]
+    nasdaq_asked: list[str] = []
+    theirs_asked: list[list[str]] = []
+
+    def nasdaq(symbol):
+        nasdaq_asked.append(symbol)
+        return None if symbol == "AMD" else earnings.Earnings(
+            day="2099-01-15", confirmed=True, timing=None)
+
+    def theirs(symbols):
+        theirs_asked.append(sorted(symbols))
+        if not connected[0]:
+            raise tasty.CredentialsMissing("no pair saved")
+        return {"AMD": tasty.EarningsReport(day="2099-02-03", timing=None)}
+
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        for symbol in ("AMD", "NKE"):
+            conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES (?, 'x')",
+                         (symbol,))
+        conn.commit()
+    feeds = replace(feeds, earnings=nasdaq, reports=theirs, ranks=lambda symbols: {})
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path, feeds=feeds) as base:
+        _get(base, "/api/quotes")
+        connected[0] = True
+        _post(base, "/api/settings/tastytrade", _TT_PAIR)
+        _get(base, "/api/quotes")
+    assert (sorted(nasdaq_asked), theirs_asked) == (["AMD", "AMD", "NKE"], [["AMD"], ["AMD"]])
+    assert _earnings_rows(db)["AMD"] == ("2099-02-03", 0, None, "tastytrade", True)
+
+
+@pytest.mark.parametrize("old_pair", ["refused", "still-works"])
+def test_a_refresh_exchanging_the_old_pair_does_not_undo_a_save(
+        tmp_path, tasty_ring, monkeypatch, old_pair):
+    """A save forgets what was learnt from the pair it replaces. A refresh whose
+    token exchange with that pair is still out when the save lands answers with
+    it, and must not store its refusal, or its access token, over the save: the
+    next refresh asks with the new pair."""
+    from optjournal import tasty
+
+    held, _asked, feeds = tasty_ring
+    held[("tastytrade-oauth", "me")] = json.dumps(
+        {"client_secret": "old-secret", "refresh_token": "old-refresh"})
+    exchanging, answer = threading.Event(), threading.Event()
+    exchanged: list[str] = []
+    bearers: list[str] = []
+
+    def post_json(url, payload, *, what, headers):
+        exchanged.append(payload["refresh_token"])
+        if payload["refresh_token"] == "old-refresh":
+            exchanging.set()
+            answer.wait(10)
+            if old_pair == "refused":
+                raise FetchError(f"{what}: HTTP 401", status=401)
+            return {"access_token": "old-access", "expires_in": 900}
+        return {"access_token": "new-access", "expires_in": 900}
+
+    def get_json(url, *, what, headers):
+        bearers.append(headers["Authorization"])
+        return {"data": {"items": [{"symbol": "SPY",
+                                    "implied-volatility-index-rank": "0.42"}]}}
+
+    monkeypatch.setattr(tasty, "post_json", post_json)
+    monkeypatch.setattr(tasty, "get_json", get_json)
+    db = _watching(tmp_path, "SPY")
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path,
+                             feeds=replace(feeds, ranks=tasty.fetch_ranks)) as base:
+        refresh = threading.Thread(target=lambda: _get(base, "/api/quotes"))
+        refresh.start()
+        assert exchanging.wait(10), "premise: the refresh is exchanging the old pair"
+        _, saved = _post(base, "/api/settings/tastytrade", {
+            "client_secret": "new-secret", "refresh_token": "new-refresh"})
+        answer.set()
+        refresh.join(10)
+        with open_journal(db) as conn:
+            # A symbol no refresh has asked about, so the next one asks.
+            conn.execute("INSERT INTO watchlist (symbol, added_at, earnings_checked_at)"
+                         " VALUES ('QQQ', 'x', ?)", (datetime.now(UTC).isoformat(),))
+            conn.commit()
+        _, after = _get(base, "/api/quotes")
+    assert saved["ok"], saved
+    assert (after["ranks_setup"], sorted(after["ranks"])) == (None, ["SPY"])
+    assert exchanged == ["old-refresh", "new-refresh"]
+    assert bearers[-1] == "Bearer new-access"
 

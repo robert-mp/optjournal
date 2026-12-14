@@ -869,7 +869,7 @@ def test_the_band_measures_to_the_legs_held_at_each_bar(conn):
     had just closed. On the real QCOM position, a short 10/16 call rolled into an
     11/20 put, that band would be 43% too narrow and vanish on 10/16 while the put
     is still open. On a bar holding nothing (the context before entry) every leg
-    still alive is the basis.
+    still alive is the basis, read on the nearest expiry among them.
     """
     spot = 100.0
     days = ["2026-01-02", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08",
@@ -905,9 +905,10 @@ def test_the_band_measures_to_the_legs_held_at_each_bar(conn):
     def want(day, vol, horizon):
         return vol * ((horizon - close(day)) / _YEAR) ** 0.5
 
-    # Before entry nothing is held, so both legs are the basis.
+    # Before entry nothing is held, so both legs are the basis, measured to the
+    # call's expiry at the call's vol: the put's is the market's for a later date.
     assert deviation[close("2026-01-02")] == pytest.approx(
-        want("2026-01-02", 0.40, near), abs=1e-6)
+        want("2026-01-02", 0.30, near), abs=1e-6)
     for day in ("2026-01-05", "2026-01-06"):
         assert deviation[close(day)] == pytest.approx(
             want(day, 0.30, near), abs=1e-6), f"{day}: the call alone was held"
@@ -1698,6 +1699,24 @@ def test_the_nearest_contract_to_the_money_is_the_one_read_and_of_two_as_near_th
         assert deviation == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6)
 
 
+def test_a_band_on_two_expiries_reads_the_vol_at_the_money_of_the_nearest(conn):
+    """A calendar holds puts on two expiries, and the plan fetches a contract at
+    the money on each. The band measures to the nearer, so it reads that expiry's
+    vol at the money and not the June one's, which states the move to June."""
+    far = "2026-06-19"
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK)
+    _listed(conn, "ref:AAA260619P00100000", 100.0, "P", 0.50, _WEEK, expiry=far)
+
+    band, _marks, band_from = _week(conn, [_far_put(), replace(_far_put(expiry=far),
+                                                               conid="FAR2")])
+    assert band_from == "money"
+    assert len(band) == len(_WEEK)
+    for at, deviation in _deviation(band).items():
+        assert deviation == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6)
+
+
 def test_a_vol_at_the_money_is_held_forward_four_days_and_no_longer(conn):
     """A contract the journal traded sits near the money for a day and far from it
     after, and what it said that day is not the vol a week later. Held from
@@ -1798,6 +1817,31 @@ def test_the_bands_edges_are_a_deviation_of_the_log_of_the_price_either_side(con
     assert low > 0 and low * high == pytest.approx(100.0 ** 2, rel=1e-4)
 
 
+def _calendar() -> list[ReplayLeg]:
+    """A put sold on the March expiry and one bought on the June one, at the 90."""
+    return [ReplayLeg(conid=conid, strike=90.0, right="P", expiry=expiry, opened=None,
+                      closed=None, sold=sold, basis=None,
+                      symbol=option_symbol("AAA", expiry, "P", 90.0))
+            for conid, expiry, sold in (("NEAR", _EXPIRY, True), ("FAR", "2026-06-19", False))]
+
+
+def test_with_no_vol_at_the_money_the_band_reads_the_strikes_on_its_expiry(conn):
+    """A calendar measures to its near expiry, the one that dominates the risk. With
+    no vol at the money stored, the band reads the near put's own vol, as it would
+    read that expiry's at the money: the far put's is what the market charges to
+    June, and averaged in, it widened the band by half."""
+    _daily(conn, _WEEK, 100.0)
+    for conid, expiry, vol in (("NEAR", _EXPIRES, 0.30),
+                               ("FAR", epoch_et("2026-06-19 16:00:00"), 0.60)):
+        _closes(conn, conid, 90.0, "P", expiry, vol, dict.fromkeys(_WEEK, 100.0))
+
+    band, _marks, band_from = _week(conn, _calendar())
+    assert band_from == "strikes"
+    assert len(band) == len(_WEEK)
+    for at, deviation in _deviation(band).items():
+        assert deviation == pytest.approx(0.30 * ((_EXPIRES - at) / _YEAR) ** 0.5, abs=1e-6)
+
+
 def test_a_replay_says_where_its_band_read_its_vol(conn):
     """Through `replays`, as the page gets it: a card's legs carry the OCC symbol
     their fills were reported under, which is what finds the contract at the money
@@ -1814,3 +1858,48 @@ def test_a_replay_says_where_its_band_read_its_vol(conn):
     replay = _replay(conn, [leg])
     assert replay["band_from"] == "money"
     assert replay["marks"], "the control: the leg is still priced at its own vol"
+
+
+def _drawn_state(conn, tmp_path) -> dict:
+    """The far put sold on 6 January, as a statement stores it under its OCC
+    symbol on AAA, and the state payload `/api/state` sends for the journal."""
+    from conftest import journal_path
+    from test_strategies import _fill
+
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    symbol = option_symbol("AAA", _EXPIRY, "P", 80.0)
+    _fill(conn, "t1", "1", "2026-01-06 10:15:00", conid="FAR", strike=80.0, expiry=_EXPIRY,
+          underlying="AAA", proceeds=150.0)
+    conn.execute("UPDATE trades SET symbol = ? WHERE trade_id = 't1'", (symbol,))
+    conn.execute("INSERT INTO securities (conid, symbol, underlying_conid, underlying_symbol,"
+                 " raw, updated_at) VALUES ('FAR', ?, 'U1', 'AAA', '{}', 'now')", (symbol,))
+    conn.commit()
+    return build_state(ServeConfig(Home(journal_path(conn), tmp_path / "raw"), query_id=None))
+
+
+@pytest.mark.parametrize("close", [0.0, math.inf], ids=["zero", "infinite"])
+def test_an_underlying_close_that_is_no_price_is_read_as_no_close(conn, tmp_path, clock, close):
+    """A close of 0.0, or of a figure no number states, is no price the underlying
+    traded at, and no strike is near it: nothing is measured or priced at its
+    session, and the band holds the vol at the money of the session before
+    forward."""
+    import json
+
+    clock["t"] = datetime(2026, 1, 12, 12, tzinfo=UTC)
+    _restless(conn)
+    _far_closes(conn, 0.60)
+    _listed(conn, "ref:AAA260320P00100000", 100.0, "P", 0.30, _WEEK)
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size="1d", source="yahoo",
+                bars=[_bar(epoch_et("2026-01-07 09:30:00"), close)])
+
+    state = _drawn_state(conn, tmp_path)
+    json.dumps(state, allow_nan=False)
+    [replay] = state["replays"].values()
+    assert replay["band_from"] == "money"
+    deviation = _deviation(replay["band"])
+    assert epoch_et("2026-01-07 16:00:00") not in deviation
+    assert epoch_et("2026-01-07 16:00:00") not in [row[0] for row in replay["marks"]]
+    at = epoch_et("2026-01-08 16:00:00")
+    assert deviation[at] == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6)

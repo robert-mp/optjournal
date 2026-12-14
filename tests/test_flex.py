@@ -432,13 +432,18 @@ def _serve(monkeypatch, body: bytes) -> None:
 
 
 #: What IBKR's web tier answers while the Flex service is down, well-formed or
-#: not, and a statement cut short.
+#: not, a statement cut short, and pages declaring an encoding the parser cannot
+#: read: one it does not support (a multi-byte one) and one it has no codec for.
 _NOT_FLEX = {
     "html": b"<html><body>Scheduled maintenance</body></html>\n",
     "malformed": (b"<!DOCTYPE html><html><head><meta charset=utf-8><title>Maintenance"
                   b"</title></head><body>Scheduled maintenance</body></html>"),
     "empty": b"",
     "truncated": b'<FlexQueryResponse queryName="q" type="AF"><FlexStatements count="1">',
+    "multi-byte": (b'<?xml version="1.0" encoding="Shift_JIS"?>'
+                   b"<html><body>Scheduled maintenance</body></html>"),
+    "no codec": (b'<?xml version="1.0" encoding="x-portal"?>'
+                 b"<html><body>Sign in to continue</body></html>"),
 }
 
 
@@ -549,16 +554,21 @@ def test_a_busy_server_is_a_retry_later_not_a_rejected_token(
     assert "Client Portal" not in str(caught.value)
 
 
-@pytest.mark.parametrize(("status", "unreachable"), [(503, True), (404, False)])
-def test_only_an_http_error_on_ibkrs_side_is_unreachable(ibkr, tmp_path, status,
-                                                         unreachable):
-    """`FlexUnreachable` is what lets the scheduler retry `sync` the same day, so it
-    names only what a retry can fix: IBKR's own 5xx. A 4xx is this request being
-    wrong, and a retry would only repeat it."""
+@pytest.mark.parametrize(("status", "cause"), [
+    (503, Cause.TRANSIENT), (429, Cause.TRANSIENT), (404, Cause.REFUSED),
+])
+def test_only_an_http_error_that_clears_by_itself_is_transient(ibkr, tmp_path, status,
+                                                               cause):
+    """A transient stop is what lets the scheduler retry `sync` the same day, so it
+    names only what a retry can fix: IBKR's own 5xx, and a 429, IBKR asking to be
+    asked later. Any other 4xx is this request being wrong, and a retry would only
+    repeat it."""
+    from optjournal.jobs import cause_of
+
     ibkr.answer = lambda stage, _query: (status, b"")
     with pytest.raises(flex.FlexError, match=f"HTTP {status}") as caught:
         flex.fetch("7000001", archive_dir=tmp_path, force=True)
-    assert isinstance(caught.value, flex.FlexUnreachable) is unreachable
+    assert cause_of(caught.value) is cause
 
 
 def test_no_network_is_unreachable(tmp_path, monkeypatch):

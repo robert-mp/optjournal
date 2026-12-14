@@ -40,9 +40,9 @@ from optjournal.archive import store
 from optjournal.config import FETCH_LOCK, FETCH_STATE, Refused, current_version
 from optjournal.keychain import KEYRING_TIMEOUT_S, TokenRejected, read_token
 from optjournal.locks import DEFAULT_TIMEOUT_S, LockTimeout, locked, write_atomic
-from optjournal.net import FetchError, get
+from optjournal.net import FetchError, RateLimited, get
 from optjournal.outcome import Cause
-from optjournal.statement import FlexError, read_reply
+from optjournal.statement import NOT_XML, FlexError, read_reply
 
 log = logging.getLogger(__name__)
 
@@ -200,8 +200,9 @@ class FlexBusy(FlexError):
 
     IBKR documents these codes with "Please try again shortly": a server under
     heavy load (1009), P&L data not ready (1008 and its siblings), too many
-    requests (1018), generation still in progress (1019). Nothing about the
-    token, the query or the journal is wrong, and the remedy is to wait.
+    requests (1018), generation still in progress (1019). Its web tier's HTTP 429
+    says the same. Nothing about the token, the query or the journal is wrong,
+    and the remedy is to wait.
     """
 
     cause = Cause.TRANSIENT
@@ -280,15 +281,20 @@ def _ask(url: str) -> tuple[bytes, ET.Element]:
         body = get(url, what="IBKR", headers={"User-Agent": USER_AGENT},
                    timeout_s=FETCH_SOCKET_TIMEOUT_S, within_s=FETCH_REQUEST_S)
     except FetchError as exc:
-        # A 4xx is this request being wrong, which a retry would only repeat; a
-        # 5xx and every failure to get a whole reply clear by themselves.
+        # A 429 is IBKR asking to be asked later, and a 5xx and every failure to
+        # get a whole reply clear by themselves; any other 4xx is this request
+        # being wrong, which a retry would only repeat.
+        said = _masked(str(exc))
+        if isinstance(exc, RateLimited):
+            raise FlexBusy(f"IBKR could not answer just now ({said}); nothing is wrong "
+                           f"with the token or the query, try again later") from None
         failed = exc.status is not None and exc.status < 500
-        raise (FlexError if failed else FlexUnreachable)(_masked(str(exc))) from None
+        raise (FlexError if failed else FlexUnreachable)(said) from None
     # A page from IBKR's web tier or a captive portal, well-formed or not,
     # and a reply cut short are all IBKR not answering: try later.
     try:
         root: ET.Element | None = ET.fromstring(body)
-    except ET.ParseError:
+    except NOT_XML:
         root = None
     if root is None or root.tag not in _FLEX_ROOTS:
         start = body[:60].decode("utf-8", "replace").strip() or "(empty)"
@@ -376,7 +382,7 @@ def _check_cooldown(archive_dir: Path, query_id: str, cooldown_s: int) -> None:
     elapsed = clock.now() - last
     if elapsed < timedelta(seconds=cooldown_s):
         raise FetchCooldown(
-            query_id=str(query_id),
+            query_id=query_id,
             last_fetch=last,
             retry_after_s=int((timedelta(seconds=cooldown_s) - elapsed).total_seconds()),
         )
@@ -393,13 +399,13 @@ def cooldown_ends(archive_dir: Path, query_id: str) -> int | None:
 def last_fetch(archive_dir: Path, query_id: str) -> str | None:
     """ISO timestamp of the last fetch of `query_id`, or None if never or its
     entry is damaged (`_stamped`)."""
-    return _stamped(_read_state(archive_dir).get(str(query_id)))
+    return _stamped(_read_state(archive_dir).get(query_id))
 
 
 def _record_fetch(archive_dir: Path, query_id: str, digest: str, path: Path) -> None:
     state = {query: entry for query, entry in _read_state(archive_dir).items()
              if _stamped(entry)}
-    state[str(query_id)] = {
+    state[query_id] = {
         "last_fetch": clock.stamp(),
         "sha256": digest,
         "archive": path.name,

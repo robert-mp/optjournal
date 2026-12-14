@@ -41,10 +41,11 @@ function row(symbol, over = {}) {
 /* The rules block as `watchlist.rules_data` sends it, which test_frontend holds
    this file to. */
 const RULES = JSON.parse(readFileSync(new URL("./watch-rules.json", import.meta.url), "utf8"));
-/* Whose an earnings date is, in the words the server sends, which test_frontend
-   holds to Python. */
-const [TYPED, CONFIRMED, ESTIMATED] = JSON.parse(readFileSync(new URL("./sent.json",
-  import.meta.url), "utf8")).earnings_sources;
+/* Whose an earnings date is, and which feed fetched it, in the words the server
+   sends, which test_frontend holds to Python. */
+const SENT = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url), "utf8"));
+const [TYPED, CONFIRMED, ESTIMATED] = SENT.earnings_sources;
+const [NASDAQ, TASTYTRADE] = SENT.earnings_feeds;
 
 /* The prices job's row as the jobs block sends it. */
 const PRICES = { job: "bars_daily", role: "prices", label: "daily prices",
@@ -386,6 +387,18 @@ test("every implied vol on the tab says whose it is, with its level and its age"
   assert.match(realised.getAttribute("title"), /40\.0 of 100 against its own year, 20\.0% to 60\.0% over 130 windows/);
 });
 
+test("an IV rank says its stamp as a quote with that stamp says it: aged, or dated as the close it is", () => {
+  /* At 14:00 ET on the 21st the last close is the 20th's. Out of hours tastytrade
+     keeps serving the last session's reading, stamped no later than that close. */
+  const now = NOW / 1000;
+  for (const at of [now - 3 * 3600, CLOCK.last_close, CLOCK.last_close - 3600]) {
+    show([row("NVDA")], { wsym: "NVDA", quotesAt: now, quotes: { NVDA: { price: 1, at } },
+      ivr: { ...RANKED, ranks: { NVDA: { ...RANKED.ranks.NVDA, as_of: at } } } });
+    const tile = $$(".wkl").find((el) => el.textContent === "ivr · iv rank, 1y").getAttribute("title");
+    assert.equal(tile.slice(tile.lastIndexOf(", ") + 2), one(".wnote").textContent);
+  }
+});
+
 test("the ring's dash says which absence it is, and the tile passes no verdict", () => {
   const why = (sym, ivr) => {
     show([row(sym)], { wsym: sym, ivr });
@@ -425,9 +438,9 @@ test("an earnings date tastytrade listed says so, in the server's words, and Nas
   const dated = (symbol, source, feed, over = {}) => row(symbol, { earnings_date: "2026-11-04",
     earnings_in_days: 14, earnings_when: "14d", earnings_source: source, earnings_feed: feed,
     ...over });
-  show([dated("A", CONFIRMED, "tastytrade", { earnings_timing: "after close" }),
-    dated("B", ESTIMATED, "tastytrade"), dated("C", CONFIRMED, "nasdaq"),
-    dated("D", ESTIMATED, "nasdaq")]);
+  show([dated("A", CONFIRMED, TASTYTRADE, { earnings_timing: "after close" }),
+    dated("B", ESTIMATED, TASTYTRADE), dated("C", CONFIRMED, NASDAQ),
+    dated("D", ESTIMATED, NASDAQ)]);
   const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].children[0]);
   assert.deepEqual(cells.map((c) => [c.textContent, c.getAttribute("title")]), [
     ["14d", `4 Nov after close, ${RULES.earnings_listed.confirmed}`],
@@ -481,6 +494,15 @@ test("the earnings prose says the date is the one you recorded, else Nasdaq's, a
   const filter = one("[data-wearn=out]").parentElement.parentElement.children[0].getAttribute("title");
   assert.ok(column.includes(RULES.earnings_whose), column);
   assert.ok(filter.includes(RULES.earnings_whose), filter);
+});
+
+test("a reading wears one hue in its cell, on the meter's knob and on its newest bar, none where it prints as zero", () => {
+  for (const [value, hue] of [[12.3, ["pos"]], [-5, ["neg"]], [0, []], [0.03, []], [-0.03, []]]) {
+    show([row("NVDA", { bx_daily: value, bx_recent: [8, 10, 9, 11, value] })], { wsym: "NVDA" });
+    const worn = (el) => el.className.split(/\s+/).filter((c) => c === "pos" || c === "neg");
+    assert.deepEqual([worn(one("td.wdaily")), worn(one("circle.wmknob")), worn($$("path.whb").at(-1))],
+      [hue, hue, hue], `${value} prints ${one("td.wdaily").textContent.trim()}`);
+  }
 });
 
 test("the meter is drawn on the indicator's own scale, coloured by class alone", () => {
@@ -688,7 +710,7 @@ test("credentials saved in Settings make the quotes due at once, until they are 
 test("a quote reply sets the prices and the ranks, and says what failed", async () => {
   show([row("NVDA"), row("SPY")], { wqat: 0 });
   quoted = { ok: true, quotes: { NVDA: { price: 1, at: 1 } }, earnings_asked: 0, failed: ["SPY"],
-    asked_at: NOW / 1000, ranks: {}, unranked: [], ranks_failed: [] };
+    asked_at: NOW / 1000, ranks: {}, unranked: [], ranks_failed: [], ranks_setup: null };
   await loadQuotes(true, ctx);
   assert.deepEqual([W.quotesAt, W.ivr, W.wqat],
     [NOW / 1000, { ranks: {}, unranked: [], ranks_failed: [], setup: null }, NOW]);

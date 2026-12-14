@@ -70,13 +70,13 @@ from typing import TypedDict
 
 from optjournal import clock, ibkr
 from optjournal.bars import (
+    MoneyReach,
     close_series,
     first_stored,
     fold_watch_bars,
     mark_asked,
     reference_key,
     series_key,
-    session_closes,
     underlying_conids,
     upsert_bars,
     watch_key,
@@ -91,7 +91,6 @@ from optjournal.marketdata import (
     BarSize,
     context_requests,
     horizon,
-    money_reach,
     money_strike,
     option_parts,
     option_symbol,
@@ -101,7 +100,6 @@ from optjournal.net import FetchError, NotFound
 from optjournal.scope import TRADE_TYPES
 from optjournal.stored import orders
 from optjournal.strategies import position_groups
-from optjournal.vol import realised_vol
 from optjournal.watchlist import WATCH_LOOKBACK_DAYS, symbols
 
 #: Days after a window's end past which its stored bars are final. See `_settled`.
@@ -187,14 +185,14 @@ REFERENCE_RIGHT = "P"
 
 
 def _references(
-    closes: list[tuple[int, float]], expiry: int, *, realised: float | None, end: int,
+    closes: list[tuple[int, float]], expiry: int, *, measure: MoneyReach, end: int,
 ) -> dict[float, tuple[int, int]]:
     """The strikes nearest the money over an expiry's holds, each with the span
     it is asked for: ``{strike: (start, end)}``.
 
     `closes` are the underlying's settled daily closes on the sessions the expiry
-    was held, oldest first, `expiry` its close, as an epoch, and `realised` the
-    underlying's realised vol, which the reach is measured in. Each session is
+    was held, oldest first, `expiry` its close, as an epoch, and `measure` the
+    underlying's reach, which the replay reads the money by too. Each session is
     served by the strike already named that sits nearest its close, when that one
     is within reach (`marketdata.money_reach`, which narrows as the expiry
     nears), and names the roundest one that is (`marketdata.money_strike`)
@@ -208,9 +206,8 @@ def _references(
     spans: dict[float, tuple[int, int]] = {}
     newest: float | None = None
     for stamp, spot in closes:
-        years = (expiry - clock.session_close(stamp)) / clock.YEAR_S
-        reach = money_reach(years, realised)
-        if years <= 0 or spot <= 0 or reach is None:
+        reach = measure.at(stamp, expiry, spot)
+        if reach is None:
             continue
         near = min(spans, key=lambda strike: abs(strike / spot - 1), default=None)
         if near is None or abs(near / spot - 1) > reach:
@@ -303,9 +300,8 @@ def bars_manifest(
                 end=max(end for _start, end in holds))
             if any(start <= stamp <= end for start, end in holds)
         ]
-        spans = _references(
-            closes, expiry, realised=realised_vol([c for _day, c in session_closes(conn, key)]),
-            end=max(end for _start, end in holds))
+        spans = _references(closes, expiry, measure=MoneyReach.of(conn, key),
+                            end=max(end for _start, end in holds))
         for strike, (first, last) in spans.items():
             symbol = option_symbol(root, day, REFERENCE_RIGHT, strike)
             keep(BarRequest(conid=reference_key(symbol), symbol=symbol, bar_size=VOL_GRID,

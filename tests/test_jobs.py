@@ -29,11 +29,11 @@ _LATER_S = int(_LATER.timestamp())
 
 
 def _pass(conn, ctx, now: datetime, **given) -> list[str]:
-    """One pass of the scheduler at `now`, as its loop makes one: from a start
-    later than any instant asked about (`_LATER`), after no sleep, with nothing
-    requested, unless `given` says otherwise."""
+    """The jobs one pass of the scheduler at `now` starts, as its loop makes one:
+    from a start later than any instant asked about (`_LATER`), after no sleep,
+    with nothing requested, unless `given` says otherwise."""
     return scheduler.reconcile(conn, ctx=ctx, now=now, **{
-        "since": _LATER, "slept": False, "requested": frozenset(), **given})
+        "since": _LATER, "slept": False, "requested": frozenset(), **given}).started
 
 
 @pytest.fixture()
@@ -647,30 +647,6 @@ def test_a_catchup_window_is_bounded_and_only_ever_offers_the_latest_instant():
     assert monday - saturday < timedelta(seconds=CATCH_UP_S)
 
 
-def test_bars_daily_runs_after_the_sync_whatever_order_the_registry_declares(
-    conn, ctx, monkeypatch,
-):
-    """Ordering is a real happens-before edge, not a wall-clock guess or a tuple's
-    order. `bars_daily` derives its manifest from the positions `sync` ingests, so
-    a position opened yesterday is only in the manifest once the sync has landed.
-    The job says it runs after the sync, and runs on the pass after the sync's
-    even with the registry reversed.
-    """
-    import dataclasses
-    from zoneinfo import ZoneInfo
-
-    ran: list[str] = []
-    monkeypatch.setattr(jobs, "JOBS", tuple(
-        dataclasses.replace(job, run=lambda _x, name=job.name: (
-            ran.append(name), jobs.Outcome("ok", "done"))[1])
-        for job in reversed(jobs.JOBS) if job.name in ("sync", "bars_daily")))
-    for job in ("sync", "bars_daily"):
-        add_run(conn, job, status="ok", started_at="2026-08-11T12:00:00+00:00")
-    now = datetime(2026, 8, 12, 14, 0, tzinfo=ZoneInfo("Europe/Dublin"))
-    assert [_pass(conn, ctx, now), _pass(conn, ctx, now)] == [["sync"], ["bars_daily"]]
-    assert ran == ["sync", "bars_daily"]
-
-
 def _only_sync_and_bars(monkeypatch, runs, *, reverse=False) -> None:
     """The registry cut to the sync and the prices job, each running `runs`' stand-in."""
     import dataclasses
@@ -789,6 +765,51 @@ def test_bars_daily_waits_for_the_days_sync_to_land_not_only_to_end(
         passes.append(_pass(conn, ctx, at))
     assert (passes, ran) == ([["sync"], [], ["sync"], ["bars_daily"]],
                              ["sync", "sync", "bars_daily"])
+
+
+def test_a_requested_prices_job_waits_for_the_days_sync_to_land_as_a_due_one_does(
+        conn, ctx, clock, monkeypatch):
+    """A new journal's server started on a late wake asks for its first
+    collection, and the network is not up yet: the sync gives the day's instant
+    back. Run in the same pass, the prices job would fetch a book the sync did
+    not bring and take 12:30's instant, so the year's positions would wait for
+    their closes until the next sync day. So the request waits, as the schedule's
+    run does, and runs on the pass after the sync's retry lands."""
+    import time
+    from zoneinfo import ZoneInfo
+
+    from optjournal import flex
+
+    stops = [flex.FlexUnreachable("IBKR could not be reached")]
+    ran: list[str] = []
+
+    def sync(_ctx):
+        ran.append("sync")
+        if stops:
+            raise stops.pop()
+        return jobs.Outcome("ok", "synced")
+
+    def bars(_ctx):
+        ran.append("bars_daily")
+        return jobs.Outcome("ok", "prices")
+
+    _only_sync_and_bars(monkeypatch, {"sync": sync, "bars_daily": bars})
+    wake = datetime(2026, 8, 12, 14, 0, tzinfo=ZoneInfo("Europe/Dublin"))   # a Wednesday
+    clock["t"] = wake
+    assert runner.first_collection_wanted(ctx), "premise: the start asks for it"
+    loop = scheduler.Scheduler(ctx=ctx, tick_s=0.05)
+    loop.start()
+    try:
+        deadline = time.monotonic() + 10
+        while loop.ticks < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        first = list(ran)
+        clock["t"] = wake + timedelta(seconds=runner.RETRY_BROKER_AFTER_S)
+        while len(ran) < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        loop.stop()
+    assert (first, ran) == (["sync"], ["sync", "sync", "bars_daily"])
 
 
 def test_the_prices_job_waits_for_the_days_sync_only_while_a_run_of_it_is_owed():

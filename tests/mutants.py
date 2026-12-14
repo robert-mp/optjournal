@@ -417,11 +417,11 @@ MUTANTS: tuple[Mutant, ...] = (
                   "modules would serve old figures under the new page and never ask "
                   "for a restart"),
     Mutant(key="token-service", module="keychain.py", scope="_Keyring.next_call",
-           find="keyring.get_password(KEYRING_SERVICE, keyring_account())",
-           replace='keyring.get_password(KEYRING_SERVICE + "-old", keyring_account())',
+           find="keyring.get_password(service, keyring_account())",
+           replace='keyring.get_password(service + "-old", keyring_account())',
            breaks="a read under another service name than the save's would find no token "
                   "for every reader who saved one"),
-    Mutant(key="dark-wake-busy", module="keychain.py", scope="read_token",
+    Mutant(key="dark-wake-busy", module="keychain.py", scope="read",
            find="_status(answer) == DARK_WAKE_STATUS",
            replace="False",
            breaks="a scheduled sync during a dark wake would record a failed run that "
@@ -520,12 +520,12 @@ MUTANTS: tuple[Mutant, ...] = (
            replace="if len(rets) < 2:\n    return None",
            breaks="a symbol with three closes would report a confident volatility, so "
                   "a row added yesterday reads as measured rather than as unknown"),
-    Mutant(key="rank-degenerate", module="vol.py", scope="min_max_rank",
-           find="if high == low:\n    return None",
-           replace="if high == low:\n    return RANK_MIDPOINT",
-           breaks="a symbol whose realised or implied vol was identical across its "
-                  "whole trailing year would report a rank of 50.0, the middle of a "
-                  "range that does not exist, where the only honest answer is a dash"),
+    Mutant(key="rank-degenerate", module="vol.py", scope="rank",
+           find="if high == low:\n    return Rank(None, low, high)",
+           replace="if high == low:\n    return Rank(RANK_MIDPOINT, low, high)",
+           breaks="a symbol whose realised vol was identical across its whole "
+                  "trailing year would report a rank of 50.0, the middle of a range "
+                  "that does not exist, where the only honest answer is a dash"),
     Mutant(key="bx-gate", module="trend.py", scope="bxtrender_short",
            find="len(usable) < MIN_SETTLED",
            replace="len(usable) < SHORT_L2 + SHORT_L3",

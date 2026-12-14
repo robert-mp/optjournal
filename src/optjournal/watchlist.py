@@ -39,7 +39,7 @@ from optjournal.feeds import Feeds
 from optjournal.iv import band as iv_band
 from optjournal.net import FetchError
 from optjournal.outcome import plural
-from optjournal.tasty import CredentialsMissing, CredentialsRefused
+from optjournal.tasty import CredentialsMissing, CredentialsRefused, CredentialsUnreadable
 from optjournal.trend import bucket, bxtrender_short
 from optjournal.vol import (
     WEEK_SESSIONS,
@@ -63,6 +63,11 @@ _SYMBOL_OK = re.compile(r"^[A-Za-z0-9.\-]+$")
 
 #: The longest symbol stored: enough for any listing's ticker with its suffix.
 SYMBOL_LENGTH = 24
+
+#: What tastytrade's figures wait on the reader for, rather than on a retry: no
+#: credentials stored, a pair tastytrade refuses, or a keyring that cannot be
+#: read. Nothing was asked of tastytrade.
+_NEEDS_READER = (CredentialsMissing, CredentialsRefused, CredentialsUnreadable)
 
 #: Whose a row's earnings date is (`WatchRow.earnings_source`).
 EarningsSource = Literal["typed", "confirmed", "estimated"]
@@ -244,10 +249,11 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     a date is announced or estimated, which tastytrade's reply does not (`tasty`),
     so it stays the first feed. The symbols it gave no date for, or could not be
     asked about, go to tastytrade in one request, where the reader has connected
-    it. tastytrade lists the next report or the most recent one, so a date already
-    past is no answer; and its date counts as announced only when it carries a
-    release time, the one thing that set the announced dates apart in the reply
-    measured. `earnings_feed` keeps which answered.
+    it. A date already past is no answer from either feed: tastytrade lists the
+    next report or the most recent one, and Nasdaq can name the report just made.
+    tastytrade's date counts as announced only when it carries a release time, the
+    one thing that set the announced dates apart in the reply measured.
+    `earnings_feed` keeps which answered.
 
     EVERY FETCH FIRST, THEN EVERY WRITE in one unit of work. A fetch can take up
     to `net.TIMEOUT_S`, and writing after each one would hold the journal's write
@@ -272,26 +278,28 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     if not due:
         return 0
     found: dict[str, Earnings | None] = {}
+    today = clock.today(now).isoformat()
     # Side by side: Nasdaq takes seconds a symbol, and the quotes wait on these.
     with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
         asked = {name: pool.submit(feeds.earnings, name) for name in due}
     for name in due:
         try:
-            found[name] = asked[name].result()
+            answer = asked[name].result()
         except FetchError as exc:
             # Above debug: the reply counts only what was stored, so a dead endpoint
             # shows nowhere else.
             log.warning("earnings %s failed: %s", name, exc)
+            continue
+        found[name] = answer if answer is None or answer.day >= today else None
     undated = [name for name in due if found.get(name) is None]
     try:
         listed = feeds.reports(undated) if undated else {}
-    except (CredentialsMissing, CredentialsRefused):
+    except _NEEDS_READER:
         # Not connected: Nasdaq's answers stand alone, as they always did.
         listed = {}
     except FetchError as exc:
         log.warning("tastytrade earnings for %s failed: %s", ", ".join(undated), exc)
         listed = {}
-    today = clock.today(now).isoformat()
     theirs: set[str] = set()
     for name, report in listed.items():
         if report.day >= today:
@@ -312,6 +320,15 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
                  stamp, name),
             )
     return len(found)
+
+
+def ask_undated_again(db_path: Path) -> None:
+    """Mark every symbol with no earnings date, typed or fetched, as not yet
+    checked, so the next refresh asks for it: what a feed connected since may
+    answer (`refresh_earnings`)."""
+    with unit(db_path) as conn:
+        conn.execute("UPDATE watchlist SET earnings_checked_at = NULL"
+                     " WHERE earnings_on IS NULL AND earnings_next IS NULL")
 
 
 class IvRankData(TypedDict):
@@ -362,20 +379,23 @@ def _iv_ranks(watched: list[str], feeds: Feeds) -> Ranked:
     symbol. `ranks_failed` is a request that failed, kept apart so a server
     having a bad minute does not render as "this symbol has no options", which is
     a false statement about the reader's own watchlist. `ranks_setup` is a
-    sentence, set when no rank can come back until the reader saves tastytrade
-    credentials: none stored, or tastytrade refused them. It leaves `ranks_failed`
-    empty, since asking again would change nothing.
+    sentence, set when no rank can come back until the reader acts: saves
+    tastytrade credentials where none are stored or tastytrade refused them, or
+    lets the keyring holding them be read (`_NEEDS_READER`). It leaves
+    `ranks_failed` empty, since asking again would change nothing.
     """
     held = feeds.iv_ranks
+    # Read once: a save empties `held` while this refresh's request is out.
+    known = dict(held)
     now = clock.now().timestamp()
     out: Ranked = {"ranks": {}, "unranked": [], "ranks_failed": [], "ranks_setup": None}
     due = [name for name in watched
-           if name not in held or now - held[name][0] >= IV_RANK_MAX_AGE_S]
+           if name not in known or now - known[name][0] >= IV_RANK_MAX_AGE_S]
     unanswered: set[str] = set()
     if due:
         try:
             got = feeds.ranks(due)
-        except (CredentialsMissing, CredentialsRefused) as exc:
+        except _NEEDS_READER as exc:
             out["ranks_setup"] = str(exc)
             unanswered = set(due)
         except FetchError as exc:
@@ -384,11 +404,11 @@ def _iv_ranks(watched: list[str], feeds: Feeds) -> Ranked:
             out["ranks_failed"] = list(due)
         else:
             for name in due:
-                held[name] = (now, got.get(name))
+                known[name] = held[name] = (now, got.get(name))
     for name in watched:
         if name in unanswered:
             continue
-        kept = held[name][1]
+        kept = known[name][1]
         if kept is None:
             out["unranked"].append(name)
             continue
@@ -713,10 +733,11 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
 
     The reader's own facts are TYPED, not measured: `note`, `earnings_on` and the
     two alert levels (`FIELDS`). The earnings date can also be FETCHED
-    (`earnings_next`, Nasdaq's from Zacks, see `earnings`), and `earnings_date` is
-    the one in force, the typed one winning. `earnings_source` says whose it is, so
-    no surface prints Zacks' estimate as a date, and `earnings_in_days` beside it is
-    derived here on every read rather than stored.
+    (`earnings_next`, Nasdaq's or tastytrade's as `earnings_feed` says, see
+    `refresh_earnings`), and `earnings_date` is the one in force, the typed one
+    winning. `earnings_source` says whose it is, so no surface prints an estimate
+    as a date, and `earnings_in_days` beside it is derived here on every read
+    rather than stored.
 
     `now` is the instant the rest of the caller's payload is stated at, and the
     clock's own when not given. "Today" is its market date (`clock.today`), the
@@ -858,11 +879,12 @@ def watchlist_data(conn: sqlite3.Connection, campaigns: Sequence[Campaign], *,
             #: only claim being made about it is that this is what the reader
             #: recorded.
             "earnings_on": row["earnings_on"],
-            #: The date in force: the typed one when there is one, else the feed's
-            #: (Nasdaq, from Zacks). `earnings_source` says which, and for the
-            #: feed's whether it is the company's announced date or Zacks' estimate
-            #: from past reporting dates, so the page never prints a guess as a
-            #: date. `earnings_timing` is the feed's "before open" or "after close".
+            #: The date in force: the typed one when there is one, else the one a
+            #: feed listed (`earnings_feed`). `earnings_source` says which, and for
+            #: a fetched one whether it is the company's announced date or an
+            #: estimate, so the page never prints a guess as a date.
+            #: `earnings_timing` is the feed's `earnings.BEFORE_OPEN`,
+            #: `DURING_HOURS` or `AFTER_CLOSE`.
             "earnings_date": row["earnings_on"] or row["earnings_next"],
             "earnings_source": ("typed" if row["earnings_on"]
                                 else None if not row["earnings_next"]

@@ -344,9 +344,10 @@ def money_reach(years: float, realised: float | None) -> float | None:
 
     The realised vol and not an implied one, because it measures a distance and
     prices nothing: the planner that names a contract by it holds no option model
-    (`barplan`), and the reader that picks one must draw the same line
-    (`replay.MoneyVols`). None where the underlying's history is too short to
-    have one, and then nothing is known to be near the money.
+    (`barplan`), and the reader that picks one draws the same line
+    (`replay.MoneyVols`), each through `bars.MoneyReach`. None where the
+    underlying's history is too short to have one, and then nothing is known to
+    be near the money.
     """
     if realised is None:
         return None

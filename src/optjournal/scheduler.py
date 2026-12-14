@@ -22,6 +22,7 @@ import logging
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 
 from optjournal import clock, jobs
@@ -40,6 +41,7 @@ from optjournal.runner import (
     JobBusy,
     due_jobs,
     first_collection_wanted,
+    held,
     in_order,
     run_job,
 )
@@ -72,6 +74,17 @@ PULSE_SLICE_S = 1
 SLEPT_THRESHOLD_S = 90
 
 
+@dataclass(frozen=True)
+class Pass:
+    """What one pass did (`reconcile`)."""
+
+    #: The jobs it started, by name.
+    started: list[str]
+    #: The requested jobs it left for the next pass, each waiting for a job it
+    #: runs after (`runner.held`).
+    waiting: frozenset[Role]
+
+
 def reconcile(
     conn: sqlite3.Connection,
     *,
@@ -80,12 +93,15 @@ def reconcile(
     now: datetime,
     slept: bool,
     requested: frozenset[Role],
-) -> list[str]:
-    """Run whatever is due, once. Returns the names of the jobs started.
+) -> Pass:
+    """Run whatever is due, once.
 
     `requested` jobs run first, in order (`runner.in_order`), whether due or not: what
     `Scheduler.request` collected since the last pass (a saved token, a first
-    start). The due ones are then read from the ledger those runs wrote.
+    start). One waits as a due one does, while a job it runs after still owes
+    the day a run (`runner.held`), and is left for the next pass, which its
+    `Scheduler` asks for again. The due ones are then read from the ledger those
+    runs wrote.
 
     ONE PASS, SEQUENTIAL, each job after the jobs it runs after, and none due
     while a job it runs after still owes the day a run (`runner.due_jobs`), which
@@ -103,13 +119,22 @@ def reconcile(
     first instant after that (see `due_jobs`).
     """
     started: list[str] = []
+    waiting: set[Role] = set()
+    watched = int(since.timestamp())
     # Before anything reads the ledger, so a run whose process died is neither
     # in flight nor holding its instant.
     interrupted_runs(ctx.home)
     for job in in_order(jobs.JOBS):
         if ctx.runs.stop.is_set():
-            return started                  # a checkpoint: no job starts after a stop
+            # A checkpoint: no job starts after a stop.
+            return Pass(started, frozenset(waiting))
         if job.role in requested:
+            if held(job, fold(conn), now, since=watched):
+                # Asked again on every pass until it runs, which logs it then.
+                log.debug("%s was requested, and waits for the jobs it runs after",
+                          job.name)
+                waiting.add(job.role)
+                continue
             log.info("%s was requested", job.name)
             # No instant of the schedule's: like any run asked for, it claims
             # the job's open one (`runner.run_job`).
@@ -117,10 +142,9 @@ def reconcile(
                 started.append(job.name)
     ledger = fold(conn)
     has_statements = coverage(conn).last is not None
-    for due in due_jobs(now, ledger, since=int(since.timestamp()),
-                        has_statements=has_statements):
+    for due in due_jobs(now, ledger, since=watched, has_statements=has_statements):
         if ctx.runs.stop.is_set():
-            return started
+            return Pass(started, frozenset(waiting))
         history = ledger.get(due.job.name, NEVER_RAN)
         if is_backed_off(history.failures):
             # Backed off, so `due_jobs` only offers it at its healthy cadence, and
@@ -136,7 +160,7 @@ def reconcile(
             log.info("%s is due (%s)", due.job.name, due.reason)
         if _contained(due.job, ctx=ctx, fired_for=due.fired_for, slept=slept):
             started.append(due.job.name)
-    return started
+    return Pass(started, frozenset(waiting))
 
 
 def _contained(job: Job, *, ctx: Context, fired_for: int | None, slept: bool) -> bool:
@@ -316,14 +340,15 @@ class Scheduler:
                 # Cleared BEFORE the requests are taken, so a request arriving
                 # during this tick wakes the next one instead of waiting it out.
                 self._wake.clear()
+                waiting: frozenset[Role] = frozenset()
                 try:
                     now = clock.now()
                     elapsed_wall = (now - wall).total_seconds()
                     elapsed_mono = time.monotonic() - mono
                     slept = elapsed_wall - elapsed_mono > SLEPT_THRESHOLD_S
                     wall, mono = now, time.monotonic()
-                    reconcile(conn, ctx=self.ctx, now=now, slept=slept, since=since,
-                              requested=self._take_requested())
+                    waiting = reconcile(conn, ctx=self.ctx, now=now, slept=slept, since=since,
+                                        requested=self._take_requested()).waiting
                 except Exception:             # the point of the loop
                     self.tick_failures += 1
                     # A tick that raises must not end the schedule: a daemon
@@ -331,6 +356,9 @@ class Scheduler:
                     # and the schedule dead.
                     log.exception("scheduler tick failed")
                 with self._requested_lock:
+                    # Asked for again without a wake: the pass after the run it
+                    # waits for lands is soon enough.
+                    self._requested.update(waiting)
                     self._serving = frozenset()
                 # Checked BEFORE the wait: the clear above can swallow the wake a
                 # `stop()` sent during this tick, and `stop()` sets the flag first.

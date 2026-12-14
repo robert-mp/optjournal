@@ -7,10 +7,11 @@ WHY REALISED AND NOT IMPLIED. Implied vol is what the market CHARGES for what a
 stock might do; realised is what the stock DID. An options seller reads them
 differently, and the two are not substitutes.
 
-True IV is not reachable for a symbol this journal does not hold. `replay._vol_series`
-solves IV from an OPTION's own daily closes, so it exists only for contracts
-already traded -- measured on the real journal: 461 bars for the held LEAP, 14-15
-for the traded legs, and none at all for a symbol merely watched. Yahoo's option
+True IV is not reachable for a symbol this journal does not hold. `replay` solves
+IV from an OPTION's own daily closes, so it exists only for the contracts traded
+and the reference ones fetched beside each option held (`barplan`) -- measured on
+the real journal: 461 bars for the held LEAP, 14-15 for the traded legs, and none
+at all for a symbol merely watched. Yahoo's option
 chain endpoint answers `{"error":{"code":"Unauthorized"}}` and the v6 path is
 gone, so there is no keyless chain to solve against either.
 
@@ -29,8 +30,9 @@ the expensive kind of small decision.
 The watchlist's expected move follows from the same input and inherits the same
 character: one standard deviation of what the stock has ALREADY been doing,
 scaled to a horizon. It is not the market's expected move. `expected_move` is
-only the arithmetic, so the replay band uses it too, over an implied vol
-`replay` solved; what makes a figure modelled is the vol fed in, not the formula.
+only the arithmetic; the replay band draws its own edges, a deviation of the log
+of the price either side, over an implied vol `replay` solved. What makes a
+figure modelled is the vol fed in, not the formula.
 
 WHY THE RANK LIVES HERE TOO. `realised_vol_series` and `rank` are realised vol's
 own DISTRIBUTION -- the same statistic read 253 times over a trailing year and
@@ -199,8 +201,8 @@ def realised_vol_series(closes: list[float]) -> list[float]:
 class Rank:
     """Today's reading placed in its own year, with the year it was placed in.
 
-    The bounds travel with the rank, as `iv.IvRank`'s do: the same 76.7 inside a
-    two-point year is a different fact from one inside a seventy-point one.
+    The bounds travel with the rank: the same 76.7 inside a two-point year is a
+    different fact from one inside a seventy-point one.
     """
 
     #: 0 to 100, or None for a year whose readings are one number (see `rank`).
@@ -229,18 +231,9 @@ def rank(series: list[float]) -> Rank | None:
     if len(series) < RANK_MIN_WINDOWS:
         return None
     low, high = min(series), max(series)
-    return Rank(min_max_rank(series[0], low, high), low, high)
-
-
-def min_max_rank(now: float, low: float, high: float) -> float | None:
-    """Where `now` sits from `low` (0) to `high` (100); None for a degenerate range.
-
-    The one rank rule, held by `rank` here. A range of nothing (`high == low`)
-    has no position in it: see `rank`.
-    """
     if high == low:
-        return None
-    return (now - low) / (high - low) * 100
+        return Rank(None, low, high)
+    return Rank((series[0] - low) / (high - low) * 100, low, high)
 
 
 def band_at(value: float | None, cut: float) -> str | None:
