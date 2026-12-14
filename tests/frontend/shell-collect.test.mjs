@@ -47,11 +47,12 @@ for (const [state, cn] of Object.entries(SENT.collection)) {
     const banner = [...$("#body").querySelectorAll(".banner span")].map((s) => s.textContent.replace(/\s+/g, " "))
       .filter((s) => s.startsWith("Collection:"));
     assert.deepEqual(banner, cn.banner ? [`Collection: ${cn.message}`] : []);
-    assert.equal(!!$("#collectfix"), cn.banner && cn.fix != null);
-    if ($("#collectfix")) {
-      await press("#collectfix");
+    const fix = () => $(".banner [data-settings]");
+    assert.equal(!!fix(), cn.banner && cn.fix != null);
+    if (fix()) {
+      await press(".banner [data-settings]");
       assert.ok(text("#body").includes("IBKR connection"), "Open Settings opened them");
-      assert.equal($("#collectfix"), null, "no Open Settings over the open panel");
+      assert.equal(fix(), null, "no Open Settings over the open panel");
       await press("#cog");
     }
   });

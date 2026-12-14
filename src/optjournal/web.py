@@ -346,8 +346,10 @@ class WebConfig(ServeConfig):
     (`state.ServeConfig`), and what only the server holds."""
 
     #: Why it stops (`Stopping`): `serve` exits 0 for a signal, and for an
-    #: update, a journal import or the page's Restart now exits with the code
-    #: the launcher starts it again on (`envelope.RESTART`).
+    #: update, a journal import or the page's Restart now starts again: under the
+    #: launcher it exits with the code the launcher starts it again on
+    #: (`envelope.RESTART`), and a `serve` run without the launcher replaces
+    #: itself (`cli._start_again`).
     stopping: Stopping = field(default_factory=Stopping)
     #: The public feeds this server and the jobs it runs ask, with what they keep
     #: between asks.
@@ -568,26 +570,26 @@ class TastyStatus(TypedDict):
 
     ok: Literal[True]
     present: bool
+    usable: NotRequired[bool]
     account: str
     message: str
-
-
-#: How large a tastytrade credentials POST may be: two values of up to
-#: `tasty.SECRET_MAX_LEN` each, which is past a route's default.
-TASTY_BODY_LIMIT = 4 * tasty.SECRET_MAX_LEN
 
 
 def _tasty_status(req: Request[None]) -> tuple[int, TastyStatus | Refusal]:
     """Whether tastytrade credentials are in the OS keyring. On demand, bounded.
 
-    `_token_status`'s answers: stored, missing, or a refusal of kind `unreadable`
-    where the keyring could not be read, which is not "missing". Presence only:
+    `_token_status`'s answers: stored, missing, stored and unusable for an entry
+    this journal did not write, or a refusal of kind `unreadable` where the keyring
+    could not be read, which is not "missing". Presence only:
     neither value is returned by any endpoint, and whether tastytrade still
     accepts them is answered by the Watchlist's next refresh.
     """
-    account = tasty.keyring_account()
+    account = keyring_account()
     try:
         tasty.read_credentials(timeout_s=KEYRING_CHECK_TIMEOUT_S)
+    except tasty.CredentialsUnusable as exc:
+        return 200, {"ok": True, "present": True, "usable": False, "account": account,
+                     "message": str(exc)}
     except tasty.CredentialsMissing as exc:
         return 200, {"ok": True, "present": False, "account": account,
                      "message": str(exc)}
@@ -637,12 +639,13 @@ def _tasty_write(req: Request[tasty.Credentials]) -> tuple[int, TastyStatus | Re
         checked = False
     try:
         account = tasty.write_credentials(creds, timeout_s=KEYRING_SAVE_TIMEOUT_S)
-    except tasty.CredentialsUnreadable as exc:
+    except Refused as exc:
         log.warning("the tastytrade credentials were not stored: %s", exc)
-        return refuse("keyring", f"{exc}. Nothing was stored.")
+        return refuse(exc.kind, str(exc))
     # Answers held from before these credentials, tastytrade's none among them,
-    # are asked again on the next refresh.
+    # are asked again on the next refresh, its earnings dates as its ranks.
     feeds.iv_ranks.clear()
+    watchlist.ask_undated_again(req.cfg.home.journal)
     log.info("stored tastytrade credentials for account %s", account)
     return 200, {"ok": True, "present": True, "account": account,
                  "message": ("tastytrade accepted them, and they are in the OS keyring."
@@ -1210,7 +1213,7 @@ POST_ROUTES: dict[str, Route[Any]] = {
     "/api/odte/refresh": Route(_odte_refresh, _nothing),
     "/api/settings": Route(_settings_write, _settings),
     "/api/settings/token": Route(_token_write, _token),
-    "/api/settings/tastytrade": Route(_tasty_write, _tasty_pair, limit=TASTY_BODY_LIMIT),
+    "/api/settings/tastytrade": Route(_tasty_write, _tasty_pair),
     "/api/update": Route(_update_apply, _nothing, restarts=True, relaunches=True),
     "/api/install/import": Route(_import_journal, _source, restarts=True, relaunches=True),
     "/api/restart": Route(_restarting, _nothing, restarts=True),

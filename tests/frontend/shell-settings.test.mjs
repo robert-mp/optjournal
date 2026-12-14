@@ -1,12 +1,12 @@
-/* In Settings the reader saves a query id or the token and goes on typing into its
- * field: what they typed while the save was out is what the field holds once the
- * save and its reload land. A save that lands shows the value
+/* In Settings the reader saves a query id, the token or the tastytrade pair and goes
+ * on typing into its field: what they typed while the save was out is what the
+ * field holds once the save and its reload land. A save that lands shows the value
  * stored and says so across its reload, one the server refuses keeps the text to
  * correct, and one that started collecting says so in the server's words. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { $, PAYLOAD, advance, boot, count, press, serve, text } from "./shell.mjs";
+import { $, PAYLOAD, advance, boot, count, press, serve, text, type } from "./shell.mjs";
 
 /* Held until `saved(reply)`, or answered at once with `answer`, which stores the
    setting when it is a success. */
@@ -14,13 +14,14 @@ let saved, answer = null;
 const stored = {};
 serve((method, path, body) => {
   if (path === "/api/state") return { ...PAYLOAD, settings: { ...PAYLOAD.settings, ...stored } };
-  if (path !== "/api/settings" && path !== "/api/settings/token") return undefined;
+  if (!["/api/settings", "/api/settings/token", "/api/settings/tastytrade"].includes(path)) {
+    return undefined;
+  }
   if (!answer) return new Promise((done) => { saved = done; });
   if (answer.ok) Object.assign(stored, body);
   return answer;
 });
 await boot();
-const type = (sel, value) => { $(sel).value = value; return $(sel).fire("input"); };
 
 for (const [field, save, posts, reply] of [["#qid", "#qidsave", 1, { ok: true }],
   ["#cqid", "#cqidsave", 2, { ok: true }],
@@ -37,6 +38,18 @@ for (const [field, save, posts, reply] of [["#qid", "#qidsave", 1, { ok: true }]
     assert.equal($(field).value, "70000010");
   });
 }
+
+test("a tastytrade field corrected while the pair's save was out keeps the correction, and the other is cleared", async () => {
+  await type("#ttsecret", "a-secret");
+  await type("#ttrefresh", "a-refresh");
+  const saving = press("#ttsave");
+  await advance(100);
+  await type("#ttrefresh", "a-refresh, corrected");
+  saved({ ok: true, present: true, account: "reader", message: "tastytrade accepted them." });
+  await saving;
+  assert.equal(count("POST /api/settings/tastytrade"), 1);
+  assert.deepEqual([$("#ttsecret").value, $("#ttrefresh").value], ["", "a-refresh, corrected"]);
+});
 
 test("a saved query id shows the value stored, trimmed, and says saved across its reload", async () => {
   answer = { ok: true };

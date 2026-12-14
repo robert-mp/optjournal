@@ -540,13 +540,12 @@ def due_jobs(
     preserve: `sync` before `bars_daily`, because the latter derives its manifest
     from the positions the former ingests. A job is also held while a job it runs
     after is in flight elsewhere, a person's `optjournal sync` say, or still owes
-    today's instant a run (`_holds`), so it is due on the tick after that run has
+    today's instant a run (`held`), so it is due on the tick after that run has
     landed, not in the pass where it gave its instant back.
     """
     out: list[Due] = []
-    by_role = {job.role: job for job in jobs.JOBS}
     for job in in_order(jobs.JOBS):
-        if any(_holds(by_role[role], ledger, now, since=since) for role in job.after):
+        if held(job, ledger, now, since=since):
             continue
         history = ledger.get(job.name, NEVER_RAN)
         asked = max(history.attempts, default=None)
@@ -565,6 +564,13 @@ def due_jobs(
     return out
 
 
+def held(job: Job, ledger: Mapping[str, History], now: datetime, *, since: int) -> bool:
+    """Whether `job` waits at `now` for a job it runs after (`Job.after`), which
+    holds it (`_holds`). The schedule's run waits (`due_jobs`) and a run asked
+    for waits too (`scheduler.reconcile`), so either reads what that job lands."""
+    return any(_holds(jobs.job_for(role), ledger, now, since=since) for role in job.after)
+
+
 def _holds(job: Job, ledger: Mapping[str, History], now: datetime, *, since: int) -> bool:
     """Whether `job` holds a job that runs after it at `now`: while a run of it is
     in flight, and while it still owes today's instant a run (`_owed`), not tried
@@ -577,7 +583,7 @@ def _holds(job: Job, ledger: Mapping[str, History], now: datetime, *, since: int
         return True
     if not isinstance(job.schedule, Daily):
         return False
-    owed = _owed(job, job.schedule, now, history, since=since, ever_ran=job.name in ledger,
+    owed = _owed(job, now, history, since=since, ever_ran=job.name in ledger,
                  backed_off=is_backed_off(history.failures))
     zone = ZoneInfo(job.schedule.zone)
     return owed is not None and (
@@ -585,8 +591,8 @@ def _holds(job: Job, ledger: Mapping[str, History], now: datetime, *, since: int
 
 
 def _owed(
-    job: Job, daily: Daily, now: datetime, history: History, *, since: int,
-    ever_ran: bool, backed_off: bool,
+    job: Job, now: datetime, history: History, *, since: int, ever_ran: bool,
+    backed_off: bool,
 ) -> int | None:
     """The instant a `Daily` job still owes a run at `now`, due now or once its
     retry's wait is over (`_daily_due`): its open instant (`open_instant`), unless
@@ -615,8 +621,7 @@ def _daily_due(
 ) -> Due | None:
     """`Daily`: the instant it owes (`_owed`), unless it is given back too
     recently. See `due_jobs`."""
-    stamp = _owed(job, daily, now, history, since=since, ever_ran=ever_ran,
-                  backed_off=backed_off)
+    stamp = _owed(job, now, history, since=since, ever_ran=ever_ran, backed_off=backed_off)
     if stamp is None:
         return None
     behind = int(now.timestamp()) - stamp

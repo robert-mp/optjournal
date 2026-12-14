@@ -147,7 +147,7 @@ def read_archived(path: Path) -> bytes:
 #: What the parser raises for bytes it cannot read as XML: malformed markup, and a
 #: declared encoding it has no codec for (LookupError) or does not support (a
 #: multi-byte one, ValueError).
-_NOT_XML = (ET.ParseError, LookupError, ValueError)
+NOT_XML = (ET.ParseError, LookupError, ValueError)
 
 
 def read_header(path: Path) -> StatementMeta:
@@ -171,7 +171,7 @@ def read_header(path: Path) -> StatementMeta:
                 break
     except OSError as exc:
         raise StatementUnreadable(f"{path.name} cannot be read: {exc}") from exc
-    except _NOT_XML as exc:
+    except NOT_XML as exc:
         raise StatementUnreadable(f"{path.name} is not readable XML: {exc}") from exc
     assert root is not None  # the parser raises on a document with no element
     stated = _stated_type(root, path.name)
@@ -209,7 +209,7 @@ def read_reply(raw: bytes, *, expect: ibkr.ReplyKind, source: str) -> Statement:
     """
     try:
         root = ET.fromstring(raw)
-    except _NOT_XML as exc:
+    except NOT_XML as exc:
         raise StatementUnreadable(f"{source} is not readable XML: {exc}") from exc
     _check_root(root, expect=expect, source=source)
     elements = root.findall("FlexStatements/FlexStatement")

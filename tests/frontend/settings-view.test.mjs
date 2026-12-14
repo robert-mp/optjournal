@@ -139,7 +139,7 @@ test("tastytrade credentials are sent as a pair, cleared once stored, and the Wa
   /* Neither secret is left in a field in a tab left open. */
   assert.deepEqual([one("#ttsecret").value, one("#ttrefresh").value], ["", ""]);
   assert.match(one("#ttcheck").parentElement.textContent, /stored for reader/);
-  assert.deepEqual(notes, [["ok", "tastytrade: tastytrade accepted them."]]);
+  assert.deepEqual(notes, [["ok", "tastytrade accepted them."]], "the server's sentence, as sent");
   assert.ok(STALE.has("quotes"), "the Watchlist is not told to ask for its ranks again");
 });
 
@@ -179,6 +179,9 @@ test("the tastytrade fields are masked and render no value, and the line says wh
   for (const [reply, said] of [
     [{ ok: true, present: false, account: "reader", message: "none" }, /missing \(paste both above\)/],
     [{ ok: true, present: true, account: "reader", message: "stored" }, /stored for reader/],
+    [{ ok: true, present: true, usable: false, account: "reader",
+       message: "the entry is not one this journal wrote" },
+      /unusable the entry is not one this journal wrote/],
     [{ ok: false, kind: "unreadable", message: "the keyring did not answer." },
       /unreadable the keyring did not answer\./]]) {
     globalThis.fetch = async () => ({ ok: true, json: async () => reply });
@@ -268,19 +271,21 @@ for (const field of ["#qid", "#cqid"]) {
   });
 }
 
-test("Check keyring stays held through a redraw while its read is out, and a second press asks nothing", async () => {
-  let release, asks = 0;
-  const gate = new Promise((done) => { release = done; });
-  globalThis.fetch = async () => { asks++; const reply = await gate; return { ok: true, json: async () => reply }; };
-  const checking = one("#tokcheck").fire("click");
-  draw();
-  assert.equal(one("#tokcheck").disabled, true);
-  await one("#tokcheck").fire("click");
-  release({ ok: true, present: true, account: "reader" });
-  await checking;
-  assert.deepEqual([asks, one("#tokcheck").disabled], [1, false]);
-  assert.match(one("#tokcheck").parentElement.textContent, /stored for reader/);
-});
+for (const check of ["#tokcheck", "#ttcheck"]) {
+  test(`${check} stays held through a redraw while its read is out, and a second press asks nothing`, async () => {
+    let release, asks = 0;
+    const gate = new Promise((done) => { release = done; });
+    globalThis.fetch = async () => { asks++; const reply = await gate; return { ok: true, json: async () => reply }; };
+    const checking = one(check).fire("click");
+    draw();
+    assert.equal(one(check).disabled, true);
+    await one(check).fire("click");
+    release({ ok: true, present: true, account: "reader" });
+    await checking;
+    assert.deepEqual([asks, one(check).disabled], [1, false]);
+    assert.match(one(check).parentElement.textContent, /stored for reader/);
+  });
+}
 
 test("a tile moved while the tiles' save is out stays where the reader moved it, to save next", async () => {
   const keys = ["net_pnl", "trades", "win_rate", "profit_factor"];

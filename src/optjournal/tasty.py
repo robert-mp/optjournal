@@ -1,8 +1,8 @@
 """tastytrade's own IV rank, read from the reader's tastytrade account.
 
-A leaf over `net`, like ``marketdata``: it knows how to ask tastytrade for the
-volatility figures it publishes per underlying, and how to read the answer. No
-database, no journal shapes, no page.
+A leaf over `net` and `keychain`, like ``marketdata``: it knows how to ask
+tastytrade for the volatility figures it publishes per underlying, and how to
+read the answer. No database, no journal shapes, no page.
 
 WHY THEIRS AND NOT A RANK COMPUTED HERE. The watchlist's rank is read against
 tastytrade's platform, so the figure wanted is the one that platform shows. This
@@ -22,7 +22,8 @@ WHAT IT COSTS IS A CREDENTIAL. The endpoint answers only an OAuth2 access token
 for the reader's own tastytrade account: a personal OAuth client's secret and a
 grant's refresh token, exchanged for a token that lives fifteen minutes. The
 refresh token does not expire, so the pair is held like the Flex token: in the OS
-keyring, in one entry, never in a file, an argument, a log line or the page's
+keyring, in one entry read and written by the Flex token's calls (`keychain`),
+never in a file, an argument, a log line or the page's
 payload. A grant with the ``read`` scope is all this needs, and all it should be
 given. Production only: tastytrade's sandbox answers 502 for this endpoint.
 
@@ -44,20 +45,20 @@ what the live reply showed for 17 watched symbols on 2026-12-10:
 
 from __future__ import annotations
 
-import getpass
 import json
-import math
 import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Any
 
-import keyring
-
-from optjournal.net import FetchError, Malformed, get_json, post_json
+from optjournal import keychain
+from optjournal.clock import parse_day
+from optjournal.config import current_version
+from optjournal.earnings import AFTER_CLOSE, BEFORE_OPEN, DURING_HOURS
+from optjournal.net import FetchError, Malformed, get_json, number, post_json
 
 BASE_URL = "https://api.tastyworks.com"
 
@@ -67,12 +68,7 @@ KEYRING_SERVICE = "tastytrade-oauth"
 
 #: tastytrade rejects a request with no `User-Agent`, and asks for
 #: `product/version`, saying the two can be anything.
-_HEADERS = {"User-Agent": "optjournal/1.0", "Accept": "application/json"}
-
-#: How long a keyring call may take. A keychain waiting on an unlock prompt does
-#: not answer at all (`keychain` has the measurement), and the watchlist's
-#: refresh waits on this.
-KEYRING_TIMEOUT_S = 10.0
+_HEADERS = {"User-Agent": f"optjournal/{current_version()}", "Accept": "application/json"}
 
 #: Longest client secret or refresh token this stores. tastytrade documents no
 #: format for either, so this bounds the write without asserting a shape.
@@ -108,8 +104,16 @@ class CredentialsMissing(FetchError):
     clear, in Settings, and no retry does."""
 
 
+class CredentialsUnusable(CredentialsMissing):
+    """Something is stored under the entry, and it is not a pair this journal
+    wrote. Missing to everything that would use it; Settings says there is one to
+    replace."""
+
+
 class CredentialsUnreadable(FetchError):
-    """The OS keyring did not answer in time, or refused the call."""
+    """The OS keyring could not be read: it did not answer in time, a call to it
+    is stuck, it has no backend, the Mac is in a dark wake, or it refused the
+    read. The credentials are probably stored, and nothing was sent."""
 
 
 class CredentialsRefused(FetchError):
@@ -142,8 +146,7 @@ class IvRank:
 
 #: tastytrade's `time-of-day` codes, in the words the watchlist prints for a
 #: release's timing (`earnings.Earnings.timing`).
-_TIME_OF_DAY = {"BTO": "before open", "DMT": "during market hours",
-                "AMC": "after close"}
+_TIME_OF_DAY = {"BTO": BEFORE_OPEN, "DMT": DURING_HOURS, "AMC": AFTER_CLOSE}
 
 
 @dataclass(frozen=True)
@@ -154,7 +157,7 @@ class EarningsReport:
     #: the most recent one, so this can be in the past: the caller, which knows
     #: what today is, decides whether it is still a date to show.
     day: str
-    #: "before open", "during market hours", "after close", or None when
+    #: `earnings.BEFORE_OPEN`, `DURING_HOURS` or `AFTER_CLOSE`, or None when
     #: tastytrade does not say. The only sign in the reply of how firm the date
     #: is: see the module docstring. Its `estimated` flag is not carried, because
     #: it was false on every row measured.
@@ -163,66 +166,28 @@ class EarningsReport:
 
 # --- the credential ------------------------------------------------------------
 
-#: Held by the one keyring call allowed at a time, until it returns. A keychain
-#: waiting on a prompt nobody answers never lets its call finish, so a thread per
-#: call would leak one per watchlist refresh; this way a stuck call costs one
-#: thread, and every later call waits its deadline out and says so.
-_KEYRING_BUSY = threading.Lock()
+#: The entry, read and written by `keychain`'s bounded calls, so it answers each
+#: state of the keyring as the Flex token's does, under the same account and the
+#: same deadlines.
+_ENTRY = keychain.Entry(KEYRING_SERVICE, what="the tastytrade credentials",
+                        noun="tastytrade credentials", asked="tastytrade")
 
 
-def keyring_account() -> str:
-    """The account the entry is filed under: the OS user, as the Flex token's is
-    (`keychain.keyring_account`)."""
-    return getpass.getuser()
+def read_credentials(*, timeout_s: float) -> Credentials:
+    """The stored client secret and refresh token, under `keychain.keyring_account()`.
 
-
-def _keyring_call[T](work: Callable[[], T], timeout_s: float, *, detail: bool) -> T:
-    """Run one keyring call with a deadline, on a daemon thread.
-
-    A daemon, so a call still blocked in the OS cannot keep the process alive:
-    Python cannot interrupt a thread blocked in a syscall, so the deadline has to
-    be a wait on another thread.
-
-    `detail` adds the backend's own message to a refusal. Off for a write: a
-    backend that echoes what it was handed would put the secret in the message.
+    Raises `CredentialsMissing` when nothing is stored, `CredentialsUnusable`
+    when what is stored is not a pair, and `CredentialsUnreadable`, in
+    `keychain.read`'s words, when the keyring could not be read.
     """
-    deadline = time.monotonic() + timeout_s
-    stuck = (f"the OS keyring did not answer within {timeout_s:g}s, usually because "
-             f"it is waiting for you to unlock it. Check for a system prompt and try "
-             f"again; if none is showing, a restart clears it")
-    if not _KEYRING_BUSY.acquire(timeout=timeout_s):
-        raise CredentialsUnreadable(stuck)
-    outcome: list[tuple[bool, Any]] = []
-
-    def run() -> None:
-        try:
-            outcome.append((True, work()))
-        except Exception as exc:  # handed to the caller below
-            outcome.append((False, exc))
-        finally:
-            _KEYRING_BUSY.release()
-
-    worker = threading.Thread(target=run, name="tastytrade-keyring", daemon=True)
-    worker.start()
-    worker.join(max(0.0, deadline - time.monotonic()))
-    if not outcome:
-        raise CredentialsUnreadable(stuck)
-    answered, value = outcome[0]
-    if not answered:
-        why = f"{type(value).__name__}: {value}" if detail else type(value).__name__
-        raise CredentialsUnreadable(f"the OS keyring refused the call ({why})") from None
-    return value
-
-
-def read_credentials(*, timeout_s: float = KEYRING_TIMEOUT_S) -> Credentials:
-    """The stored client secret and refresh token, under `keyring_account()`.
-
-    Raises `CredentialsMissing` when nothing usable is stored and
-    `CredentialsUnreadable` when the keyring did not answer.
-    """
-    account = keyring_account()
-    stored = _keyring_call(
-        lambda: keyring.get_password(KEYRING_SERVICE, account), timeout_s, detail=True)
+    try:
+        stored = keychain.read(_ENTRY, timeout_s=timeout_s)
+    except (keychain.TokenUnreadable, keychain.KeychainAsleep) as exc:
+        raise CredentialsUnreadable(str(exc)) from None
+    except Exception as exc:  # the backend's own refusal, raised as itself
+        # Its type only: words nobody here wrote may quote what the entry holds.
+        raise CredentialsUnreadable(
+            f"the OS keyring refused the read ({type(exc).__name__})") from None
     if not stored:
         raise CredentialsMissing(_MISSING)
     try:
@@ -232,7 +197,7 @@ def read_credentials(*, timeout_s: float = KEYRING_TIMEOUT_S) -> Credentials:
     secret = parsed.get("client_secret") if isinstance(parsed, dict) else None
     token = parsed.get("refresh_token") if isinstance(parsed, dict) else None
     if not (isinstance(secret, str) and secret and isinstance(token, str) and token):
-        raise CredentialsMissing(
+        raise CredentialsUnusable(
             "the keyring's tastytrade entry is not one this journal wrote: save "
             "the client secret and the refresh token again in Settings")
     return Credentials(client_secret=secret, refresh_token=token)
@@ -255,21 +220,20 @@ def secret_problem(value: str, what: str) -> str | None:
     return None
 
 
-def write_credentials(creds: Credentials, *, timeout_s: float = KEYRING_TIMEOUT_S) -> str:
+def write_credentials(creds: Credentials, *, timeout_s: float) -> str:
     """Store both secrets in the OS keyring. Returns the account they are under.
 
-    Nothing here echoes, logs or returns either value. A session built on the
-    previous pair is forgotten, so the next request uses these. Raises
-    `CredentialsUnreadable` when the keyring refused the write or did not answer.
+    Nothing here echoes, logs or returns either value (`keychain.write`). A
+    session built on the previous pair is forgotten, so the next request uses
+    these. Raises `config.Refused` of kind `keyring`, as the Flex token's write
+    does, when the keyring refused the write or did not answer.
     """
     stored = json.dumps({"client_secret": creds.client_secret,
                          "refresh_token": creds.refresh_token})
-    account = keyring_account()
-    _keyring_call(
-        lambda: keyring.set_password(KEYRING_SERVICE, account, stored),
-        timeout_s, detail=False)
+    keychain.write(_ENTRY, stored, timeout_s=timeout_s,
+                   withheld=(creds.client_secret, creds.refresh_token))
     forget_session()
-    return account
+    return keychain.keyring_account()
 
 
 # --- the session ---------------------------------------------------------------
@@ -280,7 +244,8 @@ class _Session:
 
     The lock guards these fields only and is never held across a request or a
     keyring call, so a save is not kept waiting behind a slow exchange. Two
-    refreshes at once each exchange; both tokens work.
+    refreshes at once each exchange; both tokens work. An exchange begun before a
+    save stores nothing (`generation`): what it learnt is of the pair replaced.
     """
 
     def __init__(self) -> None:
@@ -289,16 +254,20 @@ class _Session:
         self.expires = 0.0
         #: (when, which error, its message) for missing or refused credentials.
         self.setup: tuple[float, type[FetchError], str] | None = None
+        #: How many times the session was forgotten (`forget_session`).
+        self.generation = 0
 
 
 _SESSION = _Session()
 
 
 def forget_session() -> None:
-    """Drop the access token and any remembered setup problem."""
+    """Drop the access token and any remembered setup problem, and whatever an
+    exchange still out learns."""
     with _SESSION.lock:
         _SESSION.token = None
         _SESSION.setup = None
+        _SESSION.generation += 1
 
 
 def _access_token(*, fresh: bool = False) -> str:
@@ -313,17 +282,21 @@ def _access_token(*, fresh: bool = False) -> str:
         if _SESSION.setup and now - _SESSION.setup[0] < SETUP_RECHECK_S:
             _when, error, message = _SESSION.setup
             raise error(message)
+        generation = _SESSION.generation
     try:
-        token, lifetime_s = exchange(read_credentials())
+        token, lifetime_s = exchange(
+            read_credentials(timeout_s=keychain.KEYRING_REFRESH_TIMEOUT_S))
     except (CredentialsMissing, CredentialsRefused) as exc:
         with _SESSION.lock:
-            _SESSION.token = None
-            _SESSION.setup = (now, type(exc), str(exc))
+            if _SESSION.generation == generation:
+                _SESSION.token = None
+                _SESSION.setup = (now, type(exc), str(exc))
         raise
     with _SESSION.lock:
-        _SESSION.token = token
-        _SESSION.expires = time.monotonic() + max(0.0, lifetime_s - _EXPIRY_MARGIN_S)
-        _SESSION.setup = None
+        if _SESSION.generation == generation:
+            _SESSION.token = token
+            _SESSION.expires = time.monotonic() + max(0.0, lifetime_s - _EXPIRY_MARGIN_S)
+            _SESSION.setup = None
     return token
 
 
@@ -365,15 +338,14 @@ def _theirs(symbol: str) -> str:
 
 def _number(value: Any) -> float | None:
     """A finite float, or None. tastytrade sends its decimals as JSON strings,
-    which `net.number` does not read. Booleans are not numbers here, for `bool`
-    being an `int`."""
-    if isinstance(value, bool) or not isinstance(value, int | float | str):
-        return None
-    try:
-        number = float(value)
-    except ValueError:
-        return None
-    return number if math.isfinite(number) else None
+    which `net.number` does not read, so a string is read here and the rest is
+    `net.number`'s."""
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    return number(value)
 
 
 def _epoch(value: Any) -> int | None:
@@ -444,15 +416,11 @@ def parse_reports(payload: Any,
         if not isinstance(report, dict) or report.get("visible") is False:
             continue
         day = report.get("expected-report-date")
-        if not isinstance(day, str):
-            continue
-        try:
-            date.fromisoformat(day)
-        except ValueError:
+        if (parsed := parse_day(day if isinstance(day, str) else None)) is None:
             continue
         timing = _TIME_OF_DAY.get(str(report.get("time-of-day") or "").upper())
         for symbol in _ours(item, asked):
-            out[symbol] = EarningsReport(day=day, timing=timing)
+            out[symbol] = EarningsReport(day=parsed.isoformat(), timing=timing)
     return out
 
 
@@ -476,7 +444,8 @@ def _metrics(names: list[str]) -> Any:
         # exchange, then the answer stands.
         return ask(_access_token(fresh=True))
     except FetchError as exc:
-        if exc.status == 403:
+        # A 403 from the exchange is a refused pair, already worded as one.
+        if exc.status == 403 and not isinstance(exc, CredentialsRefused):
             raise CredentialsRefused(
                 "tastytrade answered that this grant may not read market metrics "
                 "(HTTP 403): the OAuth client needs the read scope. Create a grant "

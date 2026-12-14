@@ -941,7 +941,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--earnings", metavar="YYYY-MM-DD",
                    help="the next earnings date for the symbols named, as YOU "
                         "know it; it wins over the date the page fetches from "
-                        "Nasdaq. Pass '' to remove a date")
+                        "Nasdaq or tastytrade. Pass '' to remove a date")
     for side in ("above", "below"):
         p.add_argument(f"--alert-{side}", metavar="PRICE",
                        help=f"ring the page's bell when the price is {side} this level;"

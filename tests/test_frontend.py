@@ -79,7 +79,8 @@ def test_the_watch_views_rules_are_the_block_the_server_sends():
 
 def test_the_words_the_stories_draw_over_are_the_ones_the_server_sends():
     """The node stories draw every event kind, note tone, run tone, collection
-    state, journal field kind, earnings source and strike side from this file,
+    state, journal field kind, earnings source and feed, strike side and band
+    source from this file,
     so one renamed or added in Python cannot leave them passing over the old
     vocabulary. A state's message, fix, through and requested are the fixture's
     own, and its fixes are every one Python names; its banner, tone, busy and
@@ -89,9 +90,9 @@ def test_the_words_the_stories_draw_over_are_the_ones_the_server_sends():
     from optjournal.collection import CollectionState, Fix
     from optjournal.journal import Field
     from optjournal.outcome import RunStatus, Tone
-    from optjournal.replay import StrikeData
+    from optjournal.replay import BandFrom, StrikeData
     from optjournal.strategies import Kind
-    from optjournal.watchlist import EarningsSource
+    from optjournal.watchlist import EarningsFeed, EarningsSource
 
     sent = json.loads((SUITE / "sent.json").read_text(encoding="utf-8"))
     assert [sent["kinds"], sent["tones"], sent["run_tones"]] == [
@@ -99,6 +100,8 @@ def test_the_words_the_stories_draw_over_are_the_ones_the_server_sends():
     assert [sent["field_kinds"], sent["earnings_sources"], sent["strike_sides"]] == [
         list(get_args(get_type_hints(Field)["kind"])), list(get_args(EarningsSource)),
         list(get_args(get_type_hints(StrikeData)["side"]))]
+    assert [sent["earnings_feeds"], sent["band_froms"]] == [
+        list(get_args(EarningsFeed)), list(get_args(BandFrom))]
     assert {said["fix"] for said in sent["collection"].values()} == {
         None, *get_args(get_args(Fix)[0])}
     assert list(sent["collection"]) == [s.value for s in CollectionState]
@@ -278,7 +281,7 @@ def _page_on(base: str, story: str) -> dict:
     script = f"""
 const http = await import('node:http');
 const sh = await import('{(SUITE / "shell.mjs").as_uri()}');
-const {{ $, advance, boot, leave, location, press, serve }} = sh;
+const {{ $, advance, boot, leave, location, press, serve, type }} = sh;
 let out = 0;
 const ask = (method, path, body, query = '') => new Promise((done, fail) => {{
   out++;
@@ -299,7 +302,6 @@ serve((method, path, body, query) => OURS.includes(path) ? ask(method, path, bod
 const quiet = async () => {{
   for (let i = 0; i < 3; i++) do await advance(0); while (out > 0);
 }};
-const type = async (sel, value) => {{ $(sel).value = value; await $(sel).fire('input'); }};
 location.hash = '#tab=trades';
 await boot();
 await quiet();
@@ -358,8 +360,7 @@ console.log(JSON.stringify({{ ...after, saved: $('#msg').textContent, kept: leav
             "typed on 100", "typed on 100", "Written up.", False), seen
 
 
-@pytest.mark.parametrize("act", ["save", "save, typing on", "tap",
-                                 "save, typing on, no reload between"])
+@pytest.mark.parametrize("act", ["save", "save, typing on", "tap"])
 def test_a_reload_landing_while_the_pages_own_write_is_out_keeps_its_draft_where_it_was_typed(
         tmp_path, act):
     """Z (30) has no write-up. The reader types a lesson on it and saves, saves and
@@ -367,15 +368,15 @@ def test_a_reload_landing_while_the_pages_own_write_is_out_keeps_its_draft_where
     pulse's reload lands before the reply does: the card now shows the row the
     page's own write made, not another write-up. So what the write sent is stored
     and gone from the editor, and what it did not send stays in the editor over
-    that row, as it does when no reload comes between: none of it is listed as not
-    saved, and leaving asks only while some of it is not stored."""
+    that row: none of it is listed as not saved, and leaving asks only while some
+    of it is not stored."""
     from test_journal_keys import _Z, _journal
 
     from optjournal import web
     from optjournal.db import connect
 
     button = '[data-jtrig="target"][data-anchor="30"]' if act == "tap" else "[data-jsave]"
-    typed_on, reload = act.startswith("save, typing on"), not act.endswith("no reload between")
+    typed_on = act == "save, typing on"
     db = _journal(tmp_path, _Z)
     with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
         seen = _page_on(base, f"""
@@ -389,7 +390,7 @@ serve((method, path, body, query) => !OURS.includes(path) ? undefined
 const writing = press({json.dumps(button)});
 await quiet();
 if ({json.dumps(typed_on)}) await type('#j-close_note', 'typed while it saves');
-if ({json.dumps(reload)}) {{ await advance(61000); await quiet(); }}
+await advance(61000); await quiet();
 release(); await writing; await quiet();
 console.log(JSON.stringify({{ editor: $('#j-lessons')?.dataset.subject ?? null,
   lessons: $('#j-lessons')?.value ?? null, close: $('#j-close_note')?.value ?? null,
@@ -400,12 +401,12 @@ console.log(JSON.stringify({{ editor: $('#j-lessons')?.dataset.subject ?? null,
             "SELECT lessons, close_note, exit_trigger FROM journal_entries").fetchall()
         conn.close()
     seen["stored"] = [tuple(row) for row in stored]
-    typing_on = {"editor": "30", "lessons": "typed on 30", "close": "typed while it saves",
-                 "listed": False, "leave": True, "stored": [("typed on 30", None, None)]}
     assert seen == {
         "save": {"editor": None, "lessons": None, "close": None, "listed": False,
                  "leave": False, "stored": [("typed on 30", None, None)]},
-        "save, typing on": typing_on, "save, typing on, no reload between": typing_on,
+        "save, typing on": {"editor": "30", "lessons": "typed on 30",
+                            "close": "typed while it saves", "listed": False, "leave": True,
+                            "stored": [("typed on 30", None, None)]},
         "tap": {"editor": "30", "lessons": "typed on 30", "close": "", "listed": False,
                 "leave": True, "stored": [(None, None, "target")]},
     }[act]

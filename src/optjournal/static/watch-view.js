@@ -29,10 +29,10 @@ import {$, S, STALE, api, jobDoes, once, pending} from './state.js';
  * `realised_vol` and `rv_rank` are REALISED, and every label here says so. This
  * journal computes no implied vol for a symbol it does not hold: that is solved
  * from an OPTION's own closes, and a watched name has none (see vol.py). The IV
- * rank is CBOE's, fetched with the quotes (iv.py). Its cut (`iv.IVR_HIGH`) is the
- * reader's own screening line on implied vol, and no threshold here carries it
- * onto the realised rank, which would be a mislabel in a threshold rather than in
- * a value (`vol.RANK_BANDS_SOURCE`).
+ * rank is tastytrade's, fetched with the quotes (`watchlist._iv_ranks`, tasty.py).
+ * Its cut (`iv.IVR_HIGH`) is the reader's own screening line on implied vol, and
+ * no threshold here carries it onto the realised rank, which would be a mislabel
+ * in a threshold rather than in a value (`vol.RANK_BANDS_SOURCE`).
  */
 
 /* The Watchlist's own state. */
@@ -294,8 +294,8 @@ const wranked=()=>S.state.watchlist.some(w=>ivrOf(w.symbol));
  * EARNINGS IS THE EXCEPTION: "out" hides the rows reporting within WEARN_SOON days
  * and keeps a row with no date, since an unknown date is not a known-clear one.
  * "in" keeps only the rows reporting within WEARN_SOON days. The date is the one in
- * force (`earnings_date`: the one you recorded, else Nasdaq's from Zacks). Both go
- * through `earningsSoon`, whose `null >= 0` trap is node-tested. */
+ * force (`earnings_date`: the one you recorded, else Nasdaq's, else tastytrade's).
+ * Both go through `earningsSoon`, whose `null >= 0` trap is node-tested. */
 function watchRows(){
   const ws=S.state.watchlist;
   const qs=W.quotes||{};
@@ -507,7 +507,7 @@ function whist(w,wr){
   return `<svg class="whbars" viewBox="0 0 ${WHIST.w} ${WHIST.h}" role="img"
     aria-label="${esc(`last ${wr.bx_history_said} daily readings: `+w.bx_recent.map(v=>
       v==null?'none':num(v,1)).join(', '))}">${bars.map(hb=>`<path class="whb ${
-      hb.pos?'pos':'neg'}${hb.strong?' strong':''}" d="${hb.d}"/>`).join('')}</svg>`;
+      signedNum(hb.value,1).cls}${hb.strong?' strong':''}" d="${hb.d}"/>`).join('')}</svg>`;
 }
 
 /* THE METER: one reading placed on the indicator's own fixed scale.
@@ -544,7 +544,7 @@ function wmeter(w,wr){
     <rect x="${box.x}" y="6" width="${box.w}" height="7" rx="3.5"
       fill="url(#wmg)"/>
     <line class="wmzero" x1="${mid}" y1="3" x2="${mid}" y2="16"/>
-    <circle class="wmknob ${w.bx_daily>0?'pos':w.bx_daily<0?'neg':''}"
+    <circle class="wmknob ${signedNum(w.bx_daily,1).cls}"
       cx="${knob.toFixed(2)}" cy="9.5" r="5"/>
     <text class="wmend fig" x="${box.x}" y="28">${num(box.lo,0)}</text>
     <text class="wmend wmr fig" x="${box.x+box.w}" y="28">+${
@@ -635,8 +635,8 @@ function watchDetail(w){
     `<div class="wvolrow">${wring(w,wr)}<div>
       ${kv('ivr · iv rank, 1y',ivr?num(ivr.rank,1):wdash(ivrWhy(w.symbol)),
         ivr?`${ivr.iv_index==null?'':`implied vol is ${num(ivr.iv_index,1)}%. `}`
-          +`${wr.ivr_source}${ivr.as_of==null||W.quotesAt==null?'':`, updated ${
-            ago(Math.max(0,W.quotesAt-ivr.as_of))}`}`:ivrWhy(w.symbol))}
+          +`${wr.ivr_source}${ivr.as_of==null?'':`, ${whenFetched(ivr.as_of,W.quotesAt)}`}`
+          :ivrWhy(w.symbol))}
       ${kv('realised vol',w.realised_vol==null?wdash(w.realised_vol_why)
         :num(w.realised_vol,1)+'%',
         'annualised from the stored daily closes: what the stock DID, where IV '
@@ -702,7 +702,7 @@ export function watchlist(){
     <div class="wtitle"><h2>Watchlist</h2><span class="pill warn gap">BETA</span>
       <button id="wquote" class="btn wrefresh${asking?' busy':''}" title="Refresh prices and IV ranks"
         aria-label="Refresh prices and IV ranks"${asking?' disabled':''}>${wicon('refresh')}</button>${
-        quoteNote()}${W.ivr&&W.ivr.setup?`<button class="btn sm" data-settings
+        quoteNote()}${W.ivr&&W.ivr.setup?`<button class="btn sm" data-settings="ttsecret"
           title="${esc(W.ivr.setup)}">IV rank: connect tastytrade</button>`:''}</div>
     <div class="wshow fig dim">${ws.length?`${watchRows().length} of ${ws.length}`:''}</div>
   </div>`;
@@ -748,12 +748,16 @@ function quoteNote(){
   const ages=Object.values(W.quotes).map(wq=>wq.at).filter(a=>a!=null);
   if(!ages.length) return `<span class="dim wnote">no quote came back</span>`;
   const newest=Math.max.apply(null,ages);
-  /* A quote stamped no later than the last close IS that close, so it is dated
-     rather than aged: "22h ago" invites reading a stale number as nearly current. */
-  const when=newest>lastClose()?ago(meta-newest):null;
-  return `<span class="dim wnote" title="${esc(`quotes fetched ${utcStamp(newest)}`)}">${esc(when
-      ?`updated ${when}`:`${shortDay(etDay(newest))} close`)}</span>`;
+  return `<span class="dim wnote" title="${esc(`quotes fetched ${utcStamp(newest)}`)}">${esc(
+    whenFetched(newest,meta))}</span>`;
 }
+
+/* A fetched figure's stamp `at` in words, as of `asked`, the server's clock when
+   the reply was asked for: the quotes' and an IV rank's alike. One stamped no
+   later than the last close IS that close, so it is dated rather than aged:
+   "22h ago" invites reading a stale number as nearly current. */
+const whenFetched=(at,asked)=>at>lastClose()?`updated ${ago(asked-at)}`
+  :`${shortDay(etDay(at))} close`;
 
 /* Quotes for an open Watchlist: on its first view, so the tab is useful without
    a click, and every `QUOTES_EVERY_MIN` while it stays open and visible, so a tab left
@@ -839,7 +843,7 @@ export function loadQuotes(announce,ctx){
          never asked and `{}` means asked-and-nothing-came-back, and `ivrWhy` words
          a dash differently for each. */
       W.ivr={ranks:qres.ranks,unranked:qres.unranked,ranks_failed:qres.ranks_failed,
-        setup:qres.ranks_setup??null};
+        setup:qres.ranks_setup};
       removedWhileAsking.forEach(forget);
       if(qres.earnings_asked) await ctx.load();
       if(qres.failed.length)

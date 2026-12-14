@@ -17,8 +17,11 @@ import threading
 import urllib.error
 
 import pytest
+from keyring.errors import KeyringError, NoKeyringError, PasswordSetError
+from test_keychain import _drain
 
-from optjournal import net, tasty
+from optjournal import config, keychain, net, tasty
+from optjournal.config import Refused
 from optjournal.net import FetchError, Malformed
 from optjournal.tasty import (
     Credentials,
@@ -78,10 +81,15 @@ def _a_session_per_test():
 
 @pytest.fixture
 def ring(monkeypatch):
-    """The module's own keyring calls, over a dict, filed under one account."""
+    """The keyring calls `keychain` makes, over a dict, filed under one account.
+    Through the fake's own methods at each call, so a test can replace one."""
     fake = _Ring()
-    monkeypatch.setattr(tasty, "keyring", fake)
-    monkeypatch.setattr(tasty, "keyring_account", lambda: "me")
+    monkeypatch.setattr(keychain.keyring, "get_password",
+                        lambda service, account: fake.get_password(service, account))
+    monkeypatch.setattr(keychain.keyring, "set_password",
+                        lambda service, account, value: fake.set_password(
+                            service, account, value))
+    monkeypatch.setattr(keychain, "keyring_account", lambda: "me")
     return fake
 
 
@@ -223,6 +231,9 @@ def test_an_earnings_report_is_read_with_its_date_and_its_release_time():
     {"expected-report-date": None},
     {"expected-report-date": "soon"},
     {"expected-report-date": 20261214},
+    # Days `date.fromisoformat` reads and the watchlist cannot count down to.
+    {"expected-report-date": "20261214"},
+    {"expected-report-date": "2026-W51-1"},
     # A fund, as the live reply sends SPY.
     {"estimated": False, "late-flag": 0, "visible": False},
     # tastytrade's own word for a report it does not show.
@@ -239,7 +250,8 @@ def test_a_release_time_code_nobody_knows_is_no_release_time():
     assert got["AMD"].timing is None
 
 
-def test_earnings_ride_the_same_request_as_the_ranks(stored, tastytrade, monkeypatch):
+def test_the_earnings_are_asked_with_the_token_the_ranks_were(
+        stored, tastytrade, monkeypatch):
     """One `/market-metrics` request per ask, with the token already in hand."""
     fetch_ranks(["SPY"])
     monkeypatch.setattr(tasty, "parse_reports", lambda payload, asked: {"SPY": "read"})
@@ -253,7 +265,7 @@ def test_earnings_ride_the_same_request_as_the_ranks(stored, tastytrade, monkeyp
 @pytest.fixture
 def stored(ring):
     """A machine with the pair saved under the current user."""
-    write_credentials(Credentials(SECRET, REFRESH))
+    write_credentials(Credentials(SECRET, REFRESH), timeout_s=1)
     return ring
 
 
@@ -270,7 +282,8 @@ def test_one_request_ranks_the_whole_watchlist_with_a_token_from_the_stored_pair
                     "client_secret": SECRET}
     assert asked == "https://api.tastyworks.com/market-metrics?symbols=BRK%2FB,SPCX,SPY"
     assert auth == "Bearer access-1"
-    assert agent == agent2 == "optjournal/1.0", "tastytrade rejects a request without one"
+    assert agent == agent2 == f"optjournal/{config.current_version()}", (
+        "tastytrade rejects a request without one, and asks for the product's version")
     assert got["SPY"] == IvRank(rank=pytest.approx(45.67), iv_index=pytest.approx(18.24),
                                 as_of=1796914123)
 
@@ -314,12 +327,13 @@ def test_a_refused_pair_is_remembered_until_new_ones_are_saved(
     tastytrade.token_status = [status]
     with pytest.raises(CredentialsRefused) as refused:
         fetch_ranks(["SPY"])
-    assert "Settings" in str(refused.value)
+    assert "refused the saved credentials" in str(refused.value), (
+        "the first refresh after the refusal names another cause")
     assert SECRET not in str(refused.value), "the reply's body reached the message"
     with pytest.raises(CredentialsRefused):
         fetch_ranks(["SPY"])
     assert tastytrade.exchanges() == 1, "the refused pair was sent again"
-    write_credentials(Credentials("a-new-secret", "a-new-refresh-token"))
+    write_credentials(Credentials("a-new-secret", "a-new-refresh-token"), timeout_s=1)
     assert "SPY" in fetch_ranks(["SPY"])
     assert tastytrade.seen[-2][2]["client_secret"] == "a-new-secret"
 
@@ -332,19 +346,18 @@ def test_no_stored_pair_is_remembered_until_one_is_saved(ring, tastytrade):
             fetch_ranks(["SPY"])
     assert "Settings" in str(missing.value)
     assert (ring.reads, tastytrade.seen) == (1, [])
-    write_credentials(Credentials(SECRET, REFRESH))
+    write_credentials(Credentials(SECRET, REFRESH), timeout_s=1)
     assert "SPY" in fetch_ranks(["SPY"])
 
 
-@pytest.mark.parametrize(("status", "refused"), [(500, False), (429, False)])
-def test_a_token_exchange_that_failed_is_not_a_refusal(stored, tastytrade,
-                                                       status, refused):
+@pytest.mark.parametrize("status", [500, 429])
+def test_a_token_exchange_that_failed_is_not_a_refusal(stored, tastytrade, status):
     """tastytrade having a bad minute must not tell the reader to make a new
     grant, and must be asked again on the next refresh."""
     tastytrade.token_status = [status]
     with pytest.raises(FetchError) as failed:
         fetch_ranks(["SPY"])
-    assert isinstance(failed.value, CredentialsRefused) is refused
+    assert not isinstance(failed.value, CredentialsRefused)
     assert "SPY" in fetch_ranks(["SPY"]), "a failure was remembered as a refusal"
 
 
@@ -360,14 +373,31 @@ def test_no_symbols_asks_nothing(stored, tastytrade):
     assert tastytrade.seen == []
 
 
+def test_a_share_class_is_ranked_whichever_way_the_watchlist_spells_it(stored, tastytrade):
+    """tastytrade spells a share class `BRK/B`, where the watchlist holds `BRK.B`
+    or `BRK-B`: one symbol, asked once, answered under each spelling."""
+    got = fetch_ranks(["BRK-B", "BRK.B"])
+    assert sorted(got) == ["BRK-B", "BRK.B"]
+    assert tastytrade.asks() == ["https://api.tastyworks.com/market-metrics?symbols=BRK%2FB"]
+
+
+def test_a_long_watchlist_is_asked_in_requests_of_fifty_each_symbol_once(
+        stored, tastytrade):
+    names = [f"S{n:02d}" for n in range(61)]
+    fetch_ranks(names)
+    asked = [url.split("symbols=")[1].split(",") for url in tastytrade.asks()]
+    assert [len(part) for part in asked] == [50, 11]
+    assert sorted(sum(asked, [])) == names
+
+
 # --- the credential ------------------------------------------------------------
 
 
 def test_both_secrets_are_one_keyring_entry_and_read_back_whole(ring):
     """One entry, so the keychain asks once."""
-    assert write_credentials(Credentials(SECRET, REFRESH)) == "me"
+    assert write_credentials(Credentials(SECRET, REFRESH), timeout_s=1) == "me"
     assert list(ring.held) == [("tastytrade-oauth", "me")]
-    got = read_credentials()
+    got = read_credentials(timeout_s=1)
     assert (got.client_secret, got.refresh_token) == (SECRET, REFRESH)
 
 
@@ -398,7 +428,7 @@ def test_an_entry_this_journal_did_not_write_reads_as_missing(ring, held):
     if held is not None:
         ring.held[("tastytrade-oauth", "me")] = held
     with pytest.raises(CredentialsMissing):
-        read_credentials()
+        read_credentials(timeout_s=1)
 
 
 def test_a_keychain_that_never_answers_costs_one_thread_and_a_deadline(ring, monkeypatch):
@@ -419,25 +449,170 @@ def test_a_keychain_that_never_answers_costs_one_thread_and_a_deadline(ring, mon
                 read_credentials(timeout_s=0.2)
         assert started == [1], "a second keyring call was started behind a stuck one"
     finally:
-        release.set()
-    # The stuck call has returned, so the keyring is usable again.
-    for _ in range(50):
-        if tasty._KEYRING_BUSY.acquire(timeout=0.1):
-            tasty._KEYRING_BUSY.release()
-            break
+        _drain(release)
     with pytest.raises(CredentialsMissing):
-        read_credentials()
+        read_credentials(timeout_s=1)
 
 
 def test_a_keyring_that_refuses_a_write_does_not_quote_what_it_was_handed(
         ring, monkeypatch):
     """A backend that echoes its input into its exception would put the secret
-    in the reply and the log."""
+    in the reply and the log. Its own words are kept, the values withheld."""
     def echo(service, account, value):
         raise RuntimeError(f"cannot store {value}")
 
-    monkeypatch.setattr(ring, "set_password", echo)
-    with pytest.raises(CredentialsUnreadable) as refused:
-        write_credentials(Credentials(SECRET, REFRESH))
-    assert SECRET not in str(refused.value) and REFRESH not in str(refused.value)
+    monkeypatch.setattr(keychain.keyring, "set_password", echo)
+    with pytest.raises(Refused) as refused:
+        write_credentials(Credentials(SECRET, REFRESH), timeout_s=2)
+    message = str(refused.value)
+    assert (refused.value.kind, message.count("cannot store")) == ("keyring", 1), message
+    assert SECRET not in message and REFRESH not in message, message
     assert refused.value.__cause__ is None, "the backend's message rides the traceback"
+
+
+# --- the keyring's states, answered as the Flex token's are ---------------------
+
+
+def _raising(exc: Exception):
+    def call(*_args):
+        raise exc
+
+    return call
+
+
+def _macos(cls: type[Exception], text: str, status: int) -> Exception:
+    """A keyring error as `keyring.backends.macOS` raises it, from the
+    `api.Error` that carries the keychain's status."""
+    error = cls(text)
+    error.__cause__ = Exception(status, "Unknown Error")
+    return error
+
+
+def test_an_entry_another_program_made_names_the_one_command_that_frees_it(monkeypatch):
+    """macOS will not let this program replace an item another program created
+    (errSecInvalidOwnerEdit), and its error names neither that nor the remedy."""
+    monkeypatch.setattr(keychain.keyring, "set_password", _raising(
+        _macos(PasswordSetError, "Can't store password on keychain", -25244)))
+    with pytest.raises(Refused) as refused:
+        write_credentials(Credentials(SECRET, REFRESH), timeout_s=2)
+    message = str(refused.value)
+    assert refused.value.kind == "keyring"
+    assert "errSecInvalidOwnerEdit" in message, message
+    assert (f"security delete-generic-password -s tastytrade-oauth "
+            f"-a {keychain.keyring_account()}") in message, message
+
+
+def test_a_keyring_with_no_backend_says_so_in_its_own_words(monkeypatch):
+    """keyring's own message says what to install, so it is passed on, and a read
+    says nothing was sent rather than that nothing is stored."""
+    hint = "No recommended backend was available. Install the keyrings.alt package"
+    monkeypatch.setattr(keychain.keyring, "set_password", _raising(NoKeyringError(hint)))
+    monkeypatch.setattr(keychain.keyring, "get_password", _raising(NoKeyringError(hint)))
+    with pytest.raises(Refused, match="keyrings.alt"):
+        write_credentials(Credentials(SECRET, REFRESH), timeout_s=2)
+    with pytest.raises(CredentialsUnreadable) as unread:
+        read_credentials(timeout_s=2)
+    message = str(unread.value)
+    assert "could not be reached" in message and "keyrings.alt" in message, message
+    assert "nothing was sent to tastytrade" in message, message
+
+
+def test_a_dark_wake_is_the_keychain_asleep(monkeypatch):
+    """macOS refuses every keychain read in a dark wake (errSecInDarkWake), and
+    nothing is wrong with what is stored."""
+    monkeypatch.setattr(keychain.keyring, "get_password", _raising(
+        _macos(KeyringError, "Can't get password from keychain", -25320)))
+    with pytest.raises(CredentialsUnreadable, match="while the Mac sleeps"):
+        read_credentials(timeout_s=2)
+
+
+def test_a_save_behind_a_stuck_read_is_stored_and_read_back_at_once(monkeypatch):
+    """A keychain stuck on one read does not refuse every save until it returns:
+    a write waits only on writes, and once it lands the next read asks again."""
+    release, calls = threading.Event(), []
+    stored: dict[tuple[str, str], str] = {}
+
+    def get_password(service, account):
+        calls.append(1)
+        if len(calls) == 1:
+            release.wait(10)
+        return stored.get((service, account))
+
+    monkeypatch.setattr(keychain.keyring, "get_password", get_password)
+    monkeypatch.setattr(keychain.keyring, "set_password",
+                        lambda service, account, value: stored.__setitem__(
+                            (service, account), value))
+    try:
+        with pytest.raises(CredentialsUnreadable, match="did not answer"):
+            read_credentials(timeout_s=0.1)
+        write_credentials(Credentials(SECRET, REFRESH), timeout_s=0.5)
+        got = read_credentials(timeout_s=1)
+    finally:
+        _drain(release)
+    assert (got.client_secret, got.refresh_token) == (SECRET, REFRESH)
+
+
+_PART_SECRET, _PART_REFRESH = "client-secret-abcdefghij", "refresh-token-klmnopqrst"
+
+
+def _no_run_of(secret: str, said: str) -> bool:
+    return not any(secret[at:at + 8] in said for at in range(len(secret) - 7))
+
+
+@pytest.mark.parametrize("echo", [lambda v: v[:30] + "...", lambda v: "..." + v[-15:]],
+                         ids=["head", "tail"])
+def test_a_refused_write_quotes_no_part_of_a_secret(monkeypatch, echo):
+    """A backend's refusal may quote what it was handed cut short or escaped, which
+    taking out the exact values does not catch: then its words are not passed on."""
+    def refuse(service, account, value):
+        raise RuntimeError(f"cannot store {echo(value)}")
+
+    monkeypatch.setattr(keychain.keyring, "set_password", refuse)
+    with pytest.raises(Refused) as caught:
+        tasty.write_credentials(tasty.Credentials(_PART_SECRET, _PART_REFRESH), timeout_s=2)
+    said = str(caught.value)
+    assert _no_run_of(_PART_SECRET, said) and _no_run_of(_PART_REFRESH, said), said
+
+
+def test_a_refused_read_names_the_error_and_none_of_its_words(monkeypatch):
+    """A read the backend refuses in its own words reaches every quotes reply
+    (`ranks_setup`), and those words may quote what the entry holds."""
+    def refuse(service, account):
+        raise RuntimeError(f"cannot decode {_PART_SECRET}")
+
+    monkeypatch.setattr(keychain.keyring, "get_password", refuse)
+    with pytest.raises(tasty.CredentialsUnreadable) as caught:
+        tasty.read_credentials(timeout_s=2)
+    said = str(caught.value)
+    assert "RuntimeError" in said and _no_run_of(_PART_SECRET, said), said
+
+
+def test_a_save_landing_while_the_ranks_are_asked_leaves_the_refresh_whole(tmp_path):
+    """A save empties the held ranks so they are asked again with the new pair. A
+    refresh whose request is out then still answers for the symbols it held."""
+    from dataclasses import replace
+
+    from optjournal import watchlist
+    from optjournal.db import open_journal
+    from optjournal.feeds import Feeds
+
+    db = tmp_path / "j.db"
+    with open_journal(db) as conn:
+        conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('SPY', 'x')")
+        conn.commit()
+    feeds = Feeds.offline()
+    asked: list[list[str]] = []
+
+    def ranks(symbols):
+        asked.append(sorted(symbols))
+        if len(asked) == 2:
+            feeds.iv_ranks.clear()
+        return {name: tasty.IvRank(rank=40.0, iv_index=20.0, as_of=None) for name in symbols}
+
+    feeds = replace(feeds, ranks=ranks)
+    watchlist.quotes(db, feeds)
+    with open_journal(db) as conn:
+        conn.execute("INSERT INTO watchlist (symbol, added_at) VALUES ('AAA', 'x')")
+        conn.commit()
+    reply = watchlist.quotes(db, feeds)
+    assert (asked, sorted(reply["ranks"])) == ([["SPY"], ["AAA"]], ["AAA", "SPY"])

@@ -465,7 +465,7 @@ def test_every_tab_writes_dates_and_counts_the_way_a_reader_does(
 def test_an_estimated_close_is_marked_where_its_pnl_shows(tmp_path):
     """Same-session P&L priced from the fills reads as final unless it is marked.
     The Calendar day, the Trades row's Realised and Return, the card's Realised and
-    the event line each
+    the event line's return chip and figure each
     carry a "≈" whose tooltip says the statement replaces it, and a journal with
     no estimate shows none."""
     db, archive = _demo(tmp_path)
@@ -497,9 +497,9 @@ def test_an_estimated_close_is_marked_where_its_pnl_shows(tmp_path):
     why = "Estimated from your fills; the next statement replaces it."
     # Both of the calendar cell's forms, the wide figure and the phone's compact one.
     assert estimated["calendar"] == [why, why], estimated
-    assert estimated["trades"] == [why, why, why, why], (
-        f"the row's Realised and Return, the card's Realised and the event line: "
-        f"{estimated['trades']}")
+    assert estimated["trades"] == [why] * 5, (
+        f"the row's Realised and Return, the card's Realised and the event line's "
+        f"return and figure: {estimated['trades']}")
 
 
 def test_one_tap_shows_in_the_journal_review(tmp_path):

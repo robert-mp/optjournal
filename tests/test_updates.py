@@ -182,10 +182,21 @@ def test_a_git_clone_is_never_updated_from_a_release(tmp_path):
         updates.stage(_release(), root=root)
 
 
-def test_an_unsupervised_server_cannot_restart_so_it_does_not_offer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replaces_itself", [True, False], ids=["posix", "windows"])
+def test_an_install_its_start_file_did_not_open_says_why_it_takes_no_update(
+        tmp_path, monkeypatch, replaces_itself):
+    """Only the launcher puts a staged release in place between two runs, so a
+    `serve` it did not start refuses an update, and says that is why rather than
+    that nothing would start it again: from a shell on macOS or Linux its Restart
+    now starts it again. On Windows nothing would, and its restart is refused in
+    the same words."""
     monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
+    monkeypatch.setattr(config, "REPLACES_ITSELF", replaces_itself)
     why = updates.cannot_apply(_install(tmp_path))
-    assert "Start file" in why and why.endswith("."), why
+    assert why == config.cannot_relaunch()
+    assert ("Start file" in why, "update" in why, why.endswith(".")) == (True, True, True), why
+    assert "nothing would start it again" not in why, why
+    assert config.cannot_restart() == (None if replaces_itself else why)
 
 
 def test_downloads_must_be_https():

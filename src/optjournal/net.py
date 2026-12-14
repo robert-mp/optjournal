@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -83,11 +84,12 @@ def nasdaq_code(payload: dict[str, Any]) -> str | None:
 
 
 def number(value: Any) -> float | None:
-    """A JSON number as a float, or None for anything else: a null, a string, and
-    a boolean, which Python counts as an int and no feed means as a figure."""
+    """A JSON number as a finite float, or None for anything else: a null, a
+    string, a boolean, which Python counts as an int and no feed means as a
+    figure, and the NaN and Infinity Python's `json` reads and no JSON is."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    return float(value)
+    return float(value) if math.isfinite(value) else None
 
 
 def get(url: str, *, what: str, headers: Mapping[str, str] = HEADERS,
@@ -114,7 +116,7 @@ def get(url: str, *, what: str, headers: Mapping[str, str] = HEADERS,
 
 
 def post_json(url: str, payload: Mapping[str, Any], *, what: str,
-              headers: Mapping[str, str] = HEADERS) -> Any:
+              headers: Mapping[str, str]) -> Any:
     """The JSON `url` answers `payload` with, sent as JSON. `get`'s bounds and
     its one family of failures, so a caller that reads a provider's own status
     (a 400 for credentials it refuses) reads it off the same `FetchError`. The

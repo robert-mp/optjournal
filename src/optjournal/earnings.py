@@ -1,7 +1,7 @@
 """The next earnings date for a symbol, from Nasdaq's public analyst endpoint.
 
-A leaf like ``iv`` and ``marketdata``: it knows how to ask and how to read the
-answer. No database, no journal shapes, no page.
+A leaf like ``marketdata``: it knows how to ask and how to read the answer. No
+database, no journal shapes, no page.
 
 WHERE THE DATE COMES FROM. ``api.nasdaq.com/api/analyst/{symbol}/earnings-date``
 answers with Zacks Investment Research's next date, and it says which KIND of date
@@ -39,7 +39,15 @@ from optjournal.net import FetchError, Malformed, get_json, nasdaq_code
 
 _URL = "https://api.nasdaq.com/api/analyst/{symbol}/earnings-date"
 _ON = re.compile(r"report earnings on\s+(\d{2})/(\d{2})/(\d{4})")
-_TIMING = {"before market open": "before open", "after market close": "after close"}
+
+#: When in the day a report is released, in the words the watchlist stores and
+#: prints whichever feed said it: Nasdaq's sentence here, tastytrade's codes in
+#: `tasty`.
+BEFORE_OPEN = "before open"
+DURING_HOURS = "during market hours"
+AFTER_CLOSE = "after close"
+
+_TIMING = {"before market open": BEFORE_OPEN, "after market close": AFTER_CLOSE}
 
 
 @dataclass(frozen=True)
@@ -48,10 +56,10 @@ class Earnings:
 
     #: ISO day, YYYY-MM-DD.
     day: str
-    #: True when the company has announced it; False for Zacks' estimate.
+    #: True when the company has announced it; False for an estimate.
     confirmed: bool
-    #: "before open", "during market hours", "after close", or None when the
-    #: source does not say.
+    #: `BEFORE_OPEN`, `DURING_HOURS` or `AFTER_CLOSE`, or None when the source
+    #: does not say.
     timing: str | None
 
 

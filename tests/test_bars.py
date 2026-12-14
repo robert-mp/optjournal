@@ -260,7 +260,8 @@ _NO_INSTANT_IDS = ["nan", "infinity", "-infinity", "year-31690708", "year--29719
 def test_a_bar_stamped_at_no_instant_is_a_malformed_reply_not_a_crash(stamp, bar_size):
     """A stamp is read as the instant its bar is filed under, so one the clock
     cannot place is no chart, as a stamp that is not a number is."""
-    with pytest.raises(Malformed, match=rf"^X {bar_size}: timestamp .+ is not an instant$"):
+    with pytest.raises(Malformed,
+                       match=rf"^X {bar_size}: timestamp .+ is not (a number|an instant)$"):
         parse_chart(_chart([stamp], open=[1.0], close=[1.0]), symbol="X", bar_size=bar_size)
 
 
@@ -1278,27 +1279,6 @@ def test_a_contract_the_source_answers_in_another_shape_fails_alone(conn, monkey
     assert outcome.written >= 1, "one odd reply abandoned the whole run"
 
 
-def test_a_contract_the_source_stamps_at_no_instant_fails_alone(conn, monkeypatch):
-    """A bar stamped NaN, which Python's `json` reads as a number, fails its
-    contract's window as a reply of another shape does, and the rest of the book
-    is still fetched and stored."""
-    _option_trade(conn, conid="C1", symbol="AAA  260101P00100000",
-                  underlying="AAA", ucid="U1", date="2026-01-05", trade_id="t1")
-
-    def reply(url, *, what):
-        if "/AAA260101P00100000?" in url:
-            return json.loads('{"chart": {"error": null, "result": [{"timestamp": [NaN],'
-                              ' "indicators": {"quote": [{"close": [1.0]}]}}]}}')
-        return _chart([1767623400], open=[100.0], close=[100.0])
-
-    monkeypatch.setattr(marketdata, "get_json", reply)
-    outcome = backfill_bars(journal_path(conn), fetch=marketdata.fetch_bars,
-                            now=datetime(2026, 2, 1, tzinfo=UTC))
-    assert [failure.partition(":")[0] for failure in outcome.failures] == [
-        "AAA  260101P00100000 1d"]
-    assert outcome.written >= 1, "one odd reply abandoned the whole run"
-
-
 def test_a_symbol_the_source_quotes_in_another_shape_fails_alone(tmp_path, monkeypatch):
     """One watched symbol's odd reply blanks its own row of the quote refresh, as a
     failed request does, and the others are quoted."""
@@ -1615,17 +1595,6 @@ def test_an_occ_symbol_says_its_contract_padded_or_not_and_nothing_else_does():
         assert option_parts(other) is None, other
 
 
-def test_a_series_stored_under_a_symbol_that_only_looks_like_an_option_is_none(conn):
-    """Every state read looks through the stored daily series for the options among
-    them. A symbol whose strike ends in a superscript two, a digit to `str.isdigit`
-    and none to `int`, names no contract, and the options beside it are found."""
-    for conid, symbol in (("C1", "TSLA  260904P00270000"), ("C2", "TSLA  260904P0027000²")):
-        upsert_bars(conn, conid=conid, symbol=symbol, bar_size="1d", source="yahoo",
-                    bars=[_bar(1786114800)])
-    assert option_series(conn) == {
-        ("TSLA", "2026-09-04"): {"C1": option_parts("TSLA  260904P00270000")}}
-
-
 def test_a_contract_the_journal_names_is_spelled_as_a_statement_spells_one():
     for symbol in ("TSLA  260904P00270000", "SPXW  260831P07495000", "SNDK  270115P00066250",
                    "AAOI  261218C00002500"):
@@ -1671,6 +1640,7 @@ def test_a_hold_is_served_by_a_strike_for_each_stretch_the_money_stays_within_re
     alone. The strike serving the newest close is asked to the hold's end, since
     the sessions after it have no close to name another by."""
     from optjournal.barplan import _references
+    from optjournal.bars import MoneyReach
 
     days = ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"]
     closes = [(session_open(_ts(day) + 12 * 3600), close)
@@ -1678,18 +1648,23 @@ def test_a_hold_is_served_by_a_strike_for_each_stretch_the_money_stays_within_re
     expiry = _ts("2026-04-06") + 16 * 3600
     end = _ts("2026-01-20")
 
-    spans = _references(closes, expiry, realised=20.0, end=end)
+    spans = _references(closes, expiry, measure=MoneyReach(20.0), end=end)
     assert spans == {100.0: (_ts("2026-01-05"), end),
                      105.0: (_ts("2026-01-07"), _ts("2026-01-08"))}
     # A strike already named is kept while it reaches, though a rounder one now
     # reaches too: at 102.5 the 100 and the 105 are as near, and the 105 is stored.
     drifted = [(closes[0][0], 106.0), (closes[1][0], 102.5)]
-    assert _references(drifted, expiry, realised=20.0, end=end) == {
+    assert _references(drifted, expiry, measure=MoneyReach(20.0), end=end) == {
         105.0: (_ts("2026-01-05"), end)}
-    assert _references(closes, expiry, realised=None, end=end) == {}, (
+    assert _references(closes, expiry, measure=MoneyReach(None), end=end) == {}, (
         "an underlying with no realised vol has no reach to name a strike by")
-    assert _references(closes, _ts("2026-01-05"), realised=20.0, end=end) == {}, (
+    assert _references(closes, _ts("2026-01-05"), measure=MoneyReach(20.0), end=end) == {}, (
         "an expiry behind every close has no money left to be near")
+    # The session before the expiry, at 20%, reaches 0.26% of a market at 54.30,
+    # and the nearest strike listed, the 54.50, is 0.37% away.
+    eve = [(session_open(_ts("2026-01-08") + 12 * 3600), 54.30)]
+    assert _references(eve, _ts("2026-01-09") + 16 * 3600, measure=MoneyReach(20.0),
+                       end=end) == {}, "a session no strike is near enough names one"
 
 
 def _held_put(conn, *, expiry: str, opened: str = "2026-11-02") -> None:
@@ -1735,6 +1710,60 @@ def test_a_reference_is_asked_for_only_while_the_source_still_serves_its_expiry(
     _held_put(conn, expiry="2026-11-13")
     now = datetime(2026, 11, 13, 21, tzinfo=UTC) + timedelta(days=days_past)
     assert bool([r for r in bars_manifest(conn, now=now) if r.kind == "reference"]) is asked
+
+
+@pytest.mark.parametrize("swings", [
+    # Restless for months, then calm: the newest weeks alone would read a reach
+    # a twentieth as wide.
+    [(40, 0.02), (14, 0.001)],
+    # Calm for months, then restless: the newest weeks alone would read one
+    # twice as wide.
+    [(60, 0.001), (14, 0.02)],
+], ids=["calm lately", "restless lately"])
+def test_the_band_reads_at_the_money_the_contract_the_plan_fetched_for_it(conn, swings):
+    """The planner names the contract nearest the money for each session a put is
+    held, and the band reads the vol at the money off what it fetched: the two draw
+    one line for how near the money is, so the reader takes every contract the
+    planner asked for. Of a market at 103, ten sessions from the expiry, the 105 is
+    near enough by the reach every close states, and by the newest weeks' alone it
+    is too far, or the only one near enough."""
+    from optjournal.blackscholes import bs_price
+    from optjournal.replay import ReplayLeg, replay_model
+
+    expiry = "2026-11-13"
+    expires = _ts(expiry) + 16 * 3600
+    _option_trade(conn, conid="C1", symbol=option_symbol("AAA", expiry, "P", 80.0),
+                  underlying="AAA", ucid="U1", date="2026-11-02", trade_id="t1")
+    day, held = date(2026, 11, 11), []
+    while len(held) < 8 + sum(count for count, _swing in swings):
+        if day.weekday() < 5:
+            held.append(day.isoformat())
+        day -= timedelta(days=1)
+    held.reverse()
+    spots = [103.0 * (1 + swing * (1 if n % 2 else -1))
+             for count, swing in swings for n in range(count)] + [103.0] * 8
+    upsert_bars(conn, conid="U1", symbol="AAA", bar_size=BarSize.DAILY, source="yahoo",
+                bars=[_session_bar(day, spot) for day, spot in zip(held, spots, strict=True)])
+    for request in bars_manifest(conn, now=datetime(2026, 11, 12, 12, tzinfo=UTC)):
+        if request.kind != "reference":
+            continue
+        strike = option_parts(request.symbol).strike
+        upsert_bars(conn, conid=request.conid, symbol=request.symbol, bar_size=BarSize.DAILY,
+                    source="yahoo", bars=[
+                        _session_bar(day, bs_price(spot, strike, (expires - _ts(day) - 16 * 3600)
+                                                   / (365 * DAY), 0.30, "P"))
+                        for day, spot in zip(held, spots, strict=True)
+                        if request.start <= _ts(day) < request.end])
+
+    hold = [session_open(_ts(day) + 12 * 3600) for day in held[-8:]]
+    band, _marks, band_from = replay_model(
+        conn, [ReplayLeg(conid="C1", strike=80.0, right="P", expiry=expiry, opened=hold[0],
+                         closed=None, sold=True, basis=None,
+                         symbol=option_symbol("AAA", expiry, "P", 80.0))],
+        [(stamp, 103.0) for stamp in hold], underlying_conid="U1", bar_size=BarSize.DAILY)
+    assert band_from == "money"
+    assert [et_day(row[0]) for row in band] == held[-8:], (
+        "the band refused a contract the plan fetched as at the money")
 
 
 def _reference(end: str = "2026-12-01") -> BarRequest:

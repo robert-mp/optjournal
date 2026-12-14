@@ -4,14 +4,17 @@
 This module is the store between them and every reader: the idempotent write,
 the one key a series is kept under (`series_key`, and `watch:SYMBOL` for a name no
 statement has named yet), the windows the source had nothing for (`mark_asked`),
-and the reads the replay chart, the watchlist and the 0DTE tab make. Nothing else
-queries `price_bars` outside a migration.
+the reads the replay chart, the watchlist and the 0DTE tab make, and the reach of
+the money the planner and the replay both measure from them (`MoneyReach`).
+Nothing else queries `price_bars` outside a migration.
 """
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from typing import Any
@@ -27,10 +30,12 @@ from optjournal.marketdata import (
     Bar,
     BarSize,
     OptionParts,
+    money_reach,
     occ_symbol,
     option_parts,
     source_symbol,
 )
+from optjournal.vol import realised_vol
 
 
 def _rank(source: str) -> str:
@@ -226,7 +231,8 @@ def close_series(
 
     Null closes are dropped. A quiet strike genuinely has no print, and the
     window is clipped inclusively so a caller asking for a trade's span gets
-    exactly that span.
+    exactly that span. So is an infinite close, which is no price: drawn, it has
+    no place on the axis, and every return measured across it is infinite.
 
     A daily bar fetched before its session's settle is dropped too, unless the
     caller asks for the `live` one: it holds the price of that moment, which the
@@ -248,8 +254,8 @@ def close_series(
         " ORDER BY ts",
         args,
     ).fetchall()
-    return [(int(r["ts"]), float(r["close"])) for r in rows
-            if live or bar_size.intraday or r["fetched_at"] >= _settled_by(int(r["ts"]))]
+    return [(int(r["ts"]), float(r["close"])) for r in rows if math.isfinite(r["close"])
+            and (live or bar_size.intraday or r["fetched_at"] >= _settled_by(int(r["ts"])))]
 
 
 def opens(
@@ -309,6 +315,35 @@ def session_closes(
     """
     closes = close_series(conn, conid, bar_size=BarSize.DAILY)
     return [(et_day(ts), close) for ts, close in reversed(closes)][:sessions]
+
+
+@dataclass(frozen=True, slots=True)
+class MoneyReach:
+    """How far from the money a contract on one underlying is read as at it, at
+    each of the underlying's daily closes (`marketdata.money_reach`): what the
+    planner names a reference contract by (`barplan`) and what the replay picks
+    the contract at the money by (`replay.MoneyVols`). Measured here for both, so
+    a contract the planner names for a session is one the reader takes as at the
+    money that session."""
+
+    #: The underlying's realised vol over every close stored (`vol.realised_vol`),
+    #: a percentage, or None where its history is too short to have one.
+    realised: float | None
+
+    @classmethod
+    def of(cls, conn: sqlite3.Connection, conid: str) -> MoneyReach:
+        return cls(realised_vol([close for _day, close in session_closes(conn, conid)]))
+
+    def at(self, stamp: int, expiry: int, spot: float) -> float | None:
+        """The reach at the daily close stamped `stamp`, its session's open, of a
+        contract expiring at `expiry`, with the underlying closing at `spot`. None
+        where that close is at or past the expiry, where the underlying has no
+        realised vol, or where `spot` is not above zero: no price, and no strike
+        is near it."""
+        years = (expiry - clock.session_close(stamp)) / clock.YEAR_S
+        if years <= 0 or spot <= 0:
+            return None
+        return money_reach(years, self.realised)
 
 
 def weekly_closes(

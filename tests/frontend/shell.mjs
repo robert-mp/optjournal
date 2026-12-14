@@ -149,6 +149,8 @@ export const $ = (sel) => doc.querySelector(sel);
 export const text = (sel) => ($(sel)?.textContent ?? "").replace(/\s+/g, " ").trim();
 /** A click on what `sel` finds now, as the shell's one listener hears it. */
 export const press = (sel) => $(sel).fire("click");
+/** `value` typed into the field `sel` finds now, as its input listener hears it. */
+export const type = (sel, value) => { $(sel).value = value; return $(sel).fire("input"); };
 /** The tab shown again, as the browser tells the page. */
 export const showTab = () => (doc.listeners.visibilitychange ?? []).forEach((listen) => listen({}));
 

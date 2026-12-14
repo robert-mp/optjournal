@@ -106,6 +106,24 @@ def test_an_unrecognised_keyring_failure_is_passed_through_not_guessed_at(
     )
 
 
+def test_a_keyring_that_echoes_what_it_was_handed_does_not_quote_the_token(monkeypatch):
+    """A backend's own words are passed on, and a backend that puts the value it
+    was handed into them would put the token in the reply and the log. So the
+    value is withheld from the words, and the backend's error is not chained,
+    where a traceback would print it whole."""
+    token = "123456789012345"
+
+    def echo(service, account, value):
+        raise RuntimeError(f"cannot store {value!r}")
+
+    monkeypatch.setattr(keychain.keyring, "set_password", echo)
+    with pytest.raises(Refused) as caught:
+        keychain.write_token(token)
+    message = str(caught.value)
+    assert "cannot store" in message and token not in message, message
+    assert caught.value.__cause__ is None, "the backend's message rides the traceback"
+
+
 # --------------------------------------------------------------------------
 # A keychain that never answers is a failure with a cause, not a hang.
 # --------------------------------------------------------------------------
@@ -507,25 +525,58 @@ def _optjournal_setup_storing(tmp_path, monkeypatch, capsys) -> str:
     return _optjournal_setup(tmp_path, monkeypatch, capsys)
 
 
+def _the_pages_tastytrade_check(tmp_path, monkeypatch, capsys) -> str:
+    from test_web import _get
+
+    from optjournal import web
+
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        return _get(base, "/api/settings/tastytrade")[1]["message"]
+
+
+def _the_pages_tastytrade_save(tmp_path, monkeypatch, capsys) -> str:
+    from test_web import _post
+
+    from optjournal import web
+
+    with web.serve_ephemeral(db_path=tmp_path / "j.db", archive_dir=tmp_path) as base:
+        return _post(base, "/api/settings/tastytrade",
+                     {"client_secret": "a-secret", "refresh_token": "a-token"})[1]["message"]
+
+
+def _the_watchlists_refresh(tmp_path, monkeypatch, capsys) -> str:
+    from optjournal import tasty
+
+    tasty.forget_session()
+    with pytest.raises(tasty.CredentialsUnreadable) as caught:
+        tasty.fetch_ranks(["SPY"])
+    return str(caught.value)
+
+
 @pytest.mark.parametrize(("path", "deadline"), [
     (_the_pages_check, "KEYRING_CHECK_TIMEOUT_S"),
     (_the_pages_save, "KEYRING_SAVE_TIMEOUT_S"),
     (_a_job, "KEYRING_TIMEOUT_S"),
     (_optjournal_setup, "KEYRING_TIMEOUT_S"),
     (_optjournal_setup_storing, "KEYRING_TIMEOUT_S"),
-], ids=["check", "save", "job", "setup-read", "setup-write"])
+    (_the_pages_tastytrade_check, "KEYRING_CHECK_TIMEOUT_S"),
+    (_the_pages_tastytrade_save, "KEYRING_SAVE_TIMEOUT_S"),
+    (_the_watchlists_refresh, "KEYRING_REFRESH_TIMEOUT_S"),
+], ids=["check", "save", "job", "setup-read", "setup-write", "tastytrade-check",
+        "tastytrade-save", "watchlist-refresh"])
 def test_each_caller_waits_the_deadline_named_for_it(
     tmp_path, monkeypatch, capsys, path, deadline,
 ):
     """Every keyring deadline is named once, beside the measurement behind it,
     and each caller passes the one for who is waiting: the page's two buttons
-    their own, a job and `optjournal setup` the one for a caller that can wait.
-    With the deadlines set apart and a keychain that answers nothing, each path's
-    message names its own."""
+    their own, for either credential, a job and `optjournal setup` the one for a
+    caller that can wait, and the Watchlist's refresh its own. With the deadlines
+    set apart and a keychain that answers nothing, each path's message names its
+    own."""
     from optjournal import web
 
     seconds = {"KEYRING_TIMEOUT_S": 0.15, "KEYRING_CHECK_TIMEOUT_S": 0.1,
-               "KEYRING_SAVE_TIMEOUT_S": 0.05}
+               "KEYRING_SAVE_TIMEOUT_S": 0.05, "KEYRING_REFRESH_TIMEOUT_S": 0.2}
     for name, value in seconds.items():
         for module in (keychain, web):
             if hasattr(module, name):
@@ -574,3 +625,20 @@ def test_a_dark_wake_refusal_is_keychain_asleep_with_the_cause_kept(monkeypatch,
     assert isinstance(caught.value.__cause__, KeyringError)
 
 
+
+
+@pytest.mark.parametrize("echo", [lambda v: v[:10] + "...", lambda v: "..." + v[-10:]],
+                         ids=["head", "tail"])
+def test_a_refused_write_quotes_no_part_of_the_token(monkeypatch, echo):
+    """A backend's refusal may quote the token cut short, which taking out the exact
+    value does not catch: then its words are not passed on."""
+    token = "123456789012345"
+
+    def refuse(service, account, value):
+        raise RuntimeError(f"cannot store {echo(value)}")
+
+    monkeypatch.setattr(keychain.keyring, "set_password", refuse)
+    with pytest.raises(Refused) as caught:
+        keychain.write_token(token, timeout_s=2)
+    said = str(caught.value)
+    assert not any(token[at:at + 8] in said for at in range(len(token) - 7)), said

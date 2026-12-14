@@ -77,7 +77,7 @@ def journal(tmp_path) -> Path:
     return tmp_path / "demo.db"
 
 
-def _serve(journal: Path, port: int) -> subprocess.Popen[str]:
+def _serve(journal: Path, port: int, *, unbuffered: bool = True) -> subprocess.Popen[str]:
     if os.name != "nt" and not CLI.exists():
         pytest.skip(f"{CLI} is not installed; run `uv sync`")
     # Windows console scripts are small .exe launchers which start Python as a
@@ -90,14 +90,15 @@ def _serve(journal: Path, port: int) -> subprocess.Popen[str]:
         if os.name == "nt"
         else [str(CLI)]
     )
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
     return subprocess.Popen(
         [*command, "serve", "--port", str(port), "--db", str(journal),
          "--archive", str(journal.parent / "raw")],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
         # Unbuffered, or `print()` to a pipe is block-buffered and the startup
         # banner never arrives. The launcher sets PYTHONUNBUFFERED for the same
-        # reason.
-        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        # reason; a shell or launchd that sends the output to a file does not.
+        env={**env, "PYTHONUNBUFFERED": "1"} if unbuffered else env,
         creationflags=(
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             if os.name == "nt" else 0
@@ -259,10 +260,13 @@ def test_restart_now_restarts_a_serve_the_launcher_does_not_run(journal, monkeyp
     """From a shell or under launchd nothing reads the restart exit code, so
     there `serve` starts itself again: the same process, so whatever waits on it
     keeps waiting, a second startup, and the port it left. The reply names the
-    boot the page waits to see replaced, and the new process answers another."""
+    boot the page waits to see replaced, and the new process answers another.
+    Its output goes to a pipe without the launcher's unbuffered streams, as a
+    redirected shell's or launchd's log does, and keeps both startups and the
+    line between them."""
     monkeypatch.delenv("OPTJOURNAL_SUPERVISED", raising=False)
     port = _free_port()
-    proc = _serve(journal, port)
+    proc = _serve(journal, port, unbuffered=False)
 
     def boot() -> str | None:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
@@ -289,7 +293,7 @@ def test_restart_now_restarts_a_serve_the_launcher_does_not_run(journal, monkeyp
         output = proc.communicate(timeout=EXIT_BUDGET_S)[0]
     assert again not in (None, reply["boot"]), (
         f"no new server answered on the port within {EXIT_BUDGET_S}s:\n{output}")
-    assert "Restarting optjournal" in output
+    assert ("Restarting optjournal" in output, output.count("loopback only")) == (True, 2), output
     assert proc.returncode == 0, output
 
 

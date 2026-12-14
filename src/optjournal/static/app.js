@@ -308,7 +308,7 @@ function appBanners(){
   if(cn.banner){
     out+=`<div class="card banner"><span><b>Collection:</b> ${esc(cn.message)}</span>
       ${cn.fix==='settings'&&!shell.settings
-        ?`<button class="btn" id="collectfix">Open Settings</button>`:''}</div>`;
+        ?`<button class="btn" data-settings>Open Settings</button>`:''}</div>`;
   }
   if(upd&&upd.available){
     out+=`<div class="card banner"><b>Version ${esc(upd.latest)} is available</b>
@@ -1057,10 +1057,14 @@ const SHELL_ACTIONS={
       'Could not use that journal: ',()=>'Moving your journal. The page reloads by itself.'),
     '#restartgo':()=>bannerPost('/api/restart',null,'Could not restart: ',
       ()=>'Restarting. The page reloads by itself.'),
-    '#collectfix':()=>{shell.settings=true; draw();},
-    /* A view's own way to where a thing is set: the Watchlist's, to the
-       tastytrade credentials its IV ranks wait on. */
-    'data-settings':()=>{shell.settings=true; draw();},
+    /* Every way to Settings: the collection banner's, and a view's own to where a
+       thing is set, which names the field it leads to, so a press with Settings
+       already open still takes the reader there. */
+    'data-settings':el=>{
+      const to=el.dataset.settings;
+      shell.settings=true; draw();
+      if(to) $('#'+to).focus();
+    },
     '#cog':()=>{shell.settings=!shell.settings; draw();},
     /* The edition chip IS the theme control. `draw()` without a push, because
        recolouring is an adjustment to the view you are on rather than a

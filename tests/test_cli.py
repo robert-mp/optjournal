@@ -806,12 +806,12 @@ def test_watch_refuses_a_field_with_no_symbol_to_write_it_to(tmp_path, capsys):
 
 
 def test_watch_help_says_a_typed_earnings_date_wins_over_the_fetched_one(capsys):
-    """The page fetches each symbol's next date from Nasdaq
+    """The page fetches each symbol's next date from Nasdaq, else tastytrade
     (`watchlist.refresh_earnings`), and the typed one is the one in force
     (`earnings_date`), so that is what the flag's help says of it."""
     with pytest.raises(SystemExit):
         main(["watch", "--help"])
-    assert ("wins over the date the page fetches from Nasdaq"
+    assert ("wins over the date the page fetches from Nasdaq or tastytrade"
             in " ".join(capsys.readouterr().out.split()))
 
 

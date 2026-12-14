@@ -159,14 +159,14 @@ test("histogram bars stand on a centre line, cap at the box's limit, and only th
      newest ends at the box's right edge: 10 rises 2.5, 20 rises 5, -40 is the
      cap's full 10 down and -60 is clamped to it, each corner rounded by 1.5. */
   assert.deepEqual(histBars([null, 10, 20, -40, -60], box), [
-    {pos: true, strong: false, d: "M10.50 10V9.00Q10.50 7.50 12.00 7.50H17.00Q18.50 7.50 18.50 9.00V10Z"},
-    {pos: true, strong: false, d: "M21.00 10V6.50Q21.00 5.00 22.50 5.00H27.50Q29.00 5.00 29.00 6.50V10Z"},
-    {pos: false, strong: false,
+    {value: 10, strong: false, d: "M10.50 10V9.00Q10.50 7.50 12.00 7.50H17.00Q18.50 7.50 18.50 9.00V10Z"},
+    {value: 20, strong: false, d: "M21.00 10V6.50Q21.00 5.00 22.50 5.00H27.50Q29.00 5.00 29.00 6.50V10Z"},
+    {value: -40, strong: false,
       d: "M31.50 10V18.50Q31.50 20.00 33.00 20.00H38.00Q39.50 20.00 39.50 18.50V10Z"},
-    {pos: false, strong: true,
+    {value: -60, strong: true,
       d: "M42.00 10V18.50Q42.00 20.00 43.50 20.00H48.50Q50.00 20.00 50.00 18.50V10Z"},
   ]);
-  assert.deepEqual(histBars([0.1], box), [{pos: true, strong: false,
+  assert.deepEqual(histBars([0.1], box), [{value: 0.1, strong: false,
     d: "M0.00 10V10.00Q0.00 9.00 1.00 9.00H49.00Q50.00 9.00 50.00 10.00V10Z"}],
   "a tiny reading still draws a dash, its corners no taller than it");
 });

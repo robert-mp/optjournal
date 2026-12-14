@@ -15,10 +15,11 @@ import { setClock } from "../../src/optjournal/static/format.js";
 import { S } from "../../src/optjournal/static/state.js";
 import { R, REPLAY_ACTIONS, bindReplayControls, replayPanel } from "../../src/optjournal/static/replay-view.js";
 
-/* The event kinds and strike sides the server sends (test_frontend holds the file
-   to Python). */
+/* The event kinds, strike sides and band sources the server sends (test_frontend
+   holds the file to Python). */
 const SENT = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url), "utf8"));
 const [SOLD, BOUGHT] = SENT.strike_sides;
+const [MONEY, STRIKES, BOTH] = SENT.band_froms;
 
 const T0 = Date.parse("2026-10-14T13:30:00Z") / 1000;
 const LEG = { buy_sell: "SELL", action: "open", quantity: -1, strike: 140, put_call: "P",
@@ -200,7 +201,7 @@ test("the panel's note speaks of strikes and the model only for a replay that dr
   assert.doesNotMatch(stock, /option|strike|MODELLED/i, "a stock's replay has no strike and no model");
   assert.match(stock, /hidden ahead of the scrubber/);
   assert.doesNotMatch(note(replay(3)), /MODELLED/, "a replay with no band draws no expected move");
-  const banded = note({ ...replay(3), band: [[T0, 95, 105], [T0 + 3600, 96, 106]], band_from: "money" });
+  const banded = note({ ...replay(3), band: [[T0, 95, 105], [T0 + 3600, 96, 106]], band_from: MONEY });
   assert.match(banded, /^The line is the UNDERLYING's price, not the option's\..*Each strike spans .*hidden ahead .*Expected move and eff Δ are MODELLED/);
 });
 
@@ -213,14 +214,14 @@ test("a band says where its vol is from, on the legend and in the note", () => {
     return [one(".rkey").textContent.replace(/\s+/g, " ").trim().split(" · ").at(-1),
       doc.querySelectorAll(".note").at(-1).textContent.replace(/\s+/g, " ")];
   };
-  const [money, why] = said("money");
+  const [money, why] = said(MONEY);
   assert.equal(money, "expected move (1 SD)");
   assert.match(why, /option nearest the money/);
   assert.doesNotMatch(why, /skew/, "a band at the money was said to carry a skew");
-  const [strikes, whyStrikes] = said("strikes");
+  const [strikes, whyStrikes] = said(STRIKES);
   assert.equal(strikes, "expected move (1 SD, from your strikes)");
   assert.match(whyStrikes, /holds no price for an option at the money.*strikes you held.*skew/);
-  const [both, whyBoth] = said("both");
+  const [both, whyBoth] = said(BOTH);
   assert.equal(both, "expected move (1 SD, partly from your strikes)");
   assert.match(whyBoth, /nearest the money.*Elsewhere.*strikes you held/);
 });

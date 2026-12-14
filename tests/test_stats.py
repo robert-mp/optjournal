@@ -766,10 +766,124 @@ def _returns(conn: sqlite3.Connection) -> dict[str | None, float | None]:
             else round(card["return_pct"], 2) for card in _drawn(conn)[1]}
 
 
+def _on_the_page(conn: sqlite3.Connection, tmp_path) -> dict[str | None, tuple]:
+    """Each Trades card's return as `/api/state` sends it and as the Trades tab
+    prints it, by its opening: ``(return_pct, the row's Return cell, each step's
+    return chip)``, with every card open. No command line prints a card's return."""
+    import json
+
+    from conftest import ROOT
+    from test_web import _node_run, _static
+
+    from optjournal.config import Home
+    from optjournal.state import ServeConfig, build_state
+
+    state = build_state(ServeConfig(Home(journal_path(conn), tmp_path / "raw"), query_id=None))
+    printed = _node_run([
+        f"import {{render}} from '{(ROOT / 'tests' / 'frontend' / 'dom.mjs').as_uri()}';",
+        f"import {{setClock}} from '{_static('format.js')}';",
+        f"import {{S}} from '{_static('state.js')}';",
+        f"import {{R}} from '{_static('replay-view.js')}';",
+        f"import {{T, trades}} from '{_static('trades-view.js')}';",
+        "globalThis.addEventListener = () => {}; globalThis.removeEventListener = () => {};",
+        f"const state = {json.dumps(state)};",
+        "setClock(state.clock);",
+        "Object.assign(S, {tab: 'trades', type: null, ccy: null, state});",
+        "Object.assign(T, {tshow: 'all', tsearch: '', jrnl: null, lnk: null, jdraft: {},",
+        "  jfrom: {}, jstray: [], topen: new Set(state.lifecycles.map((lc) => lc.anchor))});",
+        "R.replay = null;",
+        "const doc = render(trades());",
+        "const text = (el) => el.textContent.replace(/\\s+/g, ' ').trim();",
+        "const col = doc.querySelectorAll('thead th').findIndex((th) => text(th) === 'Return');",
+        "const cards = doc.querySelectorAll('tr.ldrawer');",
+        "console.log(JSON.stringify(doc.querySelectorAll('tr[data-topen]').map((tr, n) =>",
+        "  [tr.dataset.topen, text(tr.querySelectorAll('td')[col]),",
+        "   cards[n].querySelectorAll('.gret').map(text)])));",
+    ])
+    sent = {lc["anchor"]: lc for lc in state["lifecycles"]}
+    return {sent[anchor]["opened_at"]: (
+        None if sent[anchor]["return_pct"] is None else round(sent[anchor]["return_pct"], 2),
+        row, chips) for anchor, row, chips in printed}
+
+
+def _at_rate(conn: sqlite3.Connection, order_id: str, rate: float) -> None:
+    """Each fill of an order converted to the base at `rate`, as IBKR's statement
+    converts a USD fill on its own day."""
+    conn.execute("UPDATE trades SET fx_rate_to_base = ?, proceeds_base = proceeds * ?,"
+                 " fifo_pnl_realized_base = fifo_pnl_realized * ?,"
+                 " ib_commission_base = ib_commission * ? WHERE ib_order_id = ?",
+                 (rate, rate, rate, rate, order_id))
+    conn.commit()
+
+
+@pytest.mark.parametrize(("sold", "rate", "returned", "printed"), [
+    # 109 - 231 + 122, each fill less its 1 of commission: the roll netted the
+    # credit to nothing, though at 0.95 and 0.90 its euros leave 5.45.
+    (123.0, 0.90, None, ""),
+    # 109 - 231 + 129 leaves 7 dollars of credit, though at 0.95 and 1.10 its
+    # euros net 8.65 below nothing.
+    (130.0, 1.10, -200.0, "−200%"),
+], ids=["no credit left", "credit left"])
+def test_a_usd_trades_return_reads_its_credit_in_dollars_whatever_the_rates(
+        conn, tmp_path, sold, rate, returned, printed):
+    """A put sold for 110 dollars when the euro base took them at 0.95, rolled at
+    another rate by a buyback of 230 and a new sale, then bought back for 20.
+    Whether any credit is left to measure a return on is a question about the
+    dollars, as the return is."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=110.0, pnl=None, expiry="2026-09-19")
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-230.0, pnl=-122.0, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=sold, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-20.0, pnl=sold - 22.0, expiry="2026-10-17")
+    _at_rate(conn, "1", 0.95)
+    for order in ("2", "3"):
+        _at_rate(conn, order, rate)
+    [(got, row, _steps)] = _on_the_page(conn, tmp_path).values()
+    assert (got, row) == (returned, printed)
+
+
+def test_a_credit_the_rolls_netted_to_nothing_by_cents_has_no_return(conn, tmp_path):
+    """173.86 taken in, 207.32 paid to buy it back and 33.46 for the new sale, at no
+    commission: the credit left is nothing, though the three figures do not add to
+    0.0 as floats. Nothing is left to measure the close's 13.46 against."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=173.86, pnl=None, expiry="2026-09-19")
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-207.32, pnl=-33.46, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=33.46, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-20.0, pnl=13.46, expiry="2026-10-17")
+    conn.execute("UPDATE trades SET ib_commission = 0, ib_commission_base = 0")
+    conn.commit()
+    [(got, row, _steps)] = _on_the_page(conn, tmp_path).values()
+    assert (got, row) == (None, "")
+
+
+def test_a_position_opened_and_closed_once_returns_one_figure_on_its_row_and_its_close(
+        conn, tmp_path):
+    """A 0DTE put sold for 20 and bought back for 5, at 1.05 of commission each way,
+    which IBKR books as 12.90: what the sale brought in net of its own commission
+    was 18.95. The row and its Closed step are one trade, so they return one
+    figure, on the credit the P&L is net of."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=20.0, pnl=None)
+    _leg(conn, conid="1", order_id="2", at="2026-09-02 15:00:00", qty=1,
+         proceeds=-5.0, pnl=12.9)
+    conn.execute("UPDATE trades SET ib_commission = -1.05, ib_commission_base = -1.05")
+    conn.commit()
+    assert _on_the_page(conn, tmp_path) == {
+        "2026-09-02 10:00:00": (round(1290 / 18.95, 2), "+68%", ["+68%"])}
+
+
 def test_a_closed_card_returns_its_pnl_over_the_premium_it_opened_with(conn):
-    """A short put sold for 400 and bought back keeping 300 returned 75% of its
-    credit; a long call bought for 200 and sold 100 up returned 50% of its debit,
-    the sign of the premium aside. An open card has not finished earning one."""
+    """A short put sold for 400, 399 after its commission, and bought back
+    keeping 300 returned 300 of its 399 of credit; a long call bought for 200, 201
+    with its commission, and sold 100 up returned 100 of its 201 of debit, the sign
+    of the premium aside. An open card has not finished earning one."""
     _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
          proceeds=400.0, pnl=None)
     _leg(conn, conid="1", order_id="2", at="2026-09-09 10:00:00", qty=1,
@@ -780,24 +894,27 @@ def test_a_closed_card_returns_its_pnl_over_the_premium_it_opened_with(conn):
          proceeds=300.0, pnl=100.0, put_call="C")
     _leg(conn, conid="3", order_id="5", at="2026-10-01 10:00:00", qty=-1,
          proceeds=250.0, pnl=None)
-    assert _returns(conn) == {"2026-09-02 10:00:00": 75.0, "2026-09-16 10:00:00": 50.0,
+    assert _returns(conn) == {"2026-09-02 10:00:00": round(30000 / 399, 2),
+                              "2026-09-16 10:00:00": round(10000 / 201, 2),
                               "2026-10-01 10:00:00": None}
 
 
 def test_a_rolled_card_returns_its_pnl_over_the_net_credit_it_took_in(conn):
     """Sold for 400, rolled out for a 500 credit in one order that paid 300 to
-    close the first (booking -100), so the roll netted 200, then bought back for
-    100 (booking 400): 300 over the 600 of credit it took in, not over 900, which
-    would count the credit that paid for the buyback as premium too."""
+    close the first (booking 98 after 1 of commission each way), so the roll
+    netted 198 after its two commissions, then bought back for 100 (booking
+    398): 496 over the 597 of credit it took in net of commission, not over the
+    898 its two sales brought, which would count the credit that paid for the
+    buyback as premium too."""
     _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
          proceeds=400.0, pnl=None, expiry="2026-09-19")
     _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
-         proceeds=-300.0, pnl=-100.0, expiry="2026-09-19")
+         proceeds=-300.0, pnl=98.0, expiry="2026-09-19")
     _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
          proceeds=500.0, pnl=None, expiry="2026-10-17")
     _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
-         proceeds=-100.0, pnl=400.0, expiry="2026-10-17")
-    assert _returns(conn) == {"2026-09-02 10:00:00": 50.0}
+         proceeds=-100.0, pnl=398.0, expiry="2026-10-17")
+    assert _returns(conn) == {"2026-09-02 10:00:00": round(49600 / 597, 2)}
 
 
 def test_a_card_rolled_past_its_credit_has_no_return(conn):
@@ -815,9 +932,10 @@ def test_a_card_rolled_past_its_credit_has_no_return(conn):
 
 
 def test_a_card_through_zero_returns_on_its_own_half_of_the_fill(conn):
-    """The `C;O` fill's opening half, 150 of its 450, is the short's premium; the
-    long's is the 200 it paid. A close with no opening on record has no premium
-    to measure against."""
+    """The `C;O` fill's opening half, 150 of its 450 less a third of its
+    commission, is the short's premium; the long's is the 201 it paid with its
+    commission. A close with no opening on record has no premium to measure
+    against."""
     _leg(conn, conid="1", order_id="1001", at="2026-09-10 10:00:00", qty=2,
          proceeds=-200.0, pnl=None, open_close="O")
     _leg(conn, conid="1", order_id="1002", at="2026-09-15 10:00:00", qty=-3,
@@ -826,16 +944,17 @@ def test_a_card_through_zero_returns_on_its_own_half_of_the_fill(conn):
          proceeds=-100.0, pnl=40.0, open_close="C")
     _leg(conn, conid="9", order_id="1004", at="2026-09-03 10:00:00", qty=1,
          proceeds=-50.0, pnl=20.0, open_close="C")
-    assert _returns(conn) == {"2026-09-10 10:00:00": 47.5,
-                              "2026-09-15 10:00:00": round(100 * 40 / 150, 2), None: None}
+    assert _returns(conn) == {"2026-09-10 10:00:00": round(9500 / 201, 2),
+                              "2026-09-15 10:00:00": round(100 * 40 / (150 - 1 / 3), 2),
+                              None: None}
 
 
 def test_an_open_rolled_card_returns_what_it_made_so_far_over_its_net_credit(conn):
-    """Sold for 818, rolled for a 391 net credit (booking 425), still short the
-    new put, which the statement of 9 Dec marks 139 down: 286 so far over the
-    1209 of credit it took in. Read apart, the 425 booked would say the roll
-    made money the open contract has since given back. With no mark there is
-    no return."""
+    """Sold for 818, rolled for a 389 net credit after commission (booking 425),
+    still short the new put, which the statement of 9 Dec marks 139 down: 286 so
+    far over the 1206 of credit it took in. Read apart, the 425 booked would say
+    the roll made money the open contract has since given back. With no mark
+    there is no return."""
     from types import SimpleNamespace
 
     from optjournal.fills import Position
@@ -859,13 +978,89 @@ def test_an_open_rolled_card_returns_what_it_made_so_far_over_its_net_credit(con
                            unrealized=Money(base=-139.0, native=-139.0, currency="USD"))
     held = card({Position("U1", "2"): mark})
     assert (held["status"], held["marked_on"]) == ("open", "2026-12-09")
-    assert round(held["return_pct"], 2) == round(100 * (425 - 139) / 1209, 2)
+    assert round(held["return_pct"], 2) == round(100 * (425 - 139) / 1206, 2)
     unmarked = card({})
     assert (unmarked["return_pct"], unmarked["marked_on"]) == (None, None)
 
 
+def _marked(conn: sqlite3.Connection, *, day: str, position: int, unrealized: float) -> None:
+    """The statement of `day`'s row for the SPY 500 put on contract 1: `position`
+    held, `unrealized` up."""
+    conn.execute(
+        "INSERT INTO position_snapshots (report_date, conid, account_id, symbol,"
+        " underlying_symbol, asset_category, put_call, strike, expiry, position,"
+        " fifo_pnl_unrealized, currency, fx_rate_to_base, raw, source_file, ingested_at)"
+        " VALUES (?, '1', 'U1', 'SPY  P1', 'SPY', 'OPT', 'P', 500, '2026-04-17', ?, ?,"
+        " 'USD', 1.0, '{}', 't.xml', 'now')", (day, position, unrealized))
+    conn.commit()
+
+
+def test_an_open_position_traded_since_its_mark_has_no_return_until_the_next(conn, tmp_path):
+    """Two puts sold for 400, which the statement of 9 March marks 199 up, then one
+    bought back on the 10th at the price that statement marked it at, booking
+    98.50: a fill no statement holds yet, as a confirm's is. The mark still holds
+    both puts, so the 98.50 realised and it count the one bought back twice, and
+    nothing that moved would read as 25 points of return. Until a statement marks
+    what is left the row's return is blank, as it is while a contract since the
+    statement has no mark at all."""
+    _leg(conn, conid="1", order_id="1", at="2026-03-02 10:00:00", qty=-2,
+         proceeds=400.0, pnl=None)
+    _marked(conn, day="2026-03-09", position=-2, unrealized=199.0)
+    assert _on_the_page(conn, tmp_path) == {
+        "2026-03-02 10:00:00": (round(19900 / 399, 2), "+50%", [])}
+
+    _leg(conn, conid="1", order_id="2", at="2026-03-10 10:00:00", qty=1,
+         proceeds=-100.0, pnl=98.5)
+    assert _on_the_page(conn, tmp_path) == {"2026-03-02 10:00:00": (None, "", ["+49%"])}
+
+    _marked(conn, day="2026-03-10", position=-1, unrealized=99.5)
+    assert _on_the_page(conn, tmp_path) == {
+        "2026-03-02 10:00:00": (round(100 * (98.5 + 99.5) / 399, 2), "+50%", ["+49%"])}
+
+
+def test_a_usd_trades_return_is_its_dollars_over_its_dollars_whatever_the_rates(conn, tmp_path):
+    """A put sold for 400 dollars when the euro base took them at 0.90 and bought
+    back for 100 at 0.85, keeping 298: 298 of its 399 dollars of credit. In euros
+    it kept 253.30 of 359.10, a return the rate moved and the trade did not."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=-1,
+         proceeds=400.0, pnl=None)
+    _leg(conn, conid="1", order_id="2", at="2026-09-09 10:00:00", qty=1,
+         proceeds=-100.0, pnl=298.0)
+    _at_rate(conn, "1", 0.90)
+    _at_rate(conn, "2", 0.85)
+    assert _on_the_page(conn, tmp_path) == {
+        "2026-09-02 10:00:00": (round(29800 / 399, 2), "+75%", ["+75%"])}
+
+
+def test_a_position_opened_before_the_archive_has_no_return_though_it_rolled_inside_it(
+        conn, tmp_path):
+    """A put sold before the archive began, rolled inside it (booking 150) and then
+    bought back (booking 400). What it was first sold for is not on record, so no
+    premium is: the roll's net credit is not its premium, and over it alone the
+    row would read 277%."""
+    _leg(conn, conid="1", order_id="2", at="2026-09-15 10:00:00", qty=1,
+         proceeds=-300.0, pnl=150.0, expiry="2026-09-19")
+    _leg(conn, conid="2", order_id="2", at="2026-09-15 10:00:00", qty=-1,
+         proceeds=500.0, pnl=None, expiry="2026-10-17")
+    _leg(conn, conid="2", order_id="3", at="2026-10-01 10:00:00", qty=1,
+         proceeds=-100.0, pnl=398.0, expiry="2026-10-17")
+    [(got, row, _steps)] = _on_the_page(conn, tmp_path).values()
+    assert (got, row) == (None, "")
+
+
+def test_a_long_contracts_close_returns_its_gain_as_a_gain(conn, tmp_path):
+    """A call bought for 200, 201 with its commission, and sold for 300, booking
+    98: the close kept 98 of the 201 it was opened for, a gain on a debit."""
+    _leg(conn, conid="1", order_id="1", at="2026-09-02 10:00:00", qty=1,
+         proceeds=-200.0, pnl=None, put_call="C")
+    _leg(conn, conid="1", order_id="2", at="2026-09-09 10:00:00", qty=-1,
+         proceeds=300.0, pnl=98.0, put_call="C")
+    assert _on_the_page(conn, tmp_path) == {
+        "2026-09-02 10:00:00": (round(9800 / 201, 2), "+49%", ["+49%"])}
+
+
 def test_each_roll_and_close_returns_on_what_the_contracts_it_closed_were_sold_for(conn):
-    """Sold for 400; a roll buys it back for 500 (booking -100 after 1 of
+    """Sold for 400; a roll buys it back for 500 (booking -102 after 1 of
     commission each way) and sells the next for 600; the close buys that one
     for 150 (booking 448). The roll lost a quarter of its contract's 399, the
     close kept 448 of the next's 599, and the opening books nothing."""

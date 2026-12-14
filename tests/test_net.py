@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import socket
 import threading
 import time
@@ -148,9 +149,9 @@ def _feeds():
 
 @pytest.mark.parametrize("feed", list(_feeds()))
 def test_every_feed_fails_with_the_one_family(monkeypatch, feed):
-    """Every feed fails as a `FetchError`, a 404 as `NotFound`, so a fan-out
-    over any feed catches one type to keep one dead symbol from failing the
-    rest."""
+    """Every feed fails as a `FetchError`, a 404 as `NotFound`, and a page that
+    is not JSON answered 200 as one too, so a fan-out over any feed catches one
+    type to keep one dead symbol from failing the rest."""
 
     def unreachable(*_a, **_k):
         raise urllib.error.URLError("no route")
@@ -164,4 +165,11 @@ def test_every_feed_fails_with_the_one_family(monkeypatch, feed):
 
     monkeypatch.setattr(net.urllib.request, "urlopen", missing)
     with pytest.raises(net.NotFound):
+        _feeds()[feed]()
+
+    def maintenance(*_a, **_k):
+        return io.BytesIO(b"<html>down for maintenance</html>")
+
+    monkeypatch.setattr(net.urllib.request, "urlopen", maintenance)
+    with pytest.raises(FetchError):
         _feeds()[feed]()

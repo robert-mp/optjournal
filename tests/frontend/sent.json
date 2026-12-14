@@ -141,5 +141,14 @@
  "strike_sides": [
   "short",
   "long"
+ ],
+ "earnings_feeds": [
+  "nasdaq",
+  "tastytrade"
+ ],
+ "band_froms": [
+  "money",
+  "strikes",
+  "both"
  ]
 }

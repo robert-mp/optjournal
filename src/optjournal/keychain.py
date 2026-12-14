@@ -1,12 +1,13 @@
-"""The Flex token in the OS keyring: its one reader, its one writer, its one rule.
+"""The OS keyring's bounded calls, and the Flex token's one reader, writer and rule.
 
 The token grants read access to the entire account, so it lives in the OS
 keyring, never in argv, env or a file. Nothing here is about Flex beyond the
-token's shape (`token_problem`) and the Client Portal page a refused one is got
-again from (`ibkr.TOKEN_PAGE`): it is a bounded, deadline-aware reader and
-writer of one OS credential, because a keychain waiting on an unlock prompt
-nobody answers blocks the call that asked, and Python cannot interrupt a thread
-blocked in the OS.
+token's shape (`token_problem`), the Client Portal page a refused one is got
+again from (`ibkr.TOKEN_PAGE`) and its entry (`FLEX`): the rest is a bounded,
+deadline-aware reader and writer of one OS credential's entry (`read`, `write`),
+which the tastytrade credentials go through too (`tasty`), because a keychain
+waiting on an unlock prompt nobody answers blocks the call that asked, and Python
+cannot interrupt a thread blocked in the OS.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from __future__ import annotations
 import getpass
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 import keyring
 from keyring.errors import NoKeyringError
@@ -27,7 +28,7 @@ KEYRING_SERVICE = "ibkr-flex-token"
 
 
 def keyring_account() -> str:
-    """The account the token's entry is filed under: the OS user, as
+    """The account every entry is filed under: the OS user, as
     `security add-generic-password -a "$USER"` files it."""
     return getpass.getuser()
 
@@ -52,17 +53,22 @@ KEYRING_SAVE_TIMEOUT_S = 4.0
 #: then asks, two round trips where a write makes one.
 KEYRING_CHECK_TIMEOUT_S = 2 * KEYRING_SAVE_TIMEOUT_S
 
+#: The Watchlist's refresh, which reads the tastytrade credentials while the
+#: quotes it answers with wait: above the measured read, a third of a caller that
+#: can wait.
+KEYRING_REFRESH_TIMEOUT_S = 10.0
+
 #: A keyring call pending for this many `KEYRING_TIMEOUT_S` is taken to be stuck
 #: for good (a keychain waiting on an unlock prompt nobody will answer), and the
 #: next read starts a fresh call instead of waiting for it to finish. So a stuck
 #: call costs one more thread per this many deadlines.
 KEYRING_STUCK_AFTER_DEADLINES = 3
 
-#: The most keyring calls pending at once. A keychain that answers nothing costs
-#: this many threads, and then reads stop starting calls: they say the keyring is
-#: wedged and that a restart clears it. A token saved in this process may take
-#: ONE call past it, so the next read can see it: at most this plus one threads,
-#: however many saves there are.
+#: The most keyring reads of one entry pending at once. A keychain that answers
+#: nothing costs this many threads an entry, and then reads stop starting calls:
+#: they say the keyring is wedged and that a restart clears it. A value saved in
+#: this process may take ONE call past it, so the next read can see it: at most
+#: this plus one threads, however many saves there are.
 KEYRING_MAX_PENDING = 3
 
 
@@ -93,6 +99,7 @@ class TokenUnreadable(RuntimeError):
     Every caller reads it by its own cause (`jobs.cause_of`), whose remedy is not
     a missing token's: the token is probably stored, and the keychain cannot be
     reached, usually because it is waiting for an unlock nobody is there to give.
+    A read of any entry raises it (`read`); `tasty` answers it as its own.
     """
 
     cause = Cause.TOKEN_UNREADABLE
@@ -160,7 +167,7 @@ class _KeyringCall:
 
 
 class _Keyring:
-    """The keyring reads pending in this process.
+    """The keyring reads of one entry pending in this process.
 
     A READ NEVER TAKES AN ANSWER ASKED FOR BEFORE IT BEGAN. It shares a call
     only if the call started after the read did; a call already pending from
@@ -178,7 +185,8 @@ class _Keyring:
     ask at once, one call past that cap (see `saved`).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, service: str) -> None:
+        self.service = service
         self.lock = threading.Lock()
         self.pending: list[_KeyringCall] = []
         #: How many calls this process has started, so a read can tell a call that
@@ -223,8 +231,9 @@ class _Keyring:
                 live = [c for c in self.pending if now - c.started < _stuck_after()]
                 return False, (live[-1] if live else None)
             self.issued += 1
+            service = self.service
             call = _KeyringCall(
-                lambda: keyring.get_password(KEYRING_SERVICE, keyring_account()), self.issued)
+                lambda: keyring.get_password(service, keyring_account()), self.issued)
             self.pending.append(call)
         call.start("keyring-read")
         return True, call
@@ -240,11 +249,36 @@ def _stuck_after() -> float:
     return KEYRING_STUCK_AFTER_DEADLINES * KEYRING_TIMEOUT_S
 
 
-_KEYRING = _Keyring()
+class Entry:
+    """One credential's keyring entry: its service name, how a message names the
+    credential and whom it is sent to, and the calls pending on it.
+
+    Each has its own reads and its own write lock, so a call stuck on one entry
+    never holds the other's.
+    """
+
+    def __init__(self, service: str, *, what: str, noun: str, asked: str) -> None:
+        self.service = service
+        #: The credential, as a sentence names it: "the Flex token".
+        self.what = what
+        #: The credential after "the new" or "the ... you are replacing": "token".
+        self.noun = noun
+        #: Who a read that fails has sent nothing to: "IBKR".
+        self.asked = asked
+        self.reads = _Keyring(service)
+        #: Held from a write's start until the keychain answers it. A keychain
+        #: waiting on an unlock never lets a write finish, so a write behind one
+        #: still in flight waits for it, inside its own deadline, rather than
+        #: start a thread that would be stuck too. Apart from the reads, so a
+        #: read stuck on an unlock prompt does not hold a save.
+        self.writing = threading.Lock()
+
+
+FLEX = Entry(KEYRING_SERVICE, what="the Flex token", noun="token", asked="IBKR")
 
 
 def _unreadable(
-    call: _KeyringCall | None, arrived: float, wait_s: float,
+    entry: Entry, call: _KeyringCall | None, arrived: float, wait_s: float,
     behind: _KeyringCall | None = None,
 ) -> str:
     """Why a read got no answer, and what clears it.
@@ -253,48 +287,48 @@ def _unreadable(
     """
     now = time.monotonic()
     if call is None:
-        count, oldest = _KEYRING.wedged(now)
+        count, oldest = entry.reads.wedged(now)
         return (
             f"{count} reads of the OS keyring have not returned, the "
             f"oldest after {oldest:.0f}s, so no more are started. "
-            f"Nothing was sent to IBKR. The keychain is usually waiting on a prompt "
-            f"nobody answered: unlock it if one is showing, and if none is, "
+            f"Nothing was sent to {entry.asked}. The keychain is usually waiting on a "
+            f"prompt nobody answered: unlock it if one is showing, and if none is, "
             f"a restart clears them."
         )
     if arrived - call.started >= KEYRING_TIMEOUT_S:
         return (
             f"a read of the OS keyring has not returned after "
             f"{now - call.started:.0f}s, usually a keychain waiting on an unlock "
-            f"prompt nobody answered. Nothing was sent to IBKR. Unlock the keychain "
-            f"if a prompt is showing; if none is, a restart clears it."
+            f"prompt nobody answered. Nothing was sent to {entry.asked}. Unlock the "
+            f"keychain if a prompt is showing; if none is, a restart clears it."
         )
     if behind is not None:
         # The keychain answered the call before this one, so it is not waiting
-        # on an unlock. It is slow, or it asked again (see `read_token`).
+        # on an unlock. It is slow, or it asked again (see `read`).
         return (
             f"the OS keyring is slow or asking again: it took "
             f"{behind.finished - behind.started:.1f}s to answer the read before this "
             f"one, and this one got no answer within {wait_s:g}s. Nothing was sent "
-            f"to IBKR. If macOS asks for permission on every read, choose Always "
-            f"Allow so it stops; otherwise try again."
+            f"to {entry.asked}. If macOS asks for permission on every read, choose "
+            f"Always Allow so it stops; otherwise try again."
         )
     return (
         f"the OS keyring did not answer within {wait_s:g}s, usually because it is "
-        f"waiting for you to unlock it. Nothing was sent to IBKR. Check for a "
-        f"system prompt, then try again."
+        f"waiting for you to unlock it. Nothing was sent to {entry.asked}. Check for "
+        f"a system prompt, then try again."
     )
 
 
-def read_token(*, timeout_s: float | None = None) -> str:
-    """Return the Flex token from the OS keyring, under `keyring_account()`.
+def read(entry: Entry, *, timeout_s: float) -> str | None:
+    """`entry`'s value under `keyring_account()`, or None where none is stored.
 
-    Waits `timeout_s` (default `KEYRING_TIMEOUT_S`) and raises
-    `TokenUnreadable` past it, saying whether the keychain is slow to answer or a
-    call is stuck. A call already pending from before the read began is waited
-    for and then asked again, never taken (see `_Keyring`). An error the keyring
-    backend raises is raised as itself, except macOS's dark-wake refusal, which is
-    `KeychainAsleep`, and a keyring with no backend to reach, which says nothing of
-    whether a token is stored: `TokenUnreadable`.
+    Waits `timeout_s` and raises `TokenUnreadable` past it, saying whether the
+    keychain is slow to answer or a call is stuck. A call already pending from
+    before the read began is waited for and then asked again, never taken (see
+    `_Keyring`). An error the keyring backend raises is raised as itself, except
+    macOS's dark-wake refusal, which is `KeychainAsleep`, and a keyring with no
+    backend to reach, which says nothing of whether a value is stored:
+    `TokenUnreadable`.
 
     THE COST OF ASKING AGAIN, accepted rather than fixed. A read behind another
     pays two round trips, so against a slow keychain the later one can run out
@@ -305,15 +339,14 @@ def read_token(*, timeout_s: float | None = None) -> str:
     would let a read return a token replaced before it began. So the
     message on that path, and the README, say to choose "Always Allow".
     """
-    wait_s = KEYRING_TIMEOUT_S if timeout_s is None else timeout_s
     arrived = time.monotonic()
-    ticket = _KEYRING.ticket()
-    deadline = arrived + wait_s
+    ticket = entry.reads.ticket()
+    deadline = arrived + timeout_s
     behind: _KeyringCall | None = None
     while True:
-        answers, call = _KEYRING.next_call(ticket)
+        answers, call = entry.reads.next_call(ticket)
         if call is None:
-            raise TokenUnreadable(_unreadable(None, arrived, wait_s))
+            raise TokenUnreadable(_unreadable(entry, None, arrived, timeout_s))
         # An older call is waited on only until it counts as stuck, when the next
         # pass starts a fresh one instead.
         until = deadline if answers else min(deadline, call.started + _stuck_after())
@@ -323,18 +356,29 @@ def read_token(*, timeout_s: float | None = None) -> str:
         if finished:
             behind = call
         elif time.monotonic() >= deadline:
-            raise TokenUnreadable(_unreadable(call, arrived, wait_s, behind))
+            raise TokenUnreadable(_unreadable(entry, call, arrived, timeout_s, behind))
     answer = call.answer
     if isinstance(answer, Exception):
         if _status(answer) == DARK_WAKE_STATUS:
             raise KeychainAsleep(
                 f"the keychain is unavailable while the Mac sleeps ({answer})") from answer
         if isinstance(answer, NoKeyringError):
-            raise TokenUnreadable(f"the OS keyring could not be reached, so the Flex token "
-                                  f"could not be read, and nothing was sent to IBKR: "
-                                  f"{answer}") from answer
+            raise TokenUnreadable(f"the OS keyring could not be reached, so {entry.what} "
+                                  f"could not be read, and nothing was sent to "
+                                  f"{entry.asked}: {answer}") from answer
         raise answer
-    token = answer.strip() if isinstance(answer, str) else ""
+    return answer if isinstance(answer, str) else None
+
+
+def read_token(*, timeout_s: float | None = None) -> str:
+    """Return the Flex token from the OS keyring, under `keyring_account()`.
+
+    Waits `timeout_s` (default `KEYRING_TIMEOUT_S`), and fails as `read` does. A
+    token that is not there is `TokenMissing`, and one that cannot be a token at
+    all `TokenRejected`.
+    """
+    stored = read(FLEX, timeout_s=KEYRING_TIMEOUT_S if timeout_s is None else timeout_s)
+    token = (stored or "").strip()
     if not token:
         raise TokenMissing(f"No keyring entry {KEYRING_SERVICE!r} for account "
                            f"{keyring_account()!r}.")
@@ -370,13 +414,6 @@ def token_problem(token: str) -> str | None:
     return None
 
 
-#: Held from a write's start until the keychain answers it. A keychain waiting
-#: on an unlock never lets a write finish, so a write behind one still in flight
-#: waits for it, inside its own deadline, rather than start a thread that would
-#: be stuck too.
-_WRITING = threading.Lock()
-
-
 def write_token(token: str, *, timeout_s: float | None = None) -> None:
     """Store the Flex token in the OS keyring, under `keyring_account()`.
 
@@ -390,50 +427,75 @@ def write_token(token: str, *, timeout_s: float | None = None) -> None:
     trailing newline or a leading space that IBKR then rejects as an invalid
     token. Anything `token_problem` names is refused, with where a good one comes
     from, in the one sentence the settings page and `optjournal setup` print.
-    Nothing here echoes, logs or returns the value.
 
-    Waits `timeout_s` (default `KEYRING_TIMEOUT_S`), behind any write still in
-    flight. A store that says no, or does not answer by then, is a `keyring`
-    refusal: the caller cannot say the token is stored, and only the reader can
-    act on it. A write that lands later is still stored, and storing is
-    idempotent, so trying again costs nothing.
+    Waits `timeout_s` (default `KEYRING_TIMEOUT_S`), and fails as `write` does.
     """
     token = token.strip()
     if problem := token_problem(token):
         raise Refused("token", f"refusing to store this Flex token: {problem}. Copy it "
                                f"again from {ibkr.TOKEN_PAGE}.")
+    write(FLEX, token, timeout_s=KEYRING_TIMEOUT_S if timeout_s is None else timeout_s)
+
+
+def write(entry: Entry, value: str, *, timeout_s: float, withheld: Iterable[str] = ()) -> None:
+    """Store `value` as `entry`'s, under `keyring_account()`.
+
+    Waits `timeout_s`, behind any write of the entry still in flight. A store
+    that says no, or does not answer by then, is a `keyring` refusal: the caller
+    cannot say the value is stored, and only the reader can act on it. A write
+    that lands later is still stored, and storing is idempotent, so trying again
+    costs nothing.
+
+    Nothing here echoes, logs or returns the value. A refusal passes on the
+    backend's own words with `value` and each of `withheld` taken out of them,
+    and does not chain the backend's error, whose traceback would print them
+    whole: a backend that quotes what it was handed would put the secret in the
+    reply and the log.
+    """
     account = keyring_account()
-    wait_s = KEYRING_TIMEOUT_S if timeout_s is None else timeout_s
-    deadline = time.monotonic() + wait_s
-    if _WRITING.acquire(timeout=wait_s):
-        call = _KeyringCall(lambda: _store(token, account))
+    deadline = time.monotonic() + timeout_s
+    if entry.writing.acquire(timeout=timeout_s):
+        call = _KeyringCall(lambda: _store(entry, value, account))
         call.start("keyring-write")
         if call.done.wait(max(0.0, deadline - time.monotonic())):
             if isinstance(call.answer, Exception):
-                raise Refused("keyring", f"the OS keyring refused the write: "
-                                         f"{_write_refusal(call.answer, account)}"
-                              ) from call.answer
+                why = _withheld(_write_refusal(call.answer, entry, account),
+                                (value, *withheld), call.answer)
+                raise Refused("keyring", f"the OS keyring refused the write: {why}"
+                              ) from None
             return
     raise Refused(
-        "keyring", f"the OS keyring did not answer within {wait_s}s, usually because "
+        "keyring", f"the OS keyring did not answer within {timeout_s}s, usually because "
                    f"it is waiting for you to unlock it. Nothing was stored. Check for "
                    f"a system prompt and try again.")
 
 
-def _store(token: str, account: str) -> None:
+def _store(entry: Entry, value: str, account: str) -> None:
     """The write, on its worker, which records the save and frees the next write
     itself: a write that lands after its caller stopped waiting is still stored."""
     try:
-        keyring.set_password(KEYRING_SERVICE, account, token)
+        keyring.set_password(entry.service, account, value)
         # STORED, and only then: the keychain answered, so the next read asks at
         # once rather than wait out a call pending from before, which may be
-        # stuck and cannot hold this token anyway. A refused write proves neither.
-        _KEYRING.saved()
+        # stuck and cannot hold this value anyway. A refused write proves neither.
+        entry.reads.saved()
     finally:
-        _WRITING.release()
+        entry.writing.release()
 
 
-def _write_refusal(exc: Exception, account: str) -> str:
+def _withheld(text: str, values: Iterable[str], exc: Exception) -> str:
+    """`text` with each of `values` taken out, the longest first, so a value that
+    holds another goes whole. Words still holding eight characters of one, a value
+    cut short or escaped, are not passed on: only the error's type is."""
+    values = sorted({value for value in values if value}, key=len, reverse=True)
+    for value in values:
+        text = text.replace(value, "[withheld]")
+    if any(value[at:at + 8] in text for value in values for at in range(len(value) - 7)):
+        return type(exc).__name__
+    return text
+
+
+def _write_refusal(exc: Exception, entry: Entry, account: str) -> str:
     """Why the credential store said no, and what to do about it.
 
     THE MESSAGE IS THE FEATURE. Replacing a token that `security
@@ -451,12 +513,12 @@ def _write_refusal(exc: Exception, account: str) -> str:
     if status in _KEYCHAIN_NOT_OURS:
         return (
             f"the keychain will not let this program replace the existing "
-            f"{KEYRING_SERVICE!r} entry ({_KEYCHAIN_NOT_OURS[status]}, {status}): "
+            f"{entry.service!r} entry ({_KEYCHAIN_NOT_OURS[status]}, {status}): "
             f"it was created by a different program, and macOS refuses to change "
-            f"an item's owner. Delete it once and store the new token:\n"
-            f"  security delete-generic-password -s {KEYRING_SERVICE} "
+            f"an item's owner. Delete it once and store the new {entry.noun}:\n"
+            f"  security delete-generic-password -s {entry.service} "
             f"-a {account}\n"
-            f"Nothing else is lost -- the entry holds only the token you are "
+            f"Nothing else is lost -- the entry holds only the {entry.noun} you are "
             f"replacing."
         )
     return str(exc)

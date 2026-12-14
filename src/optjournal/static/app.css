@@ -1353,9 +1353,12 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
    names; a faded bar is the arm moving back toward zero. */
 .whist{width:84px}
 .whbars{display:block;width:62px;height:22px}
-/* History muted, the newest bright only when strengthening: IAG's reading. */
-.whb.pos{fill:var(--ok);opacity:.45}
-.whb.neg{fill:var(--bad);opacity:.45}
+/* History muted, the newest bright only when strengthening: IAG's reading. A bar
+   whose reading prints as zero wears neither sign and takes the inherited colour,
+   as the meter's knob does. */
+.whb{fill:currentColor;opacity:.45}
+.whb.pos{fill:var(--ok)}
+.whb.neg{fill:var(--bad)}
 /* `.whbars` ranks the bright bar above its sign's muting. */
 .whbars .whb.strong{opacity:1}
 /* The alert bell: quiet when unset, lit when set, the warning colour when the
@@ -1385,8 +1388,8 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
 .wmzero{stroke:var(--dim2)}
 /* The knob takes the page's sign palette through `currentColor`, so `.pos` and
    `.neg` -- the same two classes every signed figure on this page wears -- colour it
-   without a rule of their own here. A reading of exactly zero carries neither and
-   sits at the centre in the inherited colour, which is the honest picture of a
+   without a rule of their own here. A reading that prints as zero carries neither
+   and sits at the centre in the inherited colour, which is the honest picture of a
    reading with no sign. */
 .wmknob{fill:currentColor;stroke:var(--panel);stroke-width:1.5}
 /* The scale ends. Printed because a gauge whose bounds are not on screen could be

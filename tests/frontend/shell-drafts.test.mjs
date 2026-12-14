@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { $, PAYLOAD, advance, boot, count, leave, location, press, serve } from "./shell.mjs";
+import { $, PAYLOAD, advance, boot, count, leave, location, press, serve, type } from "./shell.mjs";
 
 const CARD = { underlying: "GOOG", label: "Short put", status: "closed", anchor: "7", filed: "t:7",
   links: [], link_candidates: [], opened_at: "2026-09-24 10:00:00",
@@ -31,7 +31,6 @@ serve((method, path, body) => {
 });
 location.hash = "#tab=trades";
 await boot();
-const type = (sel, value) => { $(sel).value = value; return $(sel).fire("input"); };
 const write = (value) => type("#j-lessons", value);
 
 test("a page with nothing typed never asks, an open editor included", async () => {

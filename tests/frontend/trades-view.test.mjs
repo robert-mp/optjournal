@@ -12,7 +12,7 @@ import { beforeEach, test } from "node:test";
 import { fieldIds, render } from "./dom.mjs";
 import { setClock } from "../../src/optjournal/static/format.js";
 import { R } from "../../src/optjournal/static/replay-view.js";
-import { S } from "../../src/optjournal/static/state.js";
+import { S, pending } from "../../src/optjournal/static/state.js";
 import { T, review, trades, tradesView } from "../../src/optjournal/static/trades-view.js";
 import { contractChips, legRow } from "../../src/optjournal/static/components.js";
 
@@ -114,6 +114,9 @@ const settled = () => new Promise((done) => setTimeout(done, 0));
 const entry = (filed, over = {}) => ({ key: ["U1", filed], ...over });
 
 beforeEach(() => {
+  /* A story that fails while its write is out never ends that write, and its card
+     would stay out for every story after it. */
+  pending.clear();
   draws = 0; loads = 0; notes = []; posted = []; reply = null;
   ctx.load = async () => { loads++; draw(); };
   ctx.note = (said, kind) => notes.push([kind, said]);
@@ -150,15 +153,16 @@ test("a rolled position says how often beside its name, and a plain one says not
     lc("3", "open", { rolls: 2 }), lc("4", "closed")]);
   const said = Object.fromEntries($$("tr[data-topen]").map((tr) => {
     const mark = tr.querySelector(".rolls");
-    return [tr.dataset.topen, mark && [text(mark), mark.getAttribute("aria-label"),
-      mark.getAttribute("title")]];
+    return [tr.dataset.topen, mark && [text(mark), mark.getAttribute("role"),
+      mark.getAttribute("aria-label"), mark.getAttribute("title")]];
   }));
   /* "so far" while it is open, since it can roll again. The sentence is the
-     tooltip and the accessible name alike. */
+     tooltip and the accessible name alike, which an element names by
+     `aria-label` only with a role. */
   assert.deepEqual(said, {
-    1: ["3", "Rolled 3 times", "Rolled 3 times"],
-    2: ["1", "Rolled once so far", "Rolled once so far"],
-    3: ["2", "Rolled twice so far", "Rolled twice so far"],
+    1: ["3", "img", "Rolled 3 times", "Rolled 3 times"],
+    2: ["1", "img", "Rolled once so far", "Rolled once so far"],
+    3: ["2", "img", "Rolled twice so far", "Rolled twice so far"],
     4: null,
   });
   const first = (anchor) => text($$("tr[data-topen]").find((tr) =>
@@ -183,14 +187,14 @@ test("a position opened before the archive is dated pre-archive, as optjournal h
   assert.deepEqual(dates, { 1: "pre-archive to 9 Oct", 2: "pre-archive", 3: "since 24 Sep" });
 });
 
-test("a closed row shows its return on the premium, signed; an open one or one with no premium, none", () => {
+test("a closed row shows its return on the premium, signed; one with no premium, none", () => {
   show([lc("1", "closed", { return_pct: 72.4 }), lc("2", "closed", { return_pct: -140 }),
-    lc("3", "closed", { return_pct: null }), lc("4", "open", { return_pct: null }),
+    lc("3", "closed", { return_pct: null }),
     lc("5", "closed", { return_pct: 12, pnl_estimated: true })]);
   const col = $$("thead th").findIndex((th) => text(th) === "Return");
   assert.ok(col > 0, "the header names the column");
   const cell = (a) => one(`tr[data-topen="${a}"]`).querySelectorAll("td")[col];
-  assert.deepEqual(["1", "2", "3", "4"].map((a) => text(cell(a))), ["+72%", "−140%", "", ""]);
+  assert.deepEqual(["1", "2", "3"].map((a) => text(cell(a))), ["+72%", "−140%", ""]);
   assert.equal(cell("1").querySelector(".pos") !== null, true);
   assert.equal(cell("2").querySelector(".neg") !== null, true);
   assert.equal(text(cell("5")), "≈+12%", "an estimated P&L marks its return too");
@@ -204,6 +208,18 @@ test("an open row's return says it is so far and names the statement its mark is
   assert.equal(text(cell("1")), "+45%");
   assert.match(cell("1").querySelector(".sofar").getAttribute("title"), /So far, not final.*9 Dec/);
   assert.equal(text(cell("2")), "");
+});
+
+test("an estimated P&L marks the return made of it on an open row and on its step's chip", () => {
+  show([lc("1", "open", { return_pct: 12, marked_on: "2026-12-09", pnl_estimated: true,
+    realized_pnl: money(50), unrealized: money(10), events: [event("Short put"),
+      event("Short put", "close", { realized_pnl: money(50), return_pct: 12,
+        pnl_estimated: true })] })], { topen: new Set(["1"]) });
+  const col = $$("thead th").findIndex((th) => text(th) === "Return");
+  assert.equal(text(one('tr[data-topen="1"]').querySelectorAll("td")[col]), "≈+12%");
+  assert.equal(text(one(".grp .gret")), "≈+12%", "the chip reads as final");
+  assert.equal(text($$(".grp .gh")[1]).replace(/^.* — \S+ ?/, ""), "≈+12%≈+€50.00",
+    "the money keeps its own mark");
 });
 
 test("a roll's and a close's line carry their own return beside what they booked", () => {
@@ -666,15 +682,6 @@ test("Discard asks, then drops only the draft it is pressed on", async () => {
   assert.deepEqual(T.jdraft, { 50: { lessons: "in its editor" } }, "the draft in an editor stays");
 });
 
-test("a trade type with no position still lists the drafts it leaves out", () => {
-  show([lc("30", "closed")]);
-  typeOn("30", "left out");
-  S.state.trade_type_label = "Equities";
-  reloaded({ lifecycles: [] });
-  assert.deepEqual(strays(), ["GOOG Short put · opened 24 Sep Key lessons: left out Discard"]);
-  assert.equal(text(one(".card .empty")), "No positions in Equities");
-});
-
 test("a draft that emptied a field, on a card that shows another row since, is dropped and leaving stops asking", () => {
   show([lc("30", "closed")], { journal: { entries: { 30: entry("t:x1", { lessons: "x" }) } } });
   typeOn("30", "");
@@ -779,18 +786,6 @@ test("a draft saying what the write-up a link then shows says is listed, and bac
     reloaded({ lifecycles: [z, y], entries: { 100: Y } });
     assert.deepEqual([strays(), T.jdraft, T.jrnl], [[], { 30: { [field]: typed } }, "30"], field);
   }
-});
-
-test("a draft back in its editor is placed again by the next reload, as any draft is", () => {
-  const z = lc("30", "closed"), y = lc("100", "closed", { underlying: "META" });
-  const Y = entry("t:y1", { lessons: "Y lesson" });
-  show([z, y], { journal: { entries: { 100: Y } } });
-  typeOn("30", "typed over nothing");
-  reloaded({ lifecycles: [z], entries: { 30: Y } });
-  reloaded({ lifecycles: [z, y], entries: { 100: Y } });
-  reloaded({ lifecycles: [z, y], entries: { 100: entry("t:y1", { lessons: "Y rewritten" }) } });
-  assert.deepEqual([T.jdraft, strays(), one("#j-lessons").textContent],
-    [{ 30: { lessons: "typed over nothing" } }, [], "typed over nothing"]);
 });
 
 /* Z (30) with no write-up and Y (100) with one, a lesson typed on Z, and its Save

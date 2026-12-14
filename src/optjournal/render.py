@@ -671,8 +671,9 @@ def render_watchlist(rows: list[WatchRow], rules: WatchRules, *, watch: str, bar
 
         Both, never one: the date alone makes the reader do the arithmetic, and the
         countdown alone is a bare number in a table whose every other figure is
-        measured off stored closes. Zacks' estimate wears the rules' mark, as the
-        page's does, so a guess from past reporting dates never reads as a date.
+        measured off stored closes. A date its feed has not confirmed wears the
+        rules' mark, as the page's does, so an estimate never reads as a date
+        announced.
 
         The countdown is the row's own (`earnings_when`), the words the tab prints:
         a past date says so rather than printing a negative day count, and the
