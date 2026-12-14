@@ -614,7 +614,10 @@ html body :where(:focus-visible){border-radius:var(--r1)}
    to 1388px of viewport with the longest kicker the header writes). */
 .pfig{display:flex;flex-direction:column;line-height:1.1;white-space:nowrap}
 .plk{font-size:var(--t0);font-weight:var(--w-label);color:var(--dim)}
-.ppl{font-size:var(--t7);
+/* A floor under the figure's width, room for "−€99,999.99", so the pair stays the
+   same width from month to month and the centred stepper does not slide under
+   the pointer as the P&L changes length. */
+.ppl{font-size:var(--t7);min-width:11ch;
   font-weight:var(--w-fig);letter-spacing:var(--tr-tight)}
 
 /* ---- view options ----
