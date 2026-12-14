@@ -219,8 +219,11 @@ function monthSteps(){
   return ['all'].concat([...range].reverse());
 }
 function renderPeriod(){
-  const el=$('#period');
-  if(!drives('month',S.tab)){el.innerHTML='';return;}
+  const el=$('#period'), pick=$('#mpop');
+  if(!drives('month',S.tab)){
+    el.innerHTML=''; pick.innerHTML='';
+    if(pick.matches(':popover-open')) pick.hidePopover();
+    return;}
   const steps=monthSteps(), cur=S.month==='current'?S.state.selected_month||'all':S.month;
   const i=steps.indexOf(cur);
   /* A hand-edited month outside the range has no neighbours to step to. Both
@@ -238,13 +241,32 @@ function renderPeriod(){
       <button data-month="${prev??''}" ${prev===null?'disabled':''}
         title="${prev===null?'account start':esc(tipFor(prev))}"
         aria-label="Previous period">‹</button>
-      <span class="plabel${has?'':' nofill'}"${has?'':' title="No fills in this month"'}
-        >${esc(label)}</span>
+      <button class="plabel${has?'':' nofill'}" popovertarget="mpop" aria-haspopup="dialog"
+        title="${has?'':'No fills in this month. '}Choose a month">${esc(label)}</button>
       <button data-month="${next??''}" ${next===null?'disabled':''}
         title="${next===null?'most recent':esc(tipFor(next))}"
         aria-label="Next period">›</button>
     </div><div class="pfig"><span class="plk caps">Net P&amp;L</span>
       <span class="ppl fig ${pnl.cls}">${pnl.text}</span></div>`;
+  pick.innerHTML=monthPicker(steps,cur);
+}
+
+/* THE MONTH PICKER, behind the period label: every browsable month at once, a row
+   per year, newest first, so a jump of many months is one press rather than many
+   presses of an arrow. A month outside the range is a gap, so each row stays a
+   January-to-December grid; one with no fills is drawn dim, as the label is.
+   Its buttons are the stepper's `data-month`, so a choice loads like a step. */
+function monthPicker(steps,cur){
+  const range=new Set(steps), filled=new Set(S.state.months);
+  const years=[...new Set(steps.filter(m=>m!=='all').map(m=>m.slice(0,4)))].reverse();
+  const cell=m=>range.has(m)
+    ?`<button data-month="${m}" aria-pressed="${m===cur}"${filled.has(m)?'':' class="nofill"'}
+        title="${esc(monthLabel(m))}">${esc(monthLabel(m).split(' ')[0])}</button>`
+    :'<span></span>';
+  return `<button class="mall" data-month="all" aria-pressed="${cur==='all'}">All time</button>`
+    +years.map(y=>`<div class="myear"><span class="myl">${y}</span><div class="mgrid">${
+      Array.from({length:12},(_,i)=>cell(`${y}-${String(i+1).padStart(2,'0')}`)).join('')
+    }</div></div>`).join('');
 }
 
 /* The view options and the button that opens them. The button's LABEL is the
@@ -1032,12 +1054,14 @@ async function load(){
 const SHELL_ACTIONS={
   click:{
     /* The rail and the sub-view switcher. Both are navigation, so both push a
-       history entry and the back button walks them. */
-    'data-tab':el=>{S.tab=el.dataset.tab; draw(true);},
+       history entry and the back button walks them. Going somewhere closes
+       Settings, which would otherwise sit on top of every tab visited. */
+    'data-tab':el=>{S.tab=el.dataset.tab; shell.settings=false; draw(true);},
     /* The month stepper goes through load(), never a redraw: the stats are
        aggregated server-side per period, so a step that only redrew would show a
        month the server never filtered for. `all` is All time. */
     'data-month':el=>{
+      const pick=$('#mpop'); if(pick.matches(':popover-open')) pick.hidePopover();
       /* A selection from the old month means nothing in the new. */
       VIEWS.forEach(v=>v.period?.leave());
       /* Landing back on the current month is the default again, not a pin:

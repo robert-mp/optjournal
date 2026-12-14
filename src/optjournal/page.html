@@ -71,8 +71,8 @@
            keyboard and unannounced to a screen reader; the focus ring, the Enter
            key and the role come with the element. Its text is written by
            `applyTheme` alone, from format.js's THEMES. -->
-      <div class="title">Bitácora <button class="edition" id="edition"
-        title="Switch theme"></button></div>
+      <h1 class="title">Bitácora <button class="edition" id="edition"
+        title="Switch theme"></button></h1>
     </div>
     <!-- The period and its result: a month stepper and the Net P&L it selects.
          Empty on every tab the month does not drive, which is an invariant
@@ -86,8 +86,12 @@
            sees the choices without opening anything. -->
       <div id="vbtn"></div>
       <div class="hdr-icons">
-        <button class="icobtn syncbtn" id="sync" title="Sync from IBKR" aria-label="Sync" disabled>⟳</button>
-        <button class="icobtn" id="cog" title="Journal details">⚙</button>
+        <button class="icobtn syncbtn" id="sync" title="Sync from IBKR" aria-label="Sync" disabled><svg
+          class="wico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path
+          d="M20 11a8 8 0 0 0-14.3-4.9L4 8 M4 4v4h4 M4 13a8 8 0 0 0 14.3 4.9L20 16 M20 20v-4h-4"/></svg></button>
+        <button class="icobtn" id="cog" title="Journal details" aria-label="Journal details"><svg
+          class="wico" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path
+          d="M15 12a3 3 0 1 1-6 0a3 3 0 1 1 6 0z M19 12a7 7 0 1 1-14 0a7 7 0 1 1 14 0z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M4.9 4.9l2.1 2.1 M17 17l2.1 2.1 M4.9 19.1l2.1-2.1 M17 7l2.1-2.1"/></svg></button>
       </div>
     </div>
   </div>
@@ -102,6 +106,10 @@
        choosing Equities reloads the payload and the panel stays open on the new
        state rather than vanishing under the reader's pointer. -->
   <div class="vpop" id="vpop" popover role="dialog" aria-label="View options"></div>
+  <!-- The month picker the period label opens, outside #period for the reason
+       #vpop is outside #vbtn: a redraw refills it rather than closing it. Filled
+       by `renderPeriod`. -->
+  <div class="mpop" id="mpop" popover role="dialog" aria-label="Choose a month"></div>
 
   <!-- A live region, so a screen reader hears "Watching SPY." or a refusal without
        leaving the control that caused it. `polite` because the banner reports, and
@@ -110,7 +118,7 @@
        and go. -->
   <div class="msgbar"><div id="hold" role="status" aria-live="polite"></div>
     <div id="msg" role="status" aria-live="polite"></div></div>
-  <div id="body"></div>
+  <main id="body"></main>
   <div class="foot" id="foot"></div>
   </div>
 </div>

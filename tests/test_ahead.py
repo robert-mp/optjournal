@@ -760,7 +760,7 @@ def test_the_market_tab_opens_on_next_week_from_its_link(conn, tmp_path, clock):
 
 
 def test_the_market_tabs_default_view_is_the_rows_its_label_counts(tmp_path, clock):
-    """`Default (N)` counts the rows the server's default filter passes, and the
+    """`Default N` counts the rows the server's default filter passes, and the
     page at its default shows exactly those rows. A week of EUR releases has none,
     so the default shows nothing and says what the filter hides, rather than
     every row. No currency chip is a default here, and an axis with none chosen
@@ -774,7 +774,7 @@ def test_the_market_tabs_default_view_is_the_rows_its_label_counts(tmp_path, clo
 
     text, _markup = _render(db, tmp_path, clock, "#tab=market")
 
-    assert "Default (0)" in text
+    assert "Default 0" in text
     assert "No events match this filter. 2 of 2 stored events hidden by the filter" in text
     assert "German Prelim CPI" not in text
 

@@ -35,7 +35,7 @@ function tileRegistry(s){
        row of tinted tiles. */
     commissions:(k,key)=>statCard(k, moneyOf(s.commissions),
       basisOf(s.commissions)+' · stated by IBKR',
-      s.commissions.base<0?'pos':'neg',key),
+      s.commissions.base<0?'pos':s.commissions.base>0?'neg':'',key),
     /* No account-level fees tile: market-data and custody charges carry no asset
        category, so they are outside this panel's scope, one category's trades and
        commission. The Costs tab itemises them. */

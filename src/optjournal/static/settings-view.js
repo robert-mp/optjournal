@@ -71,7 +71,7 @@ export function settingsPanel(){
         ${overridden?'disabled':''}>
       <button class="setbtn" id="qidsave" ${overridden||pending.has('query_id')
         ?'disabled':''}>Save</button>
-      <span id="qidmsg" class="dim">${pending.has('query_id')?'saving...'
+      <span id="qidmsg" class="dim">${pending.has('query_id')?'saving…'
         :esc(heldNote('qidmsg'))}</span>
     </div>
     ${overridden?`<div class="note">${esc(se.query_id_note)}</div>`
@@ -84,7 +84,7 @@ export function settingsPanel(){
         confirmOverridden?' disabled':''}>
       <button class="setbtn" id="cqidsave"${confirmOverridden||pending.has('confirm_query_id')
         ?' disabled':''}>Save</button>
-      <span id="cqidmsg" class="dim">${pending.has('confirm_query_id')?'saving...'
+      <span id="cqidmsg" class="dim">${pending.has('confirm_query_id')?'saving…'
         :esc(heldNote('cqidmsg'))}</span>
     </div>${confirmOverridden?`<div class="note">${esc(se.confirm_query_id_note)}</div>`:''}
     <div class="note">Optional. A <b>Trade Confirmation</b> query makes today's fills
@@ -101,7 +101,7 @@ export function settingsPanel(){
       <input id="tok" class="tin mono" type="password" autocomplete="off"
         placeholder="paste to replace">
       <button class="setbtn" id="toksave"${pending.has('token')?' disabled':''}>Save</button>
-      <span id="tokmsg" class="dim">${pending.has('token')?'storing...':esc(heldNote('tokmsg'))}</span>
+      <span id="tokmsg" class="dim">${pending.has('token')?'storing…':esc(heldNote('tokmsg'))}</span>
     </div>
     <div class="setrow">
       <span class="flabel"></span>
@@ -116,7 +116,7 @@ export function settingsPanel(){
      went.`
     )}</div>
 
-    <h2 class="sub3 mt-s7">tastytrade connection</h2>
+    <h2 class="sub3">tastytrade connection</h2>
     <div class="setrow">
       <label class="flabel" for="ttsecret">Client secret</label>
       <input id="ttsecret" class="tin mono" type="password" autocomplete="off"
@@ -127,7 +127,7 @@ export function settingsPanel(){
       <input id="ttrefresh" class="tin mono" type="password" autocomplete="off"
         placeholder="paste to replace">
       <button class="setbtn" id="ttsave"${pending.has('tasty')?' disabled':''}>Save</button>
-      <span id="ttmsg" class="dim">${pending.has('tasty')?'asking tastytrade...'
+      <span id="ttmsg" class="dim">${pending.has('tasty')?'asking tastytrade…'
         :esc(heldNote('ttmsg'))}</span>
     </div>
     <div class="setrow">
@@ -443,6 +443,8 @@ export const settingsView={render:settingsPanel,
     /* The cog's press while the panel is open, the one that closes it: what the
        panel held goes with it. */
     '#cog':()=>{P.held={};},
+    /* A tab press closes the panel too (the shell's `data-tab`). */
+    'data-tab':()=>{P.held={};},
     'data-tilemove':(el,ev,ctx)=>{const k=el.dataset.tilemove;
       moveTile(k,tileDraft().findIndex(dr=>dr.key===k)+Number(el.dataset.dir),ctx);},
     '#tilesave':(el,ev,ctx)=>once('tiles',ctx.draw,async()=>{

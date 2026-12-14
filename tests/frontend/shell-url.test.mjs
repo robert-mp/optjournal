@@ -144,6 +144,20 @@ test("a month step reads its month, leaves the day, and stops at All time and at
   assert.deepEqual(stepper(), [["2026-09", false], ["", true]]);
 });
 
+test("the month picker offers every browsable month and loads the one pressed", async () => {
+  await go("#tab=calendar&month=2026-09");
+  const picker = () => $("#mpop").querySelectorAll("[data-month]");
+  assert.deepEqual(picker().map((b) => b.dataset.month), ["all", "2026-01", "2026-02", "2026-03",
+    "2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10"],
+    "a month outside the range is a gap rather than a button");
+  assert.deepEqual(picker().filter((b) => b.getAttribute("aria-pressed") === "true")
+    .map((b) => b.dataset.month), ["2026-09"]);
+  await press('#mpop [data-month="2026-01"]');
+  await advance(0);
+  assert.deepEqual([lastAsk(), location.hash, text("#period .plabel")],
+    ["month=2026-01", "#tab=calendar&month=2026-01", "Jan 2026"]);
+});
+
 test("a linked day's month is kept when the same link is followed again and when the day is cleared", async () => {
   await go("#tab=calendar");
   await go("#tab=calendar&calday=2026-08-03");

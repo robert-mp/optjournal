@@ -504,7 +504,7 @@ html body :where(:focus-visible){border-radius:var(--r1)}
 /* `flex-wrap` because on a phone the row cannot hold both: at 320px the column is
    168px and the wordmark takes 134 of it. Wrapped, the chip sits on its own line
    under the wordmark. */
-.title{font-size:var(--t8);font-weight:var(--w-fig);letter-spacing:var(--tr-tight);line-height:1.1;
+.title{margin:0;font-size:var(--t8);font-weight:var(--w-fig);letter-spacing:var(--tr-tight);line-height:1.1;
   display:flex;flex-wrap:wrap;align-items:center;gap:var(--s4)}
 /* `font:inherit` because a <button> does not inherit the page's family or size:
    without it the chip renders in the browser's default UI font beside the `--t8`
@@ -588,6 +588,27 @@ html body :where(:focus-visible){border-radius:var(--r1)}
   font-size:var(--t4);font-weight:var(--w-label);
   padding:var(--s2) var(--s5)}
 .plabel.nofill{color:var(--dim)}
+/* The label is the month picker's button: the stepper's button rule is put back
+   to the label's look, with one hint that it opens. */
+.pstep .plabel{anchor-name:--plabel;background:var(--bg2);color:var(--fg);
+  font-size:var(--t4);padding:var(--s2) var(--s5)}
+.pstep .plabel.nofill{color:var(--dim)}
+.pstep .plabel::after{content:" ▾";color:var(--dim)}
+/* The picker hangs under the label, anchored as #vpop is to its button. */
+.mpop{position-anchor:--plabel;top:anchor(bottom);left:anchor(left);
+  bottom:auto;right:auto;margin:var(--s2) 0 0 0;
+  padding:var(--s5);border-radius:var(--r3);border:1px solid var(--line2);
+  background:var(--overlay);color:var(--fg);box-shadow:0 8px 28px var(--shadow)}
+.mpop:popover-open{display:flex;flex-direction:column;gap:var(--s4)}
+.myear{display:flex;align-items:center;gap:var(--s4)}
+.myl{width:3em;font-size:var(--t1);color:var(--dim)}
+.mgrid{display:grid;grid-template-columns:repeat(6,3.4em);gap:var(--s1)}
+.mpop button{font:inherit;font-size:var(--t2);padding:var(--s2) 0;cursor:pointer;
+  background:none;color:var(--fg);border:1px solid transparent;border-radius:var(--r1)}
+.mpop button:hover{border-color:var(--line2)}
+.mpop button.nofill{color:var(--dim)}
+.mpop button[aria-pressed="true"]{background:var(--panel2);border-color:var(--accent)}
+.mpop .mall{align-self:flex-start;padding:var(--s2) var(--s4)}
 /* `nowrap` on the figure: without it the one-row header (above 1320px) beside a
    long kicker breaks the line between the `+` and the number (measured from 1321
    to 1388px of viewport with the longest kicker the header writes). */
@@ -619,7 +640,7 @@ html body :where(:focus-visible){border-radius:var(--r1)}
   background:var(--panel2);border:1px solid var(--line);color:var(--dim);
   cursor:pointer;font-size:var(--t5);--off:.45}
 .icobtn:hover:not(:disabled){color:var(--fg);border-color:var(--line2)}
-.icobtn.busy{animation:spin 1s linear infinite}
+.icobtn.busy svg{animation:spin 1s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 
 /* A control that cannot be used now fades, as far as its own `--off` says, and
@@ -668,6 +689,9 @@ select{font:inherit;padding:var(--s3) var(--s5);border-radius:var(--r2);color:va
 .card{margin-top:var(--s6);padding:var(--s7);border-radius:var(--r3);
   background:var(--panel);border:1px solid var(--line)}
 .card h2{font-size:var(--t6);font-weight:var(--w-fig);margin:0 0 var(--s1)}
+/* A heading that follows content opens a new section, so it takes room above it:
+   the margin above outranks a `.mt-*` utility, which is why this is not one. */
+.card h2:not(:first-child){margin-top:var(--s7)}
 /* The app's own word (collection, a new version, a found journal): a card that
    names itself by its edge, so it reads as the app speaking rather than as data. */
 .card.banner{border-left:3px solid var(--accent);display:flex;flex-wrap:wrap;

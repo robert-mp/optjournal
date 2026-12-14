@@ -94,6 +94,8 @@ test("Commissions is the charge as billed, tinted as a cost, and sized like ever
   assert.equal(tile("commissions").v.textContent, "€12,345,678.90", "a cost was given a minus");
   assert.deepEqual(classes(tile("commissions").v), ["v", "fig", "neg"]);
   assert.deepEqual(classes(tile("net_pnl").v), ["v", "fig", "neg"]);
+  show({ commissions: mo(0) }, { tiles: ["net_pnl", "commissions", "open_premium", "trades"] });
+  assert.deepEqual(classes(tile("commissions").v), ["v", "fig"], "nothing charged is no cost");
 });
 
 test("Open Premium says how many open contracts it leaves out for a cost no record states", () => {

@@ -22,7 +22,7 @@ const statsHead=(first,wide)=>`<tr><th>${first}</th><th class="n">fills</th>
 function statsRow(s,{label,wide=false,klass=''}={}){
   const pnl=signedMo(s.net_pnl);
   return `<tr${klass?` class="${klass}"`:''}>
-  <td class="mono">${esc(label)}</td>
+  <td>${esc(label)}</td>
   <td class="n">${s.total_trades}</td>
   <td class="n">${s.orders}</td>
   <td class="n">${s.closes}</td>
@@ -89,7 +89,7 @@ function monthlyTable(){
   mons.forEach(s=>{
     const y=String(s.month).slice(0,4);
     if(y!==year){year=y;
-      out.push(`<tr class="trgrp"><td class="mono dim" colspan="${columns(head)}">${esc(y)}</td></tr>`);}
+      out.push(`<tr class="trgrp"><td class="dim" colspan="${columns(head)}">${esc(y)}</td></tr>`);}
     out.push(statsRow(s,{label:monthLabel(s.month)}));
   });
   return `<h2 class="sub3">Month by month</h2>

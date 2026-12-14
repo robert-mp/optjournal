@@ -84,3 +84,9 @@ for (const collecting of [true, false]) {
       [1, "saved", collecting ? said : before]);
   });
 }
+
+test("going to a tab from the rail closes Settings", async () => {
+  if (!$("#qid")) await press("#cog");
+  await press('#rail [data-tab="calendar"]');
+  assert.equal($("#qid"), null);
+});
