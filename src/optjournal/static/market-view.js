@@ -65,7 +65,7 @@ export function market(){
   const atDefault=facetsAtDefault(countries,mk.default_countries)
     &&facetsAtDefault(impacts,mk.default_impacts);
   /* One filter for every view, the default one included, so the rows the page
-     opens on are the ones `Default (N)` counts. An axis with nothing selected
+     opens on are the ones `Default N` counts. An axis with nothing selected
      filters nothing OUT, rather than emptying the calendar: "no currency chosen"
      reads as a question not yet asked, and a blank panel with every button dark
      looks broken. Same convention as `events.passes`, where an empty filter tuple
@@ -158,7 +158,7 @@ export function market(){
     <div class="mkaxis"><span class="dim mkaxlabel">show</span>
       <div class="mkbtns">
         <button class="btn sm" data-mkreset="1" ${atDefault?'disabled':''}
-          >Default (${mk.default_events})</button>
+          >Default ${mk.default_events}</button>
         <button class="btn sm" data-mkall="1" ${hidden===0?'disabled':''}
           >All ${mk.total_events}</button>
       </div></div></div>`;

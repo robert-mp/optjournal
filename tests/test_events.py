@@ -404,7 +404,7 @@ console.log(JSON.stringify(out));
         start = datetime.fromtimestamp(midnight(date.fromisoformat(payload["from_day"])), UTC)
         cli = [e["title"] for e in upcoming_data(conn, now=start, days=7,
                                                  everything=False)["events"]]
-        assert (page["rows"], page["button"]) == (cli, f"Default ({len(cli)})"), payload["label"]
+        assert (page["rows"], page["button"]) == (cli, f"Default {len(cli)}"), payload["label"]
         assert payload["default_events"] == len(cli)
     assert sum(len(page["rows"]) for page in drawn) == 3
 

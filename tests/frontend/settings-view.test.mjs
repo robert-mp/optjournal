@@ -76,7 +76,7 @@ test("a redraw while the token is being stored still says so, and a second press
   one("#tok").value = " a-token ";
   const saving = one("#toksave").fire("click");
   draw();
-  assert.deepEqual([one("#toksave").disabled, one("#tokmsg").textContent], [true, "storing..."]);
+  assert.deepEqual([one("#toksave").disabled, one("#tokmsg").textContent], [true, "storing…"]);
   one("#tok").value = "a-token";
   await one("#toksave").fire("click");
   release({ ok: true, present: true, account: "reader", message: "Token stored." });
@@ -130,7 +130,7 @@ test("tastytrade credentials are sent as a pair, cleared once stored, and the Wa
   const saving = one("#ttsave").fire("click");
   draw();
   assert.deepEqual([one("#ttsave").disabled, one("#ttmsg").textContent],
-    [true, "asking tastytrade..."]);
+    [true, "asking tastytrade…"]);
   await one("#ttsave").fire("click");
   release({ ok: true, present: true, account: "reader", message: "tastytrade accepted them." });
   await saving;
@@ -243,7 +243,7 @@ test("a query id or the tiles pressed again while its save is out send nothing, 
     const saving = one(press).fire("click");
     draw();
     assert.deepEqual(busy.map((id) => one(id).disabled), busy.map(() => true), press);
-    if (press === "#qidsave") assert.equal(one("#qidmsg").textContent, "saving...");
+    if (press === "#qidsave") assert.equal(one("#qidmsg").textContent, "saving…");
     await one(press).fire("click");
     release({ ok: true });
     await saving;

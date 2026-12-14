@@ -80,6 +80,7 @@ test("focus goes back to the control drawn in the pressed one's place, counted w
   $(holdings).focus();
   await press(holdings);
   assert.equal(document.activeElement, $(holdings));
+  await press("#cog"); // the tab press closed Settings, where #adv lives
   $("#adv summary").focus();
   await redraw();
   assert.equal(document.activeElement, $("#adv summary"), "a keyless control by its place in its keyed box");

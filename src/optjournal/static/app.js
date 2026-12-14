@@ -1032,8 +1032,9 @@ async function load(){
 const SHELL_ACTIONS={
   click:{
     /* The rail and the sub-view switcher. Both are navigation, so both push a
-       history entry and the back button walks them. */
-    'data-tab':el=>{S.tab=el.dataset.tab; draw(true);},
+       history entry and the back button walks them. Going somewhere closes
+       Settings, which would otherwise sit on top of every tab visited. */
+    'data-tab':el=>{S.tab=el.dataset.tab; shell.settings=false; draw(true);},
     /* The month stepper goes through load(), never a redraw: the stats are
        aggregated server-side per period, so a step that only redrew would show a
        month the server never filtered for. `all` is All time. */
