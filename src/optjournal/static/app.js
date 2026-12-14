@@ -887,7 +887,7 @@ async function pollRun(id){
    of another version, or of none, comes from a process left running across an
    update, and the page raises the restart banner. Set with pyproject's by
    `scripts/release`, and held equal to it by `test_web`. */
-const PAGE_VERSION='0.5.4';
+const PAGE_VERSION='0.6.0';
 
 /* How to restart the server the page faces: its own words, or, with no payload
    or from an older server, the Start file's. */
