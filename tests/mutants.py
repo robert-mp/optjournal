@@ -212,6 +212,25 @@ MUTANTS: tuple[Mutant, ...] = (
            replace="vol is not None",
            breaks="the last print on a strike nobody traded would be read as its price: a "
                   "band a hundredth of its width, on a stock moving 5% a day"),
+    Mutant(key="whatif-anchor", module="replay.py", scope="what_if",
+           find="round(booked.realised + pnl - at_exit, 2)", replace="round(pnl, 2)",
+           breaks="the what-if would start from the model's own figure at the exit rather "
+                  "than what you took, so its error at the exit would read as a gain or a "
+                  "loss holding on made"),
+    Mutant(key="whatif-partial-exit", module="replay.py", scope="_exit",
+           find="first = stamp", replace="break",
+           breaks="a position bought back in two would hold only what the last buyback "
+                  "closed, so the what-if of a partial close would mark half the trade"),
+    Mutant(key="whatif-exit-commission", module="replay.py", scope="what_if",
+           find="exit_cash -= sum(c for c in commissions if c is not None)",
+           replace="exit_cash += sum(c for c in commissions if c is not None)",
+           breaks="a settlement held to would pay back twice the closing commission it "
+                  "never paid, so the exact figure would be off by it"),
+    Mutant(key="whatif-window", module="barplan.py", scope="bars_manifest",
+           find="max(end, beyond(closed_at, expiry, moment) or end)", replace="end",
+           breaks="no bar past a closed hold's own window would be asked for while the "
+                  "source still serves it, so the what-if of every hold would end two "
+                  "sessions after its exit, and an expired contract's never get its closes"),
     Mutant(key="reference-absent", module="barplan.py", scope="fetch_requests",
            find="absent or (request.may_not_exist and exc.status == _NO_DATA)",
            replace="absent",

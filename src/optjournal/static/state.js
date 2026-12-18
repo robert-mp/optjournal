@@ -91,6 +91,24 @@ export function pressKey(actions,ev,ctx){
   return Promise.all(done);
 }
 
+/* EVERY KEY PRESSED, as the shell's one keydown listener hands it on: a `press`
+   (`pressKey`), then every `keydown` hook from the target up, for a control that
+   answers keys of its own (an arrow on a slider), then a key a view binds for the
+   whole page (`keys`, by the key's lower-case name, "h"). That last only off a
+   field, where the key is typing, and without a modifier, which is the browser's
+   or the system's. */
+export function keyDown(actions,ev,ctx){
+  const done=[pressKey(actions,ev,ctx),dispatch(actions,['keydown'],ev,ctx)];
+  const el=ev.target;
+  const typing=el&&el.closest&&el.closest('input,textarea,select,[contenteditable]');
+  if(!typing&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey&&typeof ev.key==='string')
+    for(const table of actions){
+      const fn=(table.keys||{})[ev.key.toLowerCase()];
+      if(fn) done.push(fn(el,ev,ctx));
+    }
+  return Promise.all(done);
+}
+
 /* The state the shell and the view modules share: the tab, the scope the payload
    was asked for, the display currency, the theme and the payload itself. Each
    view keeps its own state in its own module. */

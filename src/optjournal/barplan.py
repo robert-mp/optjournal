@@ -12,7 +12,7 @@ never change again. So there is nothing to poll: the manifest falls out of the
 positions the accounting layer already computed, the cards and the episodes
 they group (``history.build_history``).
 
-Three consequences worth stating because they are easy to "fix" wrongly:
+Four consequences worth stating because they are easy to "fix" wrongly:
 
 * **A card's span for its underlying, an episode's for its contract.** A
   replay draws a card from its first fill to its last close, on the grid that
@@ -28,6 +28,13 @@ Three consequences worth stating because they are easy to "fix" wrongly:
   five-day short put, and TSLA daily across a LEAP's whole life. Those are
   different keys and both are kept; collapsing them by conid would silently
   pick one and lose the other.
+
+* **A closed hold is planned on past its close.** The replay can draw what
+  holding on would have done (`replay.what_if`), for a week of sessions, and the
+  source removes an option's history days after it expires, so those bars are
+  asked for while they exist, every run while the week runs, and never on the
+  day a reader asks (`marketdata.beyond`). Only the END moves: the grid is the
+  hold's own, so a replay draws on the grid it drew before.
 
 * **Option legs are daily whatever the window.** Not a policy choice: the
   public source serves option contracts at daily granularity only (an intraday
@@ -62,7 +69,7 @@ on its expiry (`_references`) and asks for its closes. Three things follow:
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -83,12 +90,14 @@ from optjournal.bars import (
 )
 from optjournal.cards import Books
 from optjournal.db import open_journal, write
+from optjournal.history import Episode
 from optjournal.marketdata import (
     SOURCE,
     VOL_GRID,
     Bar,
     BarRequest,
     BarSize,
+    beyond,
     context_requests,
     horizon,
     money_strike,
@@ -223,6 +232,14 @@ def _references(
     return spans
 
 
+def _last_expiry(episodes: Iterable[Episode]) -> str | None:
+    """The latest expiry of the options among `episodes`, the day the last of a
+    card's contracts settles, or None for a card holding no option."""
+    days = [parts.expiry for episode in episodes
+            if (parts := option_parts(episode.symbol)) is not None]
+    return max(days, default=None)
+
+
 def bars_manifest(
     conn: sqlite3.Connection, *, now: datetime | None = None,
 ) -> list[BarRequest]:
@@ -238,14 +255,27 @@ def bars_manifest(
     underlyings = underlying_conids(conn)
     windows: dict[tuple[str, BarSize], list[BarRequest]] = {}
 
+    def held_window(opened_at: str | None, closed_at: str | None,
+                    expiry: str | None) -> tuple[BarSize, int, int]:
+        """A hold's `window`, on past its close for its what-if (`marketdata.beyond`).
+
+        The GRID is the hold's own: the end moves and the grid does not, so a
+        replay draws on the grid it drew before there was a what-if, and on the
+        grid its bars were fetched on (`replay.replay_bars` asks `window` too)."""
+        grid, start, end = window(opened_at, closed_at, moment)
+        return grid, start, max(end, beyond(closed_at, expiry, moment) or end)
+
     def keep(request: BarRequest) -> None:
         windows.setdefault(request.key, []).append(request)
 
-    def keep_underlying(name: str, opened_at: str | None, closed_at: str | None) -> None:
+    def keep_underlying(name: str, opened_at: str | None, closed_at: str | None,
+                        expiry: str | None) -> None:
         """A replay's underlying across the span it draws, on the chart's grid and
-        on the one the vol solve reads (`replay.replay_bars`, `replay._vol_series`).
-        A stock is its own underlying; an option whose row names none asks for none."""
-        grid, start, end = window(opened_at, closed_at, moment)
+        on the one the vol solve reads (`replay.replay_bars`, `replay._vol_series`),
+        and on past a closed hold for its what-if (`marketdata.beyond`) to the
+        `expiry` its last contract settles on. A stock is its own underlying; an
+        option whose row names none asks for none."""
+        grid, start, end = held_window(opened_at, closed_at, expiry)
         key = series_key(name, underlyings)
         if end > start and name and key:
             for size in dict.fromkeys((grid, VOL_GRID)):
@@ -264,27 +294,32 @@ def bars_manifest(
             stated = trade_type.category != ibkr.OPT or all(
                 leg.underlying_symbol for leg in opening.legs)
             keep_underlying((opening.underlying or "").strip() if stated else "",
-                            opening.first_fill_at, card.closed_at)
-    # Each option's own closes, which the vol solve reads, across its own hold; and
-    # an option on no card (held from before the archive, no fill), replayed alone.
-    # Each expiry the source still serves is held over its options' holds, by its
-    # root and underlying: what a reference contract is named for (`_references`).
+                            opening.first_fill_at, card.closed_at, _last_expiry(card.episodes))
+    # Each option's own closes, which the vol solve reads, across its own hold and on
+    # past its close for the what-if; and an option on no card (held from before the
+    # archive, no fill), replayed alone. Each expiry the source still serves is held
+    # over its options' holds, by its root and underlying: what a reference contract
+    # is named for (`_references`). Over the holds alone, since the band it reads is
+    # drawn over them and no what-if draws one.
     served = int(moment.timestamp()) - EXPIRED_DAYS * 86400
     held_on: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
     for episode in books[ibkr.OPT].report.episodes:
+        parts = option_parts(episode.symbol)
         _grid, start, end = window(episode.opened_at, episode.closed_at, moment)
         if end > start:
             keep(BarRequest(conid=episode.conid, symbol=episode.symbol,
-                            bar_size=VOL_GRID, start=start, end=end, kind="option",
-                            may_vanish=True))
-            parts = option_parts(episode.symbol)
+                            bar_size=VOL_GRID, start=start,
+                            end=held_window(episode.opened_at, episode.closed_at,
+                                            parts.expiry if parts else None)[2],
+                            kind="option", may_vanish=True))
             expiry = clock.expiry_epoch(parts.expiry) if parts else None
             name = (episode.underlying_symbol or "").strip()
             if parts and expiry is not None and expiry > served and name:
                 held_on.setdefault((parts.root, parts.expiry, name), []).append((start, end))
         if id(episode) not in on_card:
             keep_underlying((episode.underlying_symbol or "").strip(),
-                            episode.opened_at, episode.closed_at)
+                            episode.opened_at, episode.closed_at,
+                            parts.expiry if parts else None)
 
     # The put nearest the money on each of those expiries, for the vol the band
     # reads (`replay.MoneyVols`), named from the underlying's closes stored so

@@ -11,7 +11,7 @@
  */
 import { readFileSync } from "node:fs";
 
-import { dispatch, pressKey } from "../../src/optjournal/static/state.js";
+import { dispatch, keyDown } from "../../src/optjournal/static/state.js";
 
 const SHEET = readFileSync(new URL("../../src/optjournal/static/app.css", import.meta.url), "utf8")
   .replace(/\/\*[\s\S]*?\*\//g, "");
@@ -116,7 +116,7 @@ class Element {
       preventDefault() { e.defaultPrevented = true; ev.preventDefault?.(); } };
     const { actions, ctx } = this.doc;
     if (!actions) return Promise.all((this.doc.listeners[type] ?? []).map((listen) => listen(e)));
-    if (type === "keydown") return pressKey(actions, e, ctx);
+    if (type === "keydown") return keyDown(actions, e, ctx);
     return dispatch(actions, type === "click" ? ["click", "press"] : [type], e, ctx);
   }
   *descendants() { for (const c of this.children) { yield c; yield* c.descendants(); } }

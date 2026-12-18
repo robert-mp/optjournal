@@ -267,3 +267,119 @@ export function nextStop(events, from) {
 export function barsPerMs(length, secondsFor, speed) {
   return (length - 1) / (secondsFor * 1000 / speed);
 }
+
+/* ---------------------------------------------------------------- what if I held?
+ *
+ * The hypothetical the server sends beside a closed card's replay
+ * (`replay.WhatIfData`): `series` rows of [close, pnl, source] from the entry's
+ * bar, anchored so the row at `exit_ts` is the realised figure. What is here is
+ * the arithmetic the panel runs on a keystroke or a drag, so it is tested like
+ * the rest of this file; the panel only draws it.
+ */
+
+/** The horizons a what-if offers, each with the last bar it runs to, or null
+ * where the series does not reach it: +1d, +3d and +1w are the first, third and
+ * fifth session after the exit's (`WhatIfData.sessions`), and a 0DTE has one, its
+ * own session's close, the settlement.
+ *
+ * A horizon past the settlement is not offered as a later one: there is nothing
+ * after a contract settles to hold, so a series that settles first ends every
+ * horizon past it at the settlement, and says it did (`settled`). */
+export function horizons(whatif) {
+  if (whatif.odte) return [{ key: "close", label: "to the close", end: whatif.settles,
+    settled: whatif.settles != null }];
+  const last = whatif.series.at(-1)[0];
+  return [["1d", "+1d", 0], ["3d", "+3d", 2], ["1w", "+1w", 4]].map(([key, label, n]) => {
+    const end = whatif.sessions[n] ?? (whatif.settles ?? null);
+    return { key, label, end: end != null && end <= last ? end : null,
+      settled: whatif.sessions[n] == null && whatif.settles != null };
+  });
+}
+
+/** The what-if's row at a bar's close, or null where it has none: before the
+ * entry, or past the last bar it reads. Exact, like `markAt`, for its reason. */
+export function whatIfAt(whatif, ts) {
+  return whatif.series.find((row) => row[0] === ts) ?? null;
+}
+
+/** The chart's points with the what-if drawn: the replay's own, then the
+ * underlying's bars past them that the what-if reads (`WhatIfData.points`), both
+ * cut at `end`, the horizon's last bar. Every point the replay draws without the
+ * what-if keeps its index, so a scrubber position means the same bar either way. */
+export function whatIfPoints(points, whatif, end) {
+  return points.concat(whatif.points).filter((p) => end == null || p[0] <= end);
+}
+
+/** Δ from what you took to a what-if figure, and how sure it is: `exact` only when
+ * the figure is the settlement, which is a fact. A difference under half a cent is
+ * none, which a sum of rounded cents leaves behind. */
+export function deltaOf(whatif, row) {
+  const d = Math.round((row[1] - whatif.realised) * 100) / 100;
+  return { value: Math.abs(d) < 0.005 ? 0 : d, exact: row[2] === "exact" };
+}
+
+/** An exit rule's levels as P&L, from the premium the position opened for
+ * (`WhatIfData.premium`), or null with no premium to measure against.
+ *
+ * A credit is the most a seller can keep, so the TARGET is `target` percent of it
+ * kept, and the STOP is a buyback at `stop` times it: the position grown that many
+ * times against you, a loss of `stop - 1` credits. A debit has no such ceiling, so
+ * its levels are the debit paid's, mirrored: the target a gain of `target` percent
+ * of the debit, and the stop the position worth the debit over `stop`, a loss of
+ * `1 - 1/stop` of it. `basis` names which, for the panel to say. */
+export function ruleLevels(premium, { target, stop }) {
+  if (!premium || !Number.isFinite(target) || !Number.isFinite(stop) || stop <= 1) return null;
+  const paid = Math.abs(premium);
+  return premium > 0
+    ? { basis: "credit", target: paid * target / 100, stop: -paid * (stop - 1) }
+    : { basis: "debit", target: paid * target / 100, stop: -paid * (1 - 1 / stop) };
+}
+
+/** Where an exit rule applied from the entry would have closed the position, on
+ * the what-if's own series: `{index, ts, pnl, source, why}`.
+ *
+ * Every row after the entry's is a chance to fire, checked as the reader asked:
+ * `daily` checks only a bar the contracts closed a real daily close at (or the
+ * settlement), and `hourly` every bar the model marks. On one bar the stop is
+ * read first, then the target, then the time stop, so a bar that crosses both a
+ * level and the clock says the level, and of two levels the loss: a bar's close is
+ * one price, and a rule cannot know it touched the target first.
+ *
+ * The fill is the row's own figure, at the mark: no slippage, and the commission
+ * the real trade paid, which every row but the settlement carries, rather than one
+ * of the rule's own. A rule that never fires holds to the settlement, `settled`,
+ * or to the last row it may read, `never`.
+ *
+ * `levels` is `ruleLevels`', `time` a stamp the time stop fires at or after (null
+ * for none), and `until` the last bar the rule may read. */
+export function ruleExit(series, { from, levels, time = null, check = "daily", until = Infinity }) {
+  let last = -1;
+  for (let i = 0; i < series.length; i++) {
+    const [ts, pnl, source] = series[i];
+    if (ts <= from) continue;
+    if (ts > until) break;
+    last = i;
+    const checked = check === "hourly" || source === "close" || source === "exact";
+    if (!checked) continue;
+    const hit = (why) => ({ index: i, ts, pnl, source, why });
+    if (levels && pnl <= levels.stop) return hit("stop");
+    if (levels && pnl >= levels.target) return hit("target");
+    if (time != null && ts >= time) return hit("time");
+    if (source === "exact") return hit("settled");
+  }
+  if (last < 0) return null;
+  const [ts, pnl, source] = series[last];
+  return { index: last, ts, pnl, source, why: "never" };
+}
+
+/** A clock time on a session, "15:00", as the stamp it names, counted from that
+ * session's 09:30 (`WhatIfData.session_open`): a session holds no change of
+ * clocks, so the minutes since its open place it. Null for a time that is not a
+ * time inside the session. */
+export function sessionClock(open, text) {
+  const m = /^\s*(\d{1,2})(?::(\d{2}))?\s*$/.exec(String(text ?? ""));
+  if (!m) return null;
+  const minutes = Number(m[1]) * 60 + Number(m[2] ?? 0);
+  if (Number(m[2] ?? 0) > 59 || minutes < 9 * 60 + 30 || minutes > 16 * 60) return null;
+  return open + (minutes - (9 * 60 + 30)) * 60;
+}

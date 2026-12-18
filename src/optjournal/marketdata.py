@@ -48,7 +48,15 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from optjournal.clock import MARKET_TZ, SESSION_S, day_of, midnight, parse_day, session_open
+from optjournal.clock import (
+    MARKET_TZ,
+    SESSION_S,
+    day_of,
+    expiry_epoch,
+    midnight,
+    parse_day,
+    session_open,
+)
 from optjournal.net import Malformed, get_json, number
 
 
@@ -132,13 +140,48 @@ def day_epoch(stamp: str | None) -> int | None:
     return None if day is None else midnight(day)
 
 
+def _calendar_days(sessions: int) -> int:
+    """Calendar days that hold `sessions` trading days, with the weekends they
+    reach across."""
+    return sessions + 2 * math.ceil(sessions / 5)
+
+
 def _pad_days(grid: BarSize) -> int:
     """Calendar days of context fetched either side of a hold charted on `grid`:
     the trading days its widest context spans (`BarSize.context_cap` bars, a
     session of hourly ones, a trading week of daily ones) and one more for a
     holiday, with the weekends they reach across."""
-    sessions = math.ceil(grid.context_cap / math.ceil(SESSION_S / grid.seconds)) + 1
-    return sessions + 2 * math.ceil(sessions / 5)
+    return _calendar_days(
+        math.ceil(grid.context_cap / math.ceil(SESSION_S / grid.seconds)) + 1)
+
+
+#: Trading sessions after a closed holding's exit that its replay can carry the
+#: what-if to (`replay.WhatIfData`): a week's, the furthest horizon the panel
+#: offers ("+1w").
+WHATIF_SESSIONS = 5
+
+
+def beyond(closed_at: str | None, expiry: str | None, now: datetime) -> int | None:
+    """Where the bars a closed holding's what-if reads end: `WHATIF_SESSIONS`
+    sessions after the day it closed, one more for a holiday, with the weekends
+    they reach across, and never past its contract's expiry session or the
+    source's `horizon`. None for a holding still held, or for one with no expiry,
+    which no option model prices past its exit.
+
+    Planned AHEAD, beside the hold's own window (`barplan`): the source removes an
+    option's chart days after it expires, so a contract's closes after the exit
+    exist only if they were asked for while it was listed, never on the day a
+    reader asks what holding on would have done.
+
+    The end of that last day, so a close on a Friday still reaches the Monday
+    session a holiday pushes the fifth one to. The expiry's close is the 16:00 of
+    its session, which every bar of that session is stamped before.
+    """
+    closed, settles = day_epoch(closed_at), expiry_epoch(expiry)
+    if closed is None or settles is None:
+        return None
+    end = closed + (_calendar_days(WHATIF_SESSIONS + 1) + 1) * 86400
+    return min(end, settles, horizon(now))
 
 
 def window(

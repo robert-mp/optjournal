@@ -587,7 +587,7 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
   },
   bind:bindReplayControls,
   preserve:()=>['tsearch','lk-pick',...J().fields.map(jf=>'j-'+jf.name),...REPLAY_FIELDS],
-  actions:{
+  actions:{...REPLAY_ACTIONS,
     press:{...REPLAY_ACTIONS.press,
       'data-replay':toggleReplay,
       /* Closing a row closes what it held: its replay, and an editor or link form

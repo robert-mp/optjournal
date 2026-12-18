@@ -12,16 +12,22 @@ import {
   bandEdges,
   barsPerMs,
   deltaDomain,
+  deltaOf,
   deltaSegments,
   domainOf,
   frameAt,
+  horizons,
   xAtPosition,
   markAt,
   nextStop,
   plotGeometry,
   reachedEvents,
+  ruleExit,
+  ruleLevels,
   sessionBreaks,
+  sessionClock,
   strikeSpan,
+  whatIfPoints,
 } from "../../src/optjournal/static/replay.js";
 
 const BOX = { left: 52, top: 12, width: 792, height: 228 };
@@ -397,4 +403,82 @@ test("every replay takes the same wall-clock, whatever its length", () => {
 test("the speed multiplier divides the duration", () => {
   const base = barsPerMs(50, 20, 1);
   assert.ok(Math.abs(barsPerMs(50, 20, 4) - base * 4) < 1e-9);
+});
+
+/* ---------------------------------------------------------------- what if I held? */
+
+const ROW = (ts, pnl, source = "model") => [ts, pnl, source];
+
+test("on one bar a rule reads the stop, then the target, then the clock", () => {
+  /* A credit of 100: the target keeps half of it, the stop buys it back at twice
+     it. The second bar's close is past both levels and the clock at once. */
+  const levels = ruleLevels(100, { target: 50, stop: 2 });
+  assert.deepEqual(levels, { basis: "credit", target: 50, stop: -100 });
+  const both = [ROW(1, 0), ROW(2, -120, "close"), ROW(3, 60, "close")];
+  assert.equal(ruleExit(both, { from: 1, levels, time: 2 }).why, "stop");
+  const kept = [ROW(1, 0), ROW(2, 55, "close")];
+  assert.equal(ruleExit(kept, { from: 1, levels, time: 2 }).why, "target");
+  const quiet = [ROW(1, 0), ROW(2, 10, "close")];
+  assert.deepEqual(ruleExit(quiet, { from: 1, levels, time: 2 }),
+    { index: 1, ts: 2, pnl: 10, source: "close", why: "time" });
+});
+
+test("a rule fills at the first bar it is checked on, from the entry, at that bar's figure", () => {
+  const levels = ruleLevels(100, { target: 50, stop: 2 });
+  /* The entry's own bar is not a chance; daily reads only real closes, so the
+     modelled bar past the target is passed over and the close after it fires. */
+  const series = [ROW(1, 70, "close"), ROW(2, 52), ROW(3, 51, "close"), ROW(4, 90, "close")];
+  assert.deepEqual(ruleExit(series, { from: 1, levels }),
+    { index: 2, ts: 3, pnl: 51, source: "close", why: "target" });
+  assert.equal(ruleExit(series, { from: 1, levels, check: "hourly" }).ts, 2);
+});
+
+test("a rule that never fires holds to the settlement, or to the last bar it may read", () => {
+  const levels = ruleLevels(100, { target: 90, stop: 3 });
+  const settles = [ROW(1, 0), ROW(2, 10, "close"), ROW(3, 20, "exact")];
+  assert.equal(ruleExit(settles, { from: 1, levels }).why, "settled");
+  const runs = [ROW(1, 0), ROW(2, 10, "close"), ROW(3, 20, "close")];
+  assert.deepEqual(ruleExit(runs, { from: 1, levels, until: 2 }),
+    { index: 1, ts: 2, pnl: 10, source: "close", why: "never" });
+});
+
+test("a debit's levels are the debit's own, since it has no credit to keep", () => {
+  /* Paid 200: half again is the target, and a stop at 2 is the position worth half
+     what was paid, a loss of 100. */
+  assert.deepEqual(ruleLevels(-200, { target: 50, stop: 2 }),
+    { basis: "debit", target: 100, stop: -100 });
+  assert.equal(ruleLevels(null, { target: 50, stop: 2 }), null, "no premium, no levels");
+  assert.equal(ruleLevels(100, { target: 50, stop: 1 }), null, "a stop at the credit itself");
+});
+
+test("a clock time names its minute of the session, and nothing outside it", () => {
+  const open = 1_000_000;
+  assert.equal(sessionClock(open, "15:00"), open + 330 * 60);
+  assert.equal(sessionClock(open, " 9:30 "), open);
+  for (const bad of ["9:00", "16:30", "15:75", "noon", ""]) assert.equal(sessionClock(open, bad), null, bad);
+});
+
+test("the horizons end at the sessions after the exit, and at the settlement once it settles", () => {
+  const series = [ROW(10, 0), ROW(20, 1), ROW(30, 2), ROW(40, 3, "exact")];
+  const settling = { odte: false, sessions: [20, 30, 40], settles: 40, series };
+  assert.deepEqual(horizons(settling).map((h) => [h.key, h.end, h.settled]),
+    [["1d", 20, false], ["3d", 40, false], ["1w", 40, true]]);
+  /* Data that stops before a week, with no settlement, offers no week. */
+  const short = { odte: false, sessions: [20], settles: null, series: series.slice(0, 2) };
+  assert.deepEqual(horizons(short).map((h) => h.end), [20, null, null]);
+  assert.deepEqual(horizons({ odte: true, sessions: [], settles: 40, series })
+    .map((h) => [h.label, h.end]), [["to the close", 40]]);
+});
+
+test("the what-if's points follow the replay's, keep their indices and stop at the horizon", () => {
+  const points = [[1, 100], [2, 101]];
+  const whatif = { points: [[3, 99], [4, 98]] };
+  assert.deepEqual(whatIfPoints(points, whatif, 3), [[1, 100], [2, 101], [3, 99]]);
+  assert.deepEqual(whatIfPoints(points, whatif, null).length, 4);
+});
+
+test("Δ is none at the exit and exact only at the settlement", () => {
+  const whatif = { realised: 41.35 };
+  assert.deepEqual(deltaOf(whatif, ROW(1, 41.35)), { value: 0, exact: false });
+  assert.deepEqual(deltaOf(whatif, ROW(2, -100.1, "exact")), { value: -141.45, exact: true });
 });
