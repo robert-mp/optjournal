@@ -148,6 +148,25 @@ def _feeds():
 
 
 @pytest.mark.parametrize("feed", list(_feeds()))
+def test_every_feed_is_asked_under_optjournals_own_name(monkeypatch, feed):
+    """Every feed is told which optjournal asks, and none is told a browser does:
+    Yahoo answered a browser's name with 429 and Nasdaq left it unanswered, which
+    stopped the daily closes and the calendar ahead."""
+    from optjournal.config import current_version
+
+    asked = []
+
+    def unreachable(request, *_a, **_k):
+        asked.append(request.get_header("User-agent"))
+        raise urllib.error.URLError("no route")
+
+    monkeypatch.setattr(net.urllib.request, "urlopen", unreachable)
+    with pytest.raises(FetchError):
+        _feeds()[feed]()
+    assert asked == [f"optjournal/{current_version()}"]
+
+
+@pytest.mark.parametrize("feed", list(_feeds()))
 def test_every_feed_fails_with_the_one_family(monkeypatch, feed):
     """Every feed fails as a `FetchError`, a 404 as `NotFound`, and a page that
     is not JSON answered 200 as one too, so a fan-out over any feed catches one
