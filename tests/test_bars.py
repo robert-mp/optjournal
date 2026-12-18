@@ -519,25 +519,28 @@ def _underlying(conn) -> dict[str, list[tuple[int, int]]]:
 
 def test_a_window_opens_and_closes_at_new_york_midnight(conn):
     """Fills are stamped in ET, so the day a fill falls on begins at ET midnight:
-    read at UTC midnight, every window opened at 20:00 the evening before its pad."""
+    read at UTC midnight, every window opened at 20:00 the evening before its pad.
+    A closed hold's ends at the midnight after the tenth day past its close, which
+    holds a week of sessions and a holiday for its what-if (`marketdata.beyond`)."""
     _round_trip(conn, conid="C1", symbol="TSLA  260807P00300000",
                 opened="2026-07-20", closed="2026-07-22")
     (window,) = [r for r in bars_manifest(conn, now=_NOW) if r.kind == "option"]
     assert (window.start, window.end) == (midnight(date(2026, 7, 16)),
-                                          midnight(date(2026, 7, 26)))
+                                          midnight(date(2026, 8, 2)))
 
 
 def test_overlapping_windows_on_one_underlying_are_one_request(conn):
     """Two short holds a few days apart pad into one span, so they are fetched as
-    one window rather than twice over the same days.
+    one window rather than twice over the same days. The later one's what-if runs
+    past the run's own horizon, so the span ends there.
     """
     _round_trip(conn, conid="C1", symbol="TSLA  260807P00300000",
                 opened="2026-07-20", closed="2026-07-22")
     _round_trip(conn, conid="C2", symbol="TSLA  260814P00300000",
                 opened="2026-07-27", closed="2026-07-29")
     windows = _underlying(conn)
-    assert windows == {"1h": [(_ts("2026-07-16"), _ts("2026-08-02"))],
-                       "1d": [(_ts("2026-07-16"), _ts("2026-08-02"))]}, windows
+    span = (_ts("2026-07-16"), int((_NOW + timedelta(days=1)).timestamp()))
+    assert windows == {"1h": [span], "1d": [span]}, windows
 
 
 def test_windows_years_apart_stay_apart_and_an_old_one_is_not_hourly(conn):

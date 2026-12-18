@@ -44,6 +44,13 @@ map the panel reads, built from the cards and the position snapshots. `replays`
 is the whole interface. It lives here because it needs the marks to build its
 event cards (`_annotations` reads the delta a roll removed out of them), so
 apart, the marks would cross a module boundary or vol would be solved twice.
+
+ONE FIGURE FURTHER STILL. A closed card's replay also carries what holding on
+past the exit would have done (`what_if`), a figure about something that did
+not happen. It is built here because it is the marks again, of the legs held at
+the exit, and it is kept in a shape of its own (`WhatIfData`): bare numbers, no
+`Money`, in a payload no accounting module imports, so it cannot be summed into
+anything the broker stated.
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ import math
 import sqlite3
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from functools import cache
 from typing import Any, Literal, TypedDict
@@ -72,6 +79,7 @@ from optjournal.clock import (
     SESSION_S,
     YEAR_S,
     epoch_et,
+    et_day,
     expiry_epoch,
     is_trading_day,
     session_close,
@@ -80,13 +88,16 @@ from optjournal.clock import (
 from optjournal.fills import OrderId, Position, order_of, position_key
 from optjournal.marketdata import (
     VOL_GRID,
+    WHATIF_SESSIONS,
     BarSize,
     OptionParts,
+    beyond,
     day_epoch,
     option_parts,
     window,
 )
 from optjournal.money import Money, MoneyData, payload_of
+from optjournal.scope import is_odte
 from optjournal.stored import Fill, Snapshot, position_of
 from optjournal.strategies import Card, Event, Kind
 from optjournal.vol import TRADING_DAYS
@@ -1028,6 +1039,11 @@ class ReplayData(TypedDict):
     #: mark carries a P&L (`modelled_marks`).
     cost_unknown: bool
     events: list[Annotation]
+    #: What holding on past the exit would have done (`what_if`), HYPOTHETICAL and
+    #: drawn only when the reader asks; None while held, and for a closed card the
+    #: journal cannot model one for, which `whatif_missing` then says why.
+    whatif: WhatIfData | None
+    whatif_missing: WhatIfMissing | None
 
 
 def _strikes_of(legs: list[ReplayLeg]) -> list[StrikeData]:
@@ -1228,6 +1244,250 @@ def _annotations(
     return sorted(out, key=lambda row: row["ts"])
 
 
+# --------------------------------------------------------------------------
+# What if I held? The one figure here that is not even modelled from what
+# happened, but from what did not: kept in its own shape, beside the rest.
+# --------------------------------------------------------------------------
+
+#: Where a what-if point's figure comes from (`WhatIfData.series`): a bar every
+#: contract still held closed a real daily close at, which the model reprices
+#: exactly (`close`); any other bar the model marks (`model`); and the settlement,
+#: intrinsic at the expiry's own print, which is a fact rather than a mark
+#: (`exact`).
+WhatIfSource = Literal["close", "model", "exact"]
+
+#: Why a closed card's replay carries no what-if, as the panel says it: its
+#: realised P&L is not stated in its contracts' one currency, or a cost it held
+#: is unknown (`unpriced`); it was held to its expiry, so nothing was left to hold
+#: (`expired`); no bar after its exit is stored (`no_bars`); or the model can
+#: price none (`no_model`).
+WhatIfMissing = Literal["unpriced", "expired", "no_bars", "no_model"]
+
+
+class WhatIfData(TypedDict):
+    """What holding the position on past its exit would have done: HYPOTHETICAL.
+
+    Nothing here was charged, booked or even held, so nothing here is Money: the
+    figures are bare numbers in the contracts' currency, and no accounting module
+    reads a replay (`test_replay`'s import check), so a figure that never happened
+    cannot reach a total, a stat or a cost.
+
+    WHAT IS HELD. The legs held just before the exit, as if it never happened: the
+    exit is the run of fills that only closed, after the last that opened anything
+    (`_exit`), so a partial close is part of it and a roll is not. A rolled
+    campaign holds what it held before its final close.
+
+    ANCHORED TO WHAT YOU TOOK. At each bar the figure is the broker-stated realised
+    P&L of the position, plus the change in the model's mark of the legs held from
+    the exit's bar to this one: `realised + (mark(t) - mark(exit))`. So at the exit
+    bar it IS the realised figure, Δ is exactly 0 there, and the model's error in
+    the LEVEL of a mark cannot show up as a gain or a loss nobody made: only its
+    movement does. It carries the commission the real trade paid, the closing one
+    included, as an exit at that bar would have; the drawn line before the exit is
+    the same modelled P&L, moved by one constant to meet the realised figure.
+
+    The settlement is the one figure that is not anchored, because it is not
+    modelled: once every contract held has expired, the position is worth its
+    intrinsic at each expiry's own print (`modelled_marks` says the same of a leg
+    held past expiry), and the figure is what the fills before the exit booked
+    plus that, with no closing commission to pay (`exact`). Where the model was
+    off at the exit, the line steps to it there, and the step is the model's
+    error, shown rather than spread.
+    """
+
+    #: The broker-stated realised P&L the series is anchored to, net of
+    #: commission, in the contracts' currency.
+    realised: float
+    #: The bar the series is anchored at, where Δ is 0: the first whose close holds
+    #: the exit's last fill, or the one before it where that bar is the settlement.
+    exit_ts: int
+    #: The first bar whose close holds the opening fill: where the series starts,
+    #: and an exit rule is applied from.
+    entry_ts: int
+    #: The underlying's ``[close, price]`` after the last bar the replay draws, so a
+    #: chart drawing the what-if runs on past its own last point.
+    points: list[list[float]]
+    #: ``(close, pnl, source)`` per bar, from the entry's to the last the what-if
+    #: reads, the settlement's where it settles first.
+    series: list[tuple[int, float, WhatIfSource]]
+    #: The last bar of each session after the exit's, oldest first, up to
+    #: `marketdata.WHATIF_SESSIONS`: what "+1d", "+3d" and "+1w" end at.
+    sessions: list[int]
+    #: The settlement's bar where the series ends at one, else None.
+    settles: int | None
+    #: Opened on its own expiry day (`scope.is_odte`): the what-if runs to that
+    #: session's close and no further.
+    odte: bool
+    #: The 09:30 of the exit's session, which a clock time on it is counted from.
+    session_open: int
+    #: The opening credit (positive) or debit (negative), net of commission, which
+    #: an exit rule's target and stop are measured against (`strategies.Card.
+    #: premium`); None where the opening fill is not on record.
+    premium: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class Booked:
+    """What the broker stated of a closed card, which its what-if is anchored to."""
+
+    #: Its realised P&L, net of commission, in its contracts' currency, or None
+    #: where no one currency states it.
+    realised: float | None
+    #: Its opening credit or debit (`strategies.Card.premium`), likewise.
+    premium: float | None
+    #: Opened on its own expiry day (`scope.is_odte`).
+    odte: bool
+    #: When it closed, as the card says it.
+    closed_at: str | None
+
+    @classmethod
+    def of(cls, card: Card, currency: str | None) -> Booked:
+        def native(figure: Money | None) -> float | None:
+            ok = figure is not None and currency is not None and figure.currency == currency
+            return figure.native if ok and figure is not None else None
+        return cls(realised=native(card.realized_pnl), premium=native(card.premium),
+                   odte=bool(card.episodes) and all(map(is_odte, card.episodes)),
+                   closed_at=card.closed_at)
+
+
+def _opens_at(leg: ReplayLeg, stamp: int) -> bool:
+    """Whether a leg's fills at `stamp` took its position further from flat."""
+    before, after = _position(leg, stamp - 1)[0], _position(leg, stamp)[0]
+    return abs(after) > abs(before) + 1e-9
+
+
+def _exit(legs: list[ReplayLeg]) -> tuple[int, int] | None:
+    """When a closed position's exit began and ended, ``(first, last)``: the run of
+    fills at the end that only closed, after the last fill that opened anything.
+    None while anything is still held, or with no fill on record."""
+    stamps = sorted({fill_at for leg in legs for fill_at, _qty, _price in leg.fills})
+    if not stamps or any(_position(leg, stamps[-1])[0] for leg in legs):
+        return None
+    first = stamps[-1]
+    for stamp in reversed(stamps):
+        if any(_opens_at(leg, stamp) for leg in legs):
+            break
+        first = stamp
+    return first, stamps[-1]
+
+
+def _closes_of(conn: sqlite3.Connection, conid: str) -> set[int]:
+    """The instants a contract's real daily closes were printed at (`_closed_at`)."""
+    return {_closed_at(stamp, VOL_GRID) for stamp, _ in close_series(conn, conid,
+                                                                     bar_size=VOL_GRID)}
+
+
+def what_if(
+    conn: sqlite3.Connection,
+    legs: list[ReplayLeg],
+    bars: ReplaySeries,
+    events: Sequence[Event],
+    booked: Booked,
+    *,
+    now: datetime,
+) -> tuple[WhatIfData | None, WhatIfMissing | None]:
+    """What holding a closed card's position on past its exit would have done, or
+    why the journal cannot say: ``(whatif, missing)``, both None while it is held.
+
+    Read on the replay's own grid, over the bars it draws and on past them to
+    `marketdata.beyond`, which `barplan` fetches ahead of time for every closed
+    hold (see `WhatIfData` for what is held and how it is anchored). The legs' vols
+    are solved again over that span, from every fill they took, the exit's
+    included: the market's price for a contract at the exit says what it was
+    worth whether or not it was sold, so the what-if is marked at what the
+    market charged after it as the hold was.
+    """
+    spans = _exit(legs)
+    if spans is None:
+        return None, None
+    begun, last = spans
+    held = [leg for leg in legs if _position(leg, begun - 1)[0]]
+    settling = [expiry_epoch(leg.expiry) for leg in held]
+    if not held or None in settling:
+        return None, "no_model"
+    expiries = [stamp for stamp in settling if stamp is not None]
+    settles = max(expiries)
+    if last >= settles:
+        return None, "expired"
+    commissions = [event.money.commission.native for event in events
+                   if (stamp := epoch_et(event.first_fill_at)) is not None and stamp >= begun]
+    if booked.realised is None or not _priced(legs) or None in commissions:
+        return None, "unpriced"
+    if bars.conid is None or bars.bar_size is None or not bars.points:
+        return None, "no_bars"
+    size, drawn = bars.bar_size, bars.points
+    end = beyond(booked.closed_at, max(leg.expiry for leg in held), now)
+    later = close_series(conn, bars.conid, bar_size=size, start=drawn[-1][0] + 1,
+                         end=end) if end is not None else []
+    points = [(stamp, spot) for stamp, spot in [*drawn, *later] if spot > 0]
+    closes = _at_close(points, size)
+    after = [at for at, _spot in closes if at >= last]
+    if not after or (after[0] < settles and len(after) < 2):
+        return None, "no_bars"
+    # The exit's bar, or the one before it where the exit and the settlement fall
+    # in one bar: an anchor there would set the settlement equal to what you took.
+    anchor = after[0] if after[0] < settles else max(
+        (at for at, _spot in closes if at < last), default=None)
+    entry = min((at for at, _spot in closes
+                 if at >= min(f[0] for leg in legs for f in leg.fills)), default=None)
+    if anchor is None or entry is None:
+        return None, "no_model"
+
+    vols = _vol_series(conn, legs, points, bars.conid, size)
+    kept = [replace(leg, fills=tuple(f for f in leg.fills if f[0] < begun), closed=None)
+            for leg in legs]
+    marked = {int(row[0]): row[1] for row in modelled_marks(kept, points, size, vols)
+              if row[0] is not None}
+    at_exit = marked.get(anchor)
+    if at_exit is None:
+        return None, "no_model"
+    exit_cash = sum(-qty * price * leg.multiplier for leg in legs
+                    for fill_at, qty, price in leg.fills if fill_at >= begun)
+    # A commission is stated as the cost it is, a charge positive (`stored._cost`).
+    exit_cash -= sum(c for c in commissions if c is not None)
+    printed = {leg.conid: _closes_of(conn, leg.conid) for leg in held}
+    series: list[tuple[int, float, WhatIfSource]] = []
+    for at, _spot in closes:
+        if at < entry or (end is not None and at > max(end, anchor)):
+            continue
+        if at >= settles:
+            spots = [_spot_at(closes, expiry) for expiry in expiries]
+            if None in spots:
+                break
+            value = sum(_position(leg, begun - 1)[0] * leg.multiplier
+                        * bs_price(spot, leg.strike, 0.0, 0.0, leg.right)
+                        for leg, spot in zip(held, spots, strict=True) if spot is not None)
+            series.append((at, round(booked.realised - exit_cash + value, 2), "exact"))
+            break
+        pnl = marked.get(at)
+        if pnl is None:
+            continue
+        live = [leg for leg in held if (expiry_epoch(leg.expiry) or 0) > at]
+        source: WhatIfSource = ("close" if at == session_close(at)
+                                and all(at in printed[leg.conid] for leg in live)
+                                else "model")
+        series.append((at, round(booked.realised + pnl - at_exit, 2), source))
+    if not any(at > anchor for at, _pnl, _source in series):
+        return None, "no_model"
+    shown = series[-1][0]
+    exit_day = et_day(anchor)
+    sessions = [at for at, _pnl, _source in series
+                if at > anchor and at == session_close(at) and et_day(at) != exit_day]
+    return {
+        "realised": round(booked.realised, 2),
+        "exit_ts": anchor,
+        "entry_ts": entry,
+        "points": [[at, spot] for at, spot in closes
+                   if at > _closed_at(drawn[-1][0], size) and at <= shown],
+        "series": series,
+        "sessions": sessions[:WHATIF_SESSIONS],
+        "settles": shown if series[-1][2] == "exact" else None,
+        "odte": booked.odte,
+        "session_open": session_open(anchor),
+        "premium": None if booked.premium is None else round(booked.premium, 2),
+    }, None
+
+
 def _drawn(points: list[tuple[int, float]], bar_size: BarSize | None) -> list[list[float]]:
     """The chart's points: each close at the instant it was printed.
 
@@ -1261,6 +1521,7 @@ def _replay(
     currency: str | None,
     filled: Sequence[str | None],
     events: Sequence[Event],
+    booked: Booked | None,
     now: datetime,
 ) -> ReplayData:
     """One replay, in the one shape the panel reads for every replay.
@@ -1272,7 +1533,8 @@ def _replay(
     a snapshot, which has no fills anywhere. The bars start at `start`, and
     `opened` is when the trade opened, None where that is unknown: a card's
     first fill on record, and its open date, which a card held from before the
-    archive does not have.
+    archive does not have. `booked` is what the broker stated of a card, which its
+    what-if is anchored to, and None for a snapshot, which has no exit to hold past.
     """
     bars = replay_bars(conn, underlying or "", conids=underlyings,
                        opened_at=start, closed_at=closed, now=now)
@@ -1280,6 +1542,8 @@ def _replay(
         conn, legs, bars.points, underlying_conid=bars.conid, bar_size=bars.bar_size,
         money=money)
     points = _drawn(bars.points, bars.bar_size)
+    whatif, missing = (None, None) if booked is None else what_if(
+        conn, legs, bars, events, booked, now=now)
     return {
         "key": key,
         "underlying": underlying,
@@ -1299,6 +1563,8 @@ def _replay(
         "marks": marks,
         "cost_unknown": not _priced(legs),
         "events": _annotations(events, legs, marks, [int(at) for at, _close in points]),
+        "whatif": whatif,
+        "whatif_missing": missing,
     }
 
 
@@ -1338,12 +1604,13 @@ def replays(
     out: dict[str, ReplayData] = {}
     for key, card in shown.items():
         opening, currencies = card.opening, {leg.currency for leg in card.legs}
+        currency = currencies.pop() if len(currencies) == 1 else None
         out[key] = _replay(
             conn, underlyings, money, key=key, underlying=opening.underlying,
             start=opening.first_fill_at, opened=card.opened_at, closed=card.closed_at,
-            legs=_replay_legs(card),
-            currency=currencies.pop() if len(currencies) == 1 else None,
-            filled=[leg.first_fill_at for leg in card.legs], events=card.events, now=now,
+            legs=_replay_legs(card), currency=currency,
+            filled=[leg.first_fill_at for leg in card.legs], events=card.events,
+            booked=Booked.of(card, currency), now=now,
         )
     of_position = {position_key(position): card.anchor for position, card in claims.items()}
     for snapshot in book:
@@ -1357,6 +1624,6 @@ def replays(
             conn, underlyings, money, key=key, underlying=snapshot.underlying_symbol,
             start=snapshot.open_date_time, opened=snapshot.open_date_time, closed=None,
             legs=[_snapshot_leg(snapshot)], currency=snapshot.currency, filled=[], events=[],
-            now=now,
+            booked=None, now=now,
         )
     return out, of_position

@@ -1903,3 +1903,119 @@ def test_an_underlying_close_that_is_no_price_is_read_as_no_close(conn, tmp_path
     assert epoch_et("2026-01-07 16:00:00") not in [row[0] for row in replay["marks"]]
     at = epoch_et("2026-01-08 16:00:00")
     assert deviation[at] == pytest.approx(0.30 * (_trading_days(at) / 252) ** 0.5, abs=1e-6)
+
+
+# --------------------------------------------------------------------------
+# What if I held? The hypothetical beside the replay (`replay.what_if`).
+# --------------------------------------------------------------------------
+
+#: Two weeks of a put sold on Monday and bought back on Wednesday, its expiry the
+#: second Friday, as the underlying falls through the strike after the exit.
+_HELD = {"2026-01-05": 100.0, "2026-01-06": 100.0, "2026-01-07": 99.0,
+         "2026-01-08": 97.0, "2026-01-09": 96.0, "2026-01-12": 94.0, "2026-01-13": 93.0,
+         "2026-01-14": 92.0, "2026-01-15": 91.0, "2026-01-16": 90.0, "2026-01-20": 90.0}
+_PUT_EXPIRES = epoch_et("2026-01-16 16:00:00")
+#: A fill's commission, stated as the cost it is (`stored._cost`).
+_FEE = Money(1.0, 1.0, "USD")
+
+
+def _put(day: str, spot: float) -> float:
+    """The 95 put's price at `day`'s 16:00, at the one vol its closes are at."""
+    return bs_price(spot, 95.0, (_PUT_EXPIRES - epoch_et(f"{day} 16:00:00")) / _YEAR, 0.30, "P")
+
+
+def _sold_and_bought(conn, closes: list[tuple[str, int]]) -> tuple[dict, float]:
+    """The put sold 2 on Monday at its close and bought back as `closes` says, each
+    `(day, quantity)` at that day's close, its fills charged $1 apiece, and the
+    realised P&L IBKR would book on it: the replay and that figure."""
+    for day, spot in _HELD.items():
+        _daily(conn, [day], spot)
+    _closes(conn, "P95", 95.0, "P", _PUT_EXPIRES, 0.30, _HELD)
+    credit = _put("2026-01-05", 100.0)
+    legs = [replace(_leg("P95", 95.0, "P", "2026-01-16", "2026-01-05 15:59:00", -2, credit),
+                    commission=_FEE)]
+    for day, quantity in closes:
+        legs.append(replace(_leg("P95", 95.0, "P", "2026-01-16", f"{day} 15:59:00", quantity,
+                                 _put(day, _HELD[day]), marker="C"), commission=_FEE))
+    realised = round(sum(-leg.quantity * leg.avg_price * 100 for leg in legs) - len(legs), 2)
+    legs[-1] = replace(legs[-1], realized_pnl=Money(realised, realised, "USD"))
+    return _replay(conn, legs, closed=f"{closes[-1][0]} 15:59:00"), realised
+
+
+def test_the_what_if_meets_what_you_took_at_the_exit_and_settles_on_the_print(conn):
+    """Held on, the put is marked from the exit at the model's moves, so the line
+    meets the realised figure at the exit's bar and Δ is 0 there; each session the
+    contract closed is a real close; and at the expiry it is worth its intrinsic,
+    exactly, with no closing commission to pay. The chart drawn with the what-if
+    off is untouched: its bars end where they did, and the what-if's carry on."""
+    replay, realised = _sold_and_bought(conn, [("2026-01-07", 2)])
+    whatif = replay["whatif"]
+    assert replay["whatif_missing"] is None and whatif, replay["whatif_missing"]
+    series = {at: (pnl, source) for at, pnl, source in whatif["series"]}
+    exit_bar = epoch_et("2026-01-07 16:00:00")
+    assert (whatif["exit_ts"], series[exit_bar][0]) == (exit_bar, realised)
+    friday = epoch_et("2026-01-09 16:00:00")
+    moved = (_put("2026-01-09", 96.0) - _put("2026-01-07", 99.0)) * 2 * 100
+    assert series[friday] == (pytest.approx(realised - moved, abs=0.01), "close")
+    # Sold for the credit less its commission, and settled $5 in the money on two.
+    held_to_expiry = _put("2026-01-05", 100.0) * 2 * 100 - 1 - 5 * 2 * 100
+    assert whatif["series"][-1] == (_PUT_EXPIRES, pytest.approx(held_to_expiry, abs=0.01), "exact")
+    assert whatif["settles"] == _PUT_EXPIRES
+    # The sessions after the exit's: Thursday to the following Wednesday is five,
+    # and the settlement on the Friday ends the series after seven.
+    assert whatif["sessions"] == [epoch_et(f"{day} 16:00:00") for day in (
+        "2026-01-08", "2026-01-09", "2026-01-12", "2026-01-13", "2026-01-14")]
+    drawn = [at for at, _spot in replay["points"]]
+    assert drawn[-1] < whatif["points"][0][0] and whatif["points"][-1][0] == _PUT_EXPIRES
+    assert drawn[-1] == epoch_et("2026-01-08 16:00:00"), "the drawn chart moved"
+
+
+def test_a_partial_close_is_part_of_the_exit_so_the_what_if_holds_both(conn):
+    """Bought back one on Tuesday and the other on Wednesday, the exit began on
+    Tuesday: the what-if holds the two contracts held before it, and settles both."""
+    replay, _realised = _sold_and_bought(conn, [("2026-01-06", 1), ("2026-01-07", 1)])
+    held_to_expiry = _put("2026-01-05", 100.0) * 2 * 100 - 1 - 5 * 2 * 100
+    assert replay["whatif"]["series"][-1][1] == pytest.approx(held_to_expiry, abs=0.01)
+
+
+def test_a_what_if_is_missing_for_a_reason_the_panel_can_say(conn):
+    """Still held, there is no exit to hold past and nothing to say. Held to its
+    expiry, nothing was left to hold. Closed with no bar stored after the exit,
+    the journal has nothing to mark it at."""
+    _daily(conn, list(_HELD), 100.0)
+    open_leg = _leg("P95", 95.0, "P", "2026-01-16", "2026-01-05 15:59:00", -1, 1.0)
+    held = _replay(conn, [open_leg])
+    assert (held["whatif"], held["whatif_missing"]) == (None, None)
+    expired = _replay(conn, [open_leg, _leg("P95", 95.0, "P", "2026-01-16",
+                                            "2026-01-16 16:00:00", 1, 0.0, marker="C")],
+                      closed="2026-01-16 16:00:00")
+    assert (expired["whatif"], expired["whatif_missing"]) == (None, "expired")
+    conn.execute("DELETE FROM price_bars WHERE ts > ?", (epoch_et("2026-01-07 10:00:00"),))
+    late = _replay(conn, [replace(open_leg, commission=_FEE),
+                          replace(_leg("P95", 95.0, "P", "2026-01-16", "2026-01-07 15:59:00",
+                                       1, 0.5, marker="C"), commission=_FEE,
+                                  realized_pnl=Money(48.0, 48.0, "USD"))],
+                   closed="2026-01-07 15:59:00")
+    assert (late["whatif"], late["whatif_missing"]) == (None, "no_bars")
+
+
+def test_no_accounting_module_reads_a_replay():
+    """The what-if is a figure nobody was charged, kept apart by type and by import:
+    no module that totals, scores or costs anything imports `replay`, so nothing a
+    replay carries can reach a stat, a card's figure or a cost."""
+    import ast
+
+    from conftest import ROOT
+
+    readers = []
+    for name in ("stats", "cards", "costs", "history", "campaigns", "strategies",
+                 "estimate", "ledger", "money", "nav"):
+        tree = ast.parse((ROOT / "src" / "optjournal" / f"{name}.py").read_text("utf-8"))
+        for node in ast.walk(tree):
+            named = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
+                     else [node.module or ""] if isinstance(node, ast.ImportFrom) else [])
+            if any(module.endswith("replay") for module in named) or (
+                    isinstance(node, ast.ImportFrom) and node.module == "optjournal"
+                    and any(alias.name == "replay" for alias in node.names)):
+                readers.append(name)
+    assert readers == [], f"these accounting modules import the replay: {readers}"
