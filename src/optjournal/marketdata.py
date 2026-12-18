@@ -190,6 +190,14 @@ SOURCE_RANK: dict[str, int] = {SYNTHETIC_SOURCE: 0, SOURCE: 10}
 
 _CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 
+#: What the chart endpoint is asked with: a bare ``Mozilla/5.0``, not the full
+#: browser string `net.HEADERS` carries for Nasdaq. The source throttles that
+#: string as a bot's. Measured 2026-12-18, ten requests for SPY with each: the
+#: full Chrome/120 string answered HTTP 429 nine times, the bare one 200 every
+#: time. A 429 on every chart request leaves the 0DTE tab without its S&P close
+#: and VIX, and every replay and watchlist row without bars.
+CHART_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+
 
 @dataclass(frozen=True)
 class Bar:
@@ -467,7 +475,8 @@ def _get_chart(symbol: str, query: str, *, what: str) -> Any:
     parts of the response.
     """
     name = source_symbol(symbol)
-    return get_json(_CHART_URL.format(symbol=name) + query, what=f"{name} {what}")
+    return get_json(_CHART_URL.format(symbol=name) + query, what=f"{name} {what}",
+                    headers=CHART_HEADERS)
 
 
 def fetch_quote(symbol: str) -> Quote:

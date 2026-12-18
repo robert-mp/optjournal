@@ -1266,7 +1266,7 @@ def test_a_contract_the_source_answers_in_another_shape_fails_alone(conn, monkey
     _option_trade(conn, conid="C1", symbol="AAA  260101P00100000",
                   underlying="AAA", ucid="U1", date="2026-01-05", trade_id="t1")
 
-    def reply(url, *, what):
+    def reply(url, *, what, headers=None):
         if "/AAA260101P00100000?" in url:
             return {"chart": {"error": None, "result": ["x"]}}
         return _chart([1767623400], open=[100.0], close=[100.0])
@@ -1279,6 +1279,23 @@ def test_a_contract_the_source_answers_in_another_shape_fails_alone(conn, monkey
     assert outcome.written >= 1, "one odd reply abandoned the whole run"
 
 
+def test_the_chart_source_is_asked_with_a_bare_user_agent(monkeypatch):
+    """Bars and quotes are asked with `CHART_HEADERS`, not the full browser string
+    Nasdaq needs: the chart source throttles that string with HTTP 429."""
+    from optjournal.net import HEADERS
+
+    asked = []
+
+    def reply(url, *, what, headers=None):
+        asked.append(headers)
+        return _chart([1767623400], open=[100.0], close=[100.0])
+
+    monkeypatch.setattr(marketdata, "get_json", reply)
+    marketdata.fetch_bars("SPY", bar_size=marketdata.BarSize.DAILY, start=0, end=1)
+    assert asked == [marketdata.CHART_HEADERS]
+    assert asked[0]["User-Agent"] != HEADERS["User-Agent"]
+
+
 def test_a_symbol_the_source_quotes_in_another_shape_fails_alone(tmp_path, monkeypatch):
     """One watched symbol's odd reply blanks its own row of the quote refresh, as a
     failed request does, and the others are quoted."""
@@ -1288,7 +1305,7 @@ def test_a_symbol_the_source_quotes_in_another_shape_fails_alone(tmp_path, monke
     from optjournal.feeds import Feeds
     from optjournal.watchlist import quotes
 
-    def reply(url, *, what):
+    def reply(url, *, what, headers=None):
         if "/BBB?" in url:
             return {"chart": {"error": None, "result": [{"meta": ["x"]}]}}
         return _quote_payload(regularMarketPrice=10.0, regularMarketTime=1786114925)
