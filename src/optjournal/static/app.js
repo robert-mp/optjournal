@@ -6,7 +6,7 @@
    this", which is how the reader's map of what the page does drifts from what it
    does. */
 import {$, BASE, DISP, JOBRUN, QUOTE, QUOTES, S, api, cooldownLeft, dispatch, jobFor, once,
-  pending, pressKey, runPolls,
+  keyDown, pending, runPolls,
   restatement, scopeNote, signedMo, tabList} from './state.js';
 import {THEMES, esc, glyph, icon, longDay, monthLabel, plural, readerClock, serverNow,
   setClock, shortDay} from './format.js';
@@ -1109,10 +1109,10 @@ const ctx={draw,load,note,runJob};
    nothing off its tab. `toggle` does not bubble, so it is caught on its way down. */
 const live=()=>[SHELL_ACTIONS,VIEW[S.tab].actions||{},shell.settings?settingsView.actions:{}];
 for(const type of ['input','change','submit','dragstart','dragover','dragleave','drop',
-  'dblclick','animationend'])
+  'dblclick','animationend','pointerdown','pointermove','pointerup','pointerout'])
   document.addEventListener(type,ev=>dispatch(live(),[type],ev,ctx));
 document.addEventListener('click',ev=>dispatch(live(),['click','press'],ev,ctx));
-document.addEventListener('keydown',ev=>pressKey(live(),ev,ctx));
+document.addEventListener('keydown',ev=>keyDown(live(),ev,ctx));
 document.addEventListener('toggle',ev=>dispatch(live(),['toggle'],ev,ctx),true);
 
 /* An edited or externally set hash is honoured, so the URL is the source of
