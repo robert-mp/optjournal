@@ -307,6 +307,9 @@ html{
   --focusedge:var(--accentlit1); --picked:var(--accentlit1); --impmd:var(--accentlit1);
   --sectionkick:var(--accentlit1); --alertset:var(--accentlit1); --link:var(--accentlit1);
   --emoveband:var(--accent2); --roll:var(--accent); --held:var(--accent);
+  /* The replay's what-if: its dashed line in the P&L's own hue, the zone after the
+     exit a hairline's wash, and the dragged exit lit as a control is. */
+  --ghost:var(--chartline); --whatifzone:var(--hairline); --handle:var(--accentlit1);
 }
 /* A browser without `color-mix()` (Safari before 16.2, Firefox before 113) draws
    each theme's washes from these, which a test holds equal to the mix above. */
@@ -1571,6 +1574,94 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
    a position held for a single bar is not nothing -- so it gets a dot. */
 .replay .ddot{fill:var(--dim);stroke:none}
 .replay .zero{stroke:var(--line2);stroke-dasharray:2 4;opacity:.7}
+/* WHAT IF I HELD? The hypothetical beside a closed card's replay: a toggle, and
+   with it a P&L pane under the price. Everything hypothetical is DASHED, the line
+   past the exit and the box each of its figures sits in, and the broker's figure
+   sits in a solid box of its own. Its line is the P&L's own hue, since it is the
+   same P&L carried on, and never the gain-loss pair, which a figure nobody booked
+   does not earn. */
+.replay .sk.after{opacity:.35}
+.replay .edge.faint,.replay .edgelab.faint{opacity:.4}
+.rwrap>svg.drag{cursor:ew-resize;touch-action:none}
+.replay .hyzone{fill:var(--whatifzone)}
+.replay .hyzlab,.replay .hyplab{font-size:var(--replay-label);font-weight:var(--w-label);
+  letter-spacing:var(--tr-caps)}
+.replay .hyzlab{fill:var(--label);paint-order:stroke;stroke:var(--bg2);stroke-width:3px}
+.replay .hyplab{fill:var(--dim)}
+.replay .hypnl{fill:none;stroke:var(--chartline);stroke-width:1.9;stroke-linejoin:round}
+.replay .hyghost{fill:none;stroke:var(--ghost);stroke-width:1.7;stroke-dasharray:6 4;
+  stroke-linejoin:round}
+.replay .hyghost.dim{opacity:.3}
+/* What you took, held flat from the exit: dotted and quiet, the line the dashed
+   one is read against. */
+.replay .hyreal{stroke:var(--dim2);stroke-width:1.2;stroke-dasharray:1 3}
+.replay .hyring{fill:var(--bg2);stroke:var(--ghost);stroke-width:1.3}
+.replay .hycur{fill:var(--bg2);stroke:var(--ghost);stroke-width:2}
+.replay .hysettle{fill:none;stroke:var(--fg);stroke-width:1.3;opacity:.7}
+.replay .hysdot{fill:var(--dim)}
+.replay .hysdot.pos,.replay .hyslab.pos{fill:var(--ok)}
+.replay .hysdot.neg,.replay .hyslab.neg{fill:var(--bad)}
+.replay .hyslab,.replay .hyssub{paint-order:stroke;stroke:var(--bg2);stroke-width:3px}
+.replay .hyslab{fill:var(--fg);font-size:var(--replay-text);font-weight:var(--w-fig)}
+.replay .hyssub{fill:var(--dim);font-size:var(--replay-label);letter-spacing:var(--tr-caps)}
+/* A rule's levels: the target in the gain hue and the stop in the loss one, which
+   are levels of P&L, and the time stop in the label's. */
+.replay .hythr{stroke-width:1;stroke-dasharray:4 3;opacity:.8}
+.replay .hythr.t{stroke:var(--ok)}
+.replay .hythr.s{stroke:var(--bad)}
+.replay .hythr.m{stroke:var(--label)}
+.replay .hytlab{font-size:var(--replay-label);paint-order:stroke;stroke:var(--bg2);stroke-width:3px}
+.replay .hytlab.t{fill:var(--ok)}
+.replay .hytlab.s{fill:var(--bad)}
+.replay .hytlab.m{fill:var(--label)}
+.replay .hydia{fill:var(--ghost);stroke:var(--bg2);stroke-width:1.2}
+.replay .hydlab{fill:var(--ghost);font-size:var(--replay-text);font-weight:var(--w-label);
+  paint-order:stroke;stroke:var(--bg2);stroke-width:3px}
+.replay .hyhandle{stroke:var(--handle);stroke-width:1.6}
+.replay .hydot{fill:var(--handle);stroke:var(--bg2);stroke-width:1.6}
+.replay .hygrip{fill:var(--handle);stroke:var(--bg2);stroke-width:1.5;cursor:ew-resize}
+.hyrow{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5);
+  margin-top:var(--s4);padding-top:var(--s4);border-top:1px solid var(--line)}
+/* Off, dashed like what it draws; on, lit, as a control that is switched on. */
+.btn.hybtn{display:inline-flex;align-items:center;gap:var(--s2);font-size:var(--t1);
+  padding:var(--s2) var(--s4);color:var(--fg);border-style:dashed;border-color:var(--accentedge)}
+.btn.hybtn[aria-pressed="true"]{background:linear-gradient(180deg,var(--accentlit1),var(--accentlit2));
+  color:var(--onaccent);border-style:solid;border-color:var(--accentlit1)}
+.hyicon{width:16px;height:8px;overflow:visible}
+.hyicon line{stroke:currentColor;stroke-width:1.6;stroke-dasharray:3 2.5}
+.hyseg button,.hyhz button,.hycheck button{--segy:var(--s2);--segx:var(--s4);font-size:var(--t1)}
+.hyopts{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5);flex:1 1 280px}
+.hyrule{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s3) var(--s5)}
+.hyf{display:inline-flex;align-items:center;gap:var(--s2);font-size:var(--t1);color:var(--dim);
+  white-space:nowrap}
+input.tin.hynum{min-width:0;width:3.6em;padding:var(--s1) var(--s2);font-size:var(--t1);
+  text-align:right}
+input.tin.hynum.wide{width:4.6em}
+input.tin.hynum[aria-invalid="true"]{border-color:var(--bad)}
+/* The three figures: the hypothetical, what you took, and Δ, the broker's in a
+   solid box and the two that were never booked in dashed ones. One column on a
+   phone, the hypothetical first. */
+.hyreads{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr);
+  gap:var(--s3);margin-top:var(--s4)}
+@media(max-width:600px){.hyreads{grid-template-columns:minmax(0,1fr)}}
+.hycell{padding:var(--s2) var(--s5);border-radius:var(--r2);min-width:0}
+.hycell.real{background:var(--panel);border:1px solid var(--line2)}
+.hycell.hyp{background:var(--whatifzone);border:1px dashed var(--accentedge)}
+.hyk{font-size:var(--t0);letter-spacing:var(--tr-caps);color:var(--label);font-weight:var(--w-label);
+  display:flex;flex-wrap:wrap;gap:var(--s1) var(--s2);align-items:center}
+.hyk .mono{letter-spacing:0;text-transform:none;color:var(--dim);font-weight:var(--w-body)}
+.hyv{font-size:var(--t6);font-weight:var(--w-fig);line-height:1.3}
+.hynote{margin-top:var(--s3)}
+/* Where a figure came from. A real close, plain; a modelled mark, the warning's
+   colours, since it is the least sure; the settlement, the label's; and the
+   hypothetical and the broker's own, by their boxes' edges. */
+.hytag{display:inline-block;font-family:var(--mono);font-size:var(--t0);font-weight:var(--w-body);
+  letter-spacing:var(--tr-caps);text-transform:uppercase;padding:0 var(--s1);border-radius:var(--r1);
+  border:1px solid var(--line2);color:var(--fg);line-height:1.5;white-space:nowrap}
+.hytag.model{color:var(--warnfg);border-color:var(--warnfill);background:var(--warnfill)}
+.hytag.exact{color:var(--label);border-color:var(--label)}
+.hytag.hyp{color:var(--ghost);border-style:dashed;border-color:var(--accentedge)}
+.hytag.broker{color:var(--dim);background:var(--seg2)}
 .linkish{font:inherit;font-size:var(--t1);color:var(--dim);text-decoration:underline;padding:0}
 .linkish:hover{color:var(--fg)}
 

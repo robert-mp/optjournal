@@ -13,7 +13,7 @@ import { beforeEach, test } from "node:test";
 import { declared, render } from "./dom.mjs";
 import { setClock } from "../../src/optjournal/static/format.js";
 import { S } from "../../src/optjournal/static/state.js";
-import { R, REPLAY_ACTIONS, bindReplayControls, replayPanel } from "../../src/optjournal/static/replay-view.js";
+import { HY, R, REPLAY_ACTIONS, bindReplayControls, replayPanel } from "../../src/optjournal/static/replay-view.js";
 
 /* The event kinds, strike sides and band sources the server sends (test_frontend
    holds the file to Python). */
@@ -470,4 +470,107 @@ test("a replay whose cost is not on record says so where the P&L would be, and o
     open({ ...replay(3), marks, cost_unknown: costUnknown });
     assert.match(one("#rread").textContent, new RegExp(`· ${says}$`));
   }
+});
+
+/* ---------------------------------------------------------------- what if I held? */
+
+/* A put closed at bar 2 of six, held on in the what-if to bar 7, where it settles:
+   bar 3 a real close, the rest marked. Its credit was 200 and it took 100. */
+const WHATIF = { realised: 100, exit_ts: T0 + 2 * 3600, entry_ts: T0,
+  points: [[T0 + 6 * 3600, 106], [T0 + 7 * 3600, 107]],
+  series: [[T0, 0, "model"], [T0 + 3600, 60, "model"], [T0 + 2 * 3600, 100, "model"],
+    [T0 + 3 * 3600, 130, "close"], [T0 + 4 * 3600, 90, "model"], [T0 + 5 * 3600, 150, "model"],
+    [T0 + 6 * 3600, 170, "model"], [T0 + 7 * 3600, 210, "exact"]],
+  sessions: [T0 + 3 * 3600, T0 + 5 * 3600, T0 + 7 * 3600], settles: T0 + 7 * 3600, odte: false,
+  session_open: T0, premium: 200 };
+const closed = (over = {}) => ({ ...replay(6), closed_ts: T0 + 2 * 3600, whatif: WHATIF,
+  whatif_missing: null, ...over });
+
+/* The shell's loop: a control's redraw renders the panel again and binds it. */
+function live(r) {
+  rp = r;
+  const ctx = { draw() {
+    doc = render(replayPanel(rp, "Realised", "€1.00"), { actions: [REPLAY_ACTIONS], ctx });
+    bindReplayControls();
+  } };
+  ctx.draw();
+}
+const said = (sel) => one(sel).textContent.replace(/\s+/g, " ").trim();
+
+beforeEach(() => {
+  Object.assign(HY, { on: false, tool: "hold", horizon: "3d", drag: null, rules: {
+    days: { target: "50", stop: "2", days: "21", check: "daily" },
+    odte: { target: "50", stop: "2", clock: "15:00" } } });
+});
+
+test("with the what-if off a closed card's replay draws what it drew before there was one", () => {
+  const toggle = /<div class="hyrow">[\s\S]*?<\/button><\/div>/;
+  const drawn = replayPanel(closed(), "Realised", "€1.00");
+  assert.match(drawn, toggle, "a closed card offers the what-if");
+  assert.equal(drawn.replace(toggle, ""),
+    replayPanel(closed({ whatif: null }), "Realised", "€1.00"));
+  assert.doesNotMatch(replayPanel({ ...replay(6), whatif: null, whatif_missing: null },
+    "Unrealised", "€1.00"), toggle, "an open position has no exit to hold past");
+});
+
+test("H draws the what-if, its figures hypothetical and boxed apart from what you took", () => {
+  live(closed());
+  doc.body.fire("keydown", { key: "h" });
+  assert.equal(one("#hyon").getAttribute("aria-pressed"), "true");
+  assert.ok(one(".hypnl") && one("#hyfull"), "no P&L pane");
+  /* At the end of +3d the put has settled: exact, and Δ exact with it. */
+  assert.deepEqual([said("#hyhyp .hyv"), said("#hyhyp .hytag"), said("#hytook .hyv"),
+    said("#hydelta .hyv")], ["= +$210.00", "exact", "+$100.00", "= +$110.00"]);
+  assert.ok(one("#hyhyp").classList.contains("hyp") && one("#hytook").classList.contains("real"));
+  /* Scrubbed back to the real close after the exit, the figure is a mark. */
+  const scrub = one("#rscrub");
+  scrub.value = "3"; scrub.fire("input");
+  assert.deepEqual([said("#hyhyp .hyv"), said("#hyhyp .hytag"), said("#hydelta .hyv")],
+    ["≈ +$130", "close", "≈ +$30"]);
+  one('[data-hytool="rule"]').fire("click");
+  one("#hytarget").fire("keydown", { key: "h" });
+  assert.equal(one("#hyon").getAttribute("aria-pressed"), "true", "a key typed in a field toggled it");
+  doc.body.fire("keydown", { key: "h" });
+  assert.equal(one(".hypnl"), null, "H again leaves it off");
+});
+
+test("the dragged exit moves a bar a key, reads what that exit would have taken, and Esc puts it back", () => {
+  HY.on = true; HY.tool = "drag";
+  live(closed());
+  const grip = () => one("#hygrip");
+  assert.equal(said("#hydelta .hyv"), "$0", "the handle starts on your exit");
+  grip().fire("keydown", { key: "ArrowLeft" });
+  assert.deepEqual([said("#hyhyp .hyk"), said("#hyhyp .hyv"), said("#hydelta .hyv")],
+    ["Exit here 14 Oct, 10:30 modelled", "≈ +$60", "≈ −$40"]);
+  grip().fire("keydown", { key: "ArrowLeft" });
+  assert.equal(said("#hyhyp .hyv"), "≈ +$60", "the handle went back past the entry");
+  grip().fire("keydown", { key: "End" });
+  assert.equal(said("#hyhyp .hyv"), "= +$210.00");
+  grip().fire("keydown", { key: "Escape" });
+  assert.equal(said("#hydelta .hyv"), "$0");
+});
+
+test("an exit rule is read as it is typed, and a field that names no number names no rule", () => {
+  HY.on = true; HY.tool = "rule";
+  live(closed());
+  /* Half the 200 credit is 100: on daily closes it is first kept at bar 3's close. */
+  assert.match(said("#hyhyp .hyk"), /^Rule exit · target hit 14 Oct, 12:30 close$/);
+  const target = one("#hytarget");
+  target.value = "80"; target.fire("input");
+  assert.match(said("#hyhyp .hyk"), /^Rule exit · target hit .* exact$/, "160 is kept only at the settlement");
+  one('[data-hycheck="hourly"]').fire("click");
+  one("#hytarget").value = "50"; one("#hytarget").fire("input");
+  assert.match(said("#hyhyp .hyk"), /11:30 modelled$/, "hourly reads the modelled bar 2");
+  one("#hystop").value = "x"; one("#hystop").fire("input");
+  assert.equal(one("#hystop").getAttribute("aria-invalid"), "true");
+  assert.match(said(".hyrow + .cap, .hyopts .cap"), /Type a number in each field/);
+  assert.equal(HY.rules.days.stop, "x", "the next trade of its kind opens with what was typed");
+});
+
+test("a closed card with no what-if says why, and H does nothing on it", () => {
+  live(closed({ whatif: null, whatif_missing: "expired" }));
+  assert.equal(one("#hyon").disabled, true);
+  assert.equal(said("#hywhy"), "Held to expiry: nothing was left to hold past it.");
+  doc.body.fire("keydown", { key: "h" });
+  assert.equal(HY.on, false);
 });
