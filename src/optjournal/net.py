@@ -23,6 +23,7 @@ import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
+from optjournal.config import current_version
 from optjournal.locks import HELD
 from optjournal.outcome import Cause
 
@@ -31,11 +32,13 @@ TIMEOUT_S = 15
 #: The most of a body one read asks for.
 _CHUNK = 64 * 1024
 
-#: Nasdaq refuses a bare client; a browser user agent and a JSON accept header are
-#: what it answers, measured. The other feeds answer them too.
+#: Every feed is asked under optjournal's own name and a JSON accept header, never
+#: a browser's. Measured on 2026-12-18: to a Chrome user agent, and to Python's
+#: default one, Yahoo answered 429 and Nasdaq sent nothing until the timeout;
+#: to `optjournal/<version>` both answered 200. Nasdaq wants the version too:
+#: a bare `optjournal` timed out.
 HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                   "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"),
+    "User-Agent": f"optjournal/{current_version()}",
     "Accept": "application/json",
 }
 
