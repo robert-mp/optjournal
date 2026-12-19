@@ -13,6 +13,18 @@
 
 import { domain, scales } from "./chart.js";
 
+/* The first timestamp at or after ts. Bars, bands and marks are sorted by
+ * the server. An exact mark and an interpolated fill use the same search. */
+function lowerBound(rows, ts) {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (rows[mid][0] < ts) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /* An empty or single-point series has no shape to draw and no scale to derive.
  * Two points is the minimum that can express a direction. */
 export const MIN_POINTS = 2;
@@ -37,29 +49,28 @@ export function plotGeometry(points, strikes, band, box) {
   const { lo, hi, span } = domainOf(points, strikes, band);
   const last = points.length - 1;
   const { xAt, yOf } = scales(points.length, { lo, span }, box);
+  const positionAt = ts => {
+    const hi = lowerBound(points, ts);
+    if (hi === 0) return 0;
+    if (hi > last) return last;
+    const before = points[hi - 1][0];
+    return hi - 1 + (ts - before) / (points[hi][0] - before);
+  };
   return {
     lo,
     hi,
     span,
     yOf,
     xs: points.map((_, i) => xAt(i)),
+    positionAt,
     /* A wall-clock instant onto the ordinal axis: find the bar interval it falls
      * in and interpolate across it. Nearest-bar rounding would drop a fill onto
      * the hour mark, which on a daily chart moves an entry by half a session. */
     at(ts) {
       if (ts == null) return null;
-      if (ts <= points[0][0]) return { x: xAt(0), y: yOf(points[0][1]) };
-      if (ts >= points[last][0]) return { x: xAt(last), y: yOf(points[last][1]) };
-      for (let i = 1; i <= last; i++) {
-        if (points[i][0] >= ts) {
-          const room = points[i][0] - points[i - 1][0];
-          const f = (ts - points[i - 1][0]) / room;
-          return {
-            x: xAt(i - 1) + f * (xAt(i) - xAt(i - 1)),
-            y: yOf(points[i - 1][1] + f * (points[i][1] - points[i - 1][1])),
-          };
-        }
-      }
+      const pos = positionAt(ts);
+      const i = Math.floor(pos), a = points[i][1], b = points[Math.min(i + 1, last)][1];
+      return { x: xAt(pos), y: yOf(a + (pos - i) * (b - a)) };
     },
   };
 }
@@ -78,11 +89,51 @@ export function xAtPosition(xs, position) {
   return xs[low] + (xs[high] - xs[low]) * (position - low);
 }
 
+/** Shape-preserving cubic segments through the closes. Slopes are limited to
+ * the smaller adjacent change, and vanish at extrema, so the curve never
+ * invents a high or low. Intraday session gaps stay straight. The path, its
+ * moving tip and a fill's position on the path share these control points. */
+export function priceTrace(points, geo, breaks) {
+  const { xs, yOf } = geo;
+  const ys = points.map(p => yOf(p[1]));
+  const gaps = new Set(breaks);
+  const slopes = ys.map((y, i) => {
+    const before = i > 0 && !gaps.has(i) ? y - ys[i - 1] : null;
+    const after = i + 1 < ys.length && !gaps.has(i + 1) ? ys[i + 1] - y : null;
+    if (before == null || after == null) return before ?? after ?? 0;
+    if (before * after <= 0) return 0;
+    return Math.sign(before) * Math.min(Math.abs(before), Math.abs(after));
+  });
+  const path = [`M${xs[0].toFixed(2)} ${ys[0].toFixed(2)}`];
+  for (let i = 1; i < ys.length; i++) {
+    const end = `${xs[i].toFixed(2)} ${ys[i].toFixed(2)}`;
+    if (gaps.has(i)) {
+      path.push(`L${end}`);
+      continue;
+    }
+    const dx = (xs[i] - xs[i - 1]) / 3;
+    path.push(`C${(xs[i - 1] + dx).toFixed(2)} ${(ys[i - 1] + slopes[i - 1] / 3).toFixed(2)} `
+      + `${(xs[i] - dx).toFixed(2)} ${(ys[i] - slopes[i] / 3).toFixed(2)} ${end}`);
+  }
+  return {
+    path: path.join(' '),
+    yAt(position) {
+      const i = Math.floor(position), t = position - i;
+      if (!t) return ys[i];
+      if (gaps.has(i + 1)) return ys[i] + t * (ys[i + 1] - ys[i]);
+      const u = 1 - t;
+      // The same cubic in Hermite form, evaluated directly at t on the x axis.
+      return u * u * (1 + 2 * t) * ys[i] + t * t * (1 + 2 * u) * ys[i + 1]
+        + u * t * (u * slopes[i] - t * slopes[i + 1]);
+    },
+  };
+}
+
 /** Everything the panel shows for one scrub position.
  *
  * `revealWidth` is the clip that HIDES the future: a replay you can see the end
- * of is not reviewing a decision, it is reading an outcome. The half-unit of
- * slack keeps the marker at the revealed edge rather than cutting it in half.
+ * of is not reviewing a decision, it is reading an outcome. Its edge follows
+ * the same x coordinate as the price marker.
  *
  * `pnl` and `delta` come from the modelled marks, looked up by TIMESTAMP rather
  * than by shared index: the marks series is shorter than the bars whenever a
@@ -91,7 +142,7 @@ export function xAtPosition(xs, position) {
  *
  * A FRACTIONAL `position` is accepted, and this is the line between smooth motion
  * and fabricated data. `x` and `revealWidth` interpolate, so the marker glides.
- * `index`, `ts`, `price`, `pnl` and `delta` snap to the NEAREST REAL BAR, so
+ * `index`, `ts`, `price`, `pnl` and `delta` stay at the last reached close, so
  * every number the panel prints is one a bar actually recorded. Interpolating
  * those would contradict markAt directly, whose whole point is that a
  * neighbouring bar's P&L presented as this bar's is a quiet fabrication -- and a
@@ -99,7 +150,7 @@ export function xAtPosition(xs, position) {
  */
 export function frameAt(state, position) {
   const { points, marks, xs } = state;
-  const index = Math.round(position);
+  const index = Math.floor(position);
   const [ts, price] = points[index];
   const mark = markAt(marks, ts);
   const x = xAtPosition(xs, position);
@@ -108,7 +159,7 @@ export function frameAt(state, position) {
     ts,
     price,
     x,
-    revealWidth: x + 1.2,
+    revealWidth: x,
     pnl: mark ? mark[1] : null,
     delta: mark ? mark[2] : null,
   };
@@ -121,11 +172,8 @@ export function frameAt(state, position) {
  * Points before the first solvable vol legitimately have none.
  */
 export function markAt(marks, ts) {
-  for (const row of marks) {
-    if (row[0] === ts) return row;
-    if (row[0] > ts) return null;
-  }
-  return null;
+  const row = marks[lowerBound(marks, ts)];
+  return row && row[0] === ts ? row : null;
 }
 
 /** Indices where the ET calendar day changes, for the session rules.
@@ -135,8 +183,11 @@ export function markAt(marks, ts) {
  */
 export function sessionBreaks(points, dayOf) {
   const breaks = [];
+  let previous = points.length ? dayOf(points[0][0]) : null;
   for (let i = 1; i < points.length; i++) {
-    if (dayOf(points[i][0]) !== dayOf(points[i - 1][0])) breaks.push(i);
+    const day = dayOf(points[i][0]);
+    if (day !== previous) breaks.push(i);
+    previous = day;
   }
   return breaks;
 }
@@ -201,32 +252,33 @@ export function strikeSpan(strike, geometry, box) {
   return { x1: Math.min(x1, x2), x2: Math.max(x1, x2) };
 }
 
-/** Upper and lower edges of the expected-move envelope, as point lists. */
-export function bandEdges(band, geometry) {
-  const upper = [];
-  const lower = [];
+/** Separate envelopes where intervening price bars have no expected move. */
+export function bandSegments(band, geometry) {
+  const runs = [];
+  let previous = -2;
   for (const row of band) {
-    const spot = geometry.at(row[0]);
-    upper.push([spot.x, geometry.yOf(row[2])]);
-    lower.push([spot.x, geometry.yOf(row[1])]);
+    const pos = geometry.positionAt(row[0]);
+    const x = xAtPosition(geometry.xs, pos);
+    if (pos !== previous + 1) runs.push({ upper: [], lower: [] });
+    const { upper, lower } = runs[runs.length - 1];
+    upper.push([x, geometry.yOf(row[2])]);
+    lower.push([x, geometry.yOf(row[1])]);
+    previous = pos;
   }
-  return { upper, lower };
+  return runs;
 }
 
-/** Which event annotations the replay has reached at bar `index`.
- *
- * An event is reached at its own bar (`bar`, which the server sends: the first
- * whose close holds it), the frame a card seeks to and playback stops on. By bar
- * rather than by a pixel comparison, but agreeing with one: the fill dots are
- * clipped by the reveal edge, and an event inside a bar lies between the
- * previous point and this one, so its dot is revealed on the frame its card
- * lights.
- *
- * Returns the timestamps rather than the objects, so the caller can toggle
- * existing DOM by key instead of re-rendering cards on every scrub tick.
- */
-export function reachedEvents(events, index) {
-  return events.filter((e) => e.bar <= index).map((e) => e.ts);
+/** Index of the latest reached event, or -1 before the first. The server's
+ * annotations are in timestamp order and their containing bars increase with
+ * them. Several events can land on one close; the focus card uses the last. */
+export function lastReachedEvent(events, index) {
+  let lo = 0, hi = events.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (events[mid].bar <= index) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
 }
 
 /** The bar index playback must not advance past, given where it started.

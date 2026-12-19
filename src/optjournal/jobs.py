@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
-from optjournal import clock, ibkr
+from optjournal import clock, ibkr, journal
 from optjournal import settings as prefs
 from optjournal.barplan import backfill_bars
 from optjournal.config import Home, Refused
@@ -486,6 +486,9 @@ def _confirm(ctx: Context) -> Outcome:
     rates = live_rates(result.raw_path, base, quote)
     with write(ctx.home.journal) as unit:
         ingested = ingest_confirms(unit, result.raw_path, base=base, rates=rates)
+        if (ctx.from_date is None and ctx.to_date is None and ingested.new_trade_ids
+                and prefs.read(ctx.home).journal_prompts):
+            journal.queue_prompts(unit, ingested.new_trade_ids)
         pending = provisional(unit, today=clock.today())
     detail = warned(f"{ingested.trades_inserted} new, "
                     f"{ingested.trades_skipped_existing} already known", ingested.warnings)

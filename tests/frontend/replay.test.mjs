@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  bandEdges,
+  bandSegments,
   barsPerMs,
   deltaDomain,
   deltaOf,
@@ -17,17 +17,18 @@ import {
   domainOf,
   frameAt,
   horizons,
-  xAtPosition,
+  lastReachedEvent,
   markAt,
   nextStop,
   plotGeometry,
-  reachedEvents,
+  priceTrace,
   ruleExit,
   ruleLevels,
   sessionBreaks,
   sessionClock,
   strikeSpan,
   whatIfPoints,
+  xAtPosition,
 } from "../../src/optjournal/static/replay.js";
 
 const BOX = { left: 52, top: 12, width: 792, height: 228 };
@@ -240,16 +241,23 @@ test("band edges pair upper with lower at the same x", () => {
     [2000, 95, 125],
   ];
   const geo = geometry(PRICE, [], band);
-  const { upper, lower } = bandEdges(band, geo);
+  const [{ upper, lower }] = bandSegments(band, geo);
   assert.equal(upper.length, 2);
   assert.equal(lower.length, 2);
   assert.equal(upper[0][0], lower[0][0], "the two edges drifted apart in x");
   assert.ok(upper[0][1] < lower[0][1], "the upper edge is not above the lower");
 });
 
+test("a missing band at a price bar makes two separate envelopes", () => {
+  const band = [[1000, 95, 105], [3000, 96, 114]];
+  const runs = bandSegments(band, geometry());
+  assert.deepEqual(runs.map(r => r.upper.length), [1, 1]);
+  assert.equal(runs[1].lower[0][0], geometry().xs[2]);
+});
+
 test("a card seeks to the frame it lights at, and its dot is drawn by then", () => {
   /* The three readings of one event have to land on one frame: the card the
-     strip lights (reachedEvents), the frame a click on it seeks to (its `bar`,
+     strip lights (lastReachedEvent), the frame a click on it seeks to (its `bar`,
      the first close at or after it, as the server names it), and the dot the
      reveal clip uncovers. A card seeking to the bar BEFORE its close lands on a
      frame where the card is dark and the dot still hidden while the P&L beside
@@ -258,12 +266,12 @@ test("a card seeks to the frame it lights at, and its dot is drawn by then", () 
   const state = { points: PRICE, marks: [], xs: geo.xs };
   for (const [ts, bar] of [[500, 0], [1000, 0], [1100, 1], [1900, 1], [2000, 1], [2400, 2], [3000, 2]]) {
     const frame = frameAt(state, bar);
-    assert.deepEqual(reachedEvents([{ ts, bar }], frame.index), [ts],
+    assert.equal(lastReachedEvent([{ ts, bar }], frame.index), 0,
                      `the card for ${ts} is dark on the frame it seeks to`);
     assert.ok(geo.at(ts).x <= frame.revealWidth,
               `the dot for ${ts} is hidden on the frame its card seeks to`);
     if (bar > 0) {
-      assert.deepEqual(reachedEvents([{ ts, bar }], bar - 1), [],
+      assert.equal(lastReachedEvent([{ ts, bar }], bar - 1), -1,
                        `the card for ${ts} was already lit a frame earlier`);
     }
   }
@@ -271,9 +279,9 @@ test("a card seeks to the frame it lights at, and its dot is drawn by then", () 
 
 test("an event is reached only once the replay reaches its bar", () => {
   const events = [{ ts: 1500, bar: 1 }, { ts: 2500, bar: 2 }];
-  assert.deepEqual(reachedEvents(events, 0), [], "an event leaked early");
-  assert.deepEqual(reachedEvents(events, 1), [1500]);
-  assert.deepEqual(reachedEvents(events, 2), [1500, 2500]);
+  assert.equal(lastReachedEvent(events, 0), -1, "an event leaked early");
+  assert.equal(lastReachedEvent(events, 1), 0);
+  assert.equal(lastReachedEvent(events, 2), 1);
 });
 
 test("a reached card and its fill dot agree at every frame", () => {
@@ -284,7 +292,7 @@ test("a reached card and its fill dot agree at every frame", () => {
   const fillTs = 1900;
   for (let i = 0; i < PRICE.length; i++) {
     const frame = frameAt({ points: PRICE, marks: [], xs: geo.xs }, i);
-    const carded = reachedEvents([{ ts: fillTs, bar: 1 }], frame.index).length > 0;
+    const carded = lastReachedEvent([{ ts: fillTs, bar: 1 }], frame.index) >= 0;
     const dotted = geo.at(fillTs).x <= frame.revealWidth;
     assert.equal(carded, dotted, `card and dot disagree at bar ${i}`);
   }
@@ -320,16 +328,32 @@ test("the marker glides but the readout does not lie", () => {
   assert.ok(half.revealWidth > zero.revealWidth
             && half.revealWidth < one.revealWidth);
 
-  // Values snap to the nearest REAL bar. 0.5 rounds to bar 1.
-  assert.equal(half.price, one.price);
-  assert.equal(half.ts, one.ts);
-  assert.equal(half.index, 1);
-  // And 0.4 rounds the other way, so the readout is always some bar's own.
+  // A close and its mark stay hidden until the cursor actually reaches it.
+  assert.equal(half.price, zero.price);
+  assert.equal(half.ts, zero.ts);
+  assert.equal(frameAt(state, 0.999).index, 0);
   const low = frameAt(state, 0.4);
   assert.equal(low.price, zero.price);
   assert.equal(low.ts, zero.ts);
   assert.ok(PRICE.some(([ts, px]) => ts === low.ts && px === low.price),
             "the frame reported a price no bar recorded");
+});
+
+test("the smooth trace passes through each close, stays inside each segment, and leaves session gaps straight", () => {
+  const points = [8, 10, 10, 20, 11, 12, 2].map((price, i) => [1000*i, price]);
+  const geo = geometry(points);
+  const trace = priceTrace(points, geo, [4]);
+  for (const [i, p] of points.entries()) assert.equal(trace.yAt(i), geo.yOf(p[1]));
+  for (let i = 0; i < points.length - 1; i++) {
+    const [a, b] = [trace.yAt(i), trace.yAt(i+1)];
+    for (const t of [0.1, 0.25, 0.5, 0.75, 0.9]) {
+      const y = trace.yAt(i+t);
+      assert.ok(y >= Math.min(a,b)-1e-9 && y <= Math.max(a,b)+1e-9);
+      if (i===3) assert.ok(Math.abs(y-(a+t*(b-a))) < 1e-9);
+    }
+  }
+  assert.match(trace.path, /C/);
+  assert.match(trace.path, /L/);
 });
 
 test("P&L and delta never interpolate", () => {
@@ -363,7 +387,7 @@ test("playback halts on a frame where the event it halts for is lit", () => {
   let at = -1;
   for (const ts of [1500, 2500]) {
     at = nextStop(events, at);
-    assert.ok(reachedEvents(events, at).includes(ts),
+    assert.equal(events[lastReachedEvent(events, at)].ts, ts,
               `halted on bar ${at}, where the event at ${ts} is not reached`);
   }
 });

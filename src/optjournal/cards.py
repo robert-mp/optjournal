@@ -71,6 +71,7 @@ def _campaigns_for(
         order_of_trade=order_of_trade,
         standalone=by_broker,
         links=journal.links(conn),
+        splits=journal.splits(conn),
     )
 
 
@@ -225,6 +226,9 @@ def _refusal(ends: tuple[Campaign, Campaign], unders: tuple[str | None, str | No
     re-ingest cannot rebuild reads as lost."""
     if ends[0] is ends[1]:
         return Refused("link", "a position cannot be linked to itself.")
+    if set(ends[0].splits).intersection(ends[1].splits):
+        return Refused("link", "these positions were marked as separate. Restore the inferred "
+                               "roll on either trade before linking them.")
     categories = [card.episodes[0].asset_category for card in ends]
     if categories[0] != categories[1]:
         return Refused("link", f"{categories[0]} and {categories[1]} are different asset "
@@ -300,6 +304,35 @@ def link(conn: sqlite3.Connection, a: str, b: str) -> None:
     if refusal is not None:
         raise refusal
     journal.link(conn, a, b)
+
+
+def correct_roll(conn: sqlite3.Connection, pair: tuple[str, str], *, restore: bool) -> None:
+    """Split a current inferred roll, or restore its original grouping.
+
+    Validate against freshly rebuilt cards in the caller's write transaction.
+    Restoring can join two cards with separate write-ups; apply the same
+    protection as a manual join before the correction is removed.
+    """
+    saved = pair in journal.splits(conn)
+    if saved == (not restore):
+        return  # Retrying a completed write has the same outcome.
+    books = Books(conn)
+    current = journal_cards(books)
+    if restore:
+        lookup = named(current)
+        ends = [found[0] for end in pair if (found := lookup(end)) is not None]
+        written = shown(conn, books).entries
+        if len(ends) == 2 and ends[0] is not ends[1] and all(
+                card.anchor in written for card in ends):
+            raise Refused("written", "both trades have journal entries. Keep the writing on one "
+                                     "trade and clear the other before restoring this roll.")
+        conn.execute("DELETE FROM campaign_splits WHERE broker = 'ibkr'"
+                     " AND closed_fill = ? AND opened_fill = ?", pair)
+    else:
+        if not any(pair in card.inferred_rolls.values() for card in current):
+            raise Refused("stale", "this close and open no longer form an inferred roll. "
+                                   "Reload the trade to see its current grouping.")
+        conn.execute("INSERT INTO campaign_splits (closed_fill, opened_fill) VALUES (?, ?)", pair)
 
 
 def file_entry(conn: sqlite3.Connection, card: Campaign, values: dict[str, Any], *,

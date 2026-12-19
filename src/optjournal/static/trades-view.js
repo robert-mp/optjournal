@@ -2,7 +2,7 @@
    its events' legs, and the journal layer on that card, the one thing on this page
    no statement records. Also the Journal tab's review of what the write-ups say. */
 
-import {columns, esc, etDay, infoTip, openedDay, pct, plural, shortDay, signedPct} from './format.js';
+import {columns, esc, etDay, infoTip, money, openedDay, pct, plural, shortDay, signedPct} from './format.js';
 import {estMark, legRow, provisionalBanner} from './components.js';
 import {R, REPLAY_ACTIONS, REPLAY_FIELDS, bindReplayControls, replayPanel, toggleReplay}
   from './replay-view.js';
@@ -10,7 +10,7 @@ import {$, S, api, once, pending, signedCash, signedMo} from './state.js';
 
 /* The Trades tab's own state. */
 export const T={
-  /* Which positions the list shows ('all', 'open' or 'closed'), the symbol
+  /* Which positions the list shows ('all', 'open' or 'closed'), the trade
      search, and the rows opened into their cards, by anchor. None is in the hash,
      for the watchlist filters' reason, but a replay named in the hash opens its
      row, so a link to a replay still lands on it. */
@@ -26,6 +26,7 @@ export const T={
      card's editor keeps it and reopening shows it. A save clears what it sent, and
      closing the card and agreeing to discard it clears all of it. */
   jdraft:{},
+  eventEditor:null,eventDraft:new Map(),
   /* What each draft was typed over, by anchor (`draftFrom`): the row its card
      showed as it began, and the card. A statement or a link can give a card
      another row, or fold it into another card, while a draft waits, and the draft
@@ -93,6 +94,45 @@ function rollMark(lc){
     ROLL_ICON}"/></svg>${n}</span>`;
 }
 
+const SEARCH_ALIASES={puts:'put',calls:'call',roll:'rolled',rolls:'rolled',
+  assignment:'assigned',expiry:'expired',exercise:'exercised',leap:'leaps'};
+const MONTHS='january february march april may june july august september october november december'.split(' ');
+
+function matchesTrade(lc,terms){
+  if(!terms.length) return true;
+  const words=new Set([lc.status,...(lc.dispositions||[]).map(s=>s.toLowerCase())]);
+  const addLabel=s=>{
+    const label=String(s||'').toLowerCase();
+    label.split(/\s+/).forEach(w=>words.add(w));
+    label.split(/[\s-]+/).forEach(w=>words.add(w));
+    words.add(label);
+  };
+  const addDate=stamp=>{
+    const day=String(stamp||'').slice(0,10);
+    if(!/^\d{4}-\d\d-\d\d$/.test(day)) return;
+    const month=MONTHS[Number(day.slice(5,7))-1];
+    words.add(day); words.add(day.slice(0,7)); words.add(day.slice(0,4));
+    if(month){words.add(month); words.add(month.slice(0,3));}
+  };
+  addLabel(lc.label);
+  addLabel(lc.events[0]?.shape);
+  if(lc.rolls) words.add('rolled');
+  if(lc.leaps) words.add('leaps');
+  addDate(lc.opened_at); addDate(lc.closed_at);
+  for(const event of lc.events){
+    addDate(event.first_fill_at);
+    for(const order of event.orders) for(const leg of order.legs){
+      if(leg.put_call==='P') words.add('put');
+      if(leg.put_call==='C') words.add('call');
+      if(leg.strike!=null) words.add(String(leg.strike));
+      addDate(leg.trade_date); addDate(leg.expiry);
+    }
+  }
+  const symbol=(lc.underlying||'').toLowerCase();
+  return terms.every(term=>symbol.includes(term)||words.has(SEARCH_ALIASES[term]||term)
+    ||(/^\d+(?:\.\d+)?$/.test(term)&&words.has(String(Number(term)))));
+}
+
 export function trades(){
   /* One row per position, a campaign (campaigns.py): an opening trade and every
      roll of it, or a spread's legs placed together. So a short put opened in July
@@ -102,18 +142,22 @@ export function trades(){
 
      A row opens into the position's card, the Watchlist's drawer shape, since
      every card drawn at once is too long to scan. Open positions lead, newest
-     first, then closed ones by their close, and the search narrows by symbol. */
+     first, then closed ones by their close. */
   const lcs=S.state.lifecycles;
   if(!lcs.length) return `${strayDrafts()}${orphanNotes()}${orphanLinks()}<div class="card"><div class="empty">No positions in ${
     esc(S.state.trade_type_label)}</div></div>`;
   const q=T.tsearch.trim().toUpperCase();
-  const match=lc=>String(lc.underlying||'').toUpperCase().includes(q);
-  const found=lcs.filter(match);
+  // Keep named strategies together: a short call rolled into a put should
+  // match "rolled puts", but its opening strategy was not a short put.
+  const tokens=q.toLowerCase().match(/\b(?:short|long)\s+(?:put|call)s?\b|[^\s,]+/g)||[];
+  const terms=tokens.map(term=>/\s/.test(term)?term.replace(/\s+/g,' ').replace(/s$/,''):term);
+  const found=lcs.filter(lc=>matchesTrade(lc,terms));
+  const matches=new Set(found);
   const inView=(lc,k)=>k==='all'||lc.status===k;
   const since=lc=>String((lc.status==='open'?lc.opened_at:lc.closed_at)||'');
   /* The open replay's card is drawn whatever the view and the search hide, so the
      tab shows the chart the URL names. */
-  const rows=lcs.filter(lc=>match(lc)&&inView(lc,T.tshow)||lc.anchor===R.replay).sort((lc,olc)=>
+  const rows=lcs.filter(lc=>matches.has(lc)&&inView(lc,T.tshow)||lc.anchor===R.replay).sort((lc,olc)=>
     (olc.status==='open')-(lc.status==='open')||since(olc).localeCompare(since(lc)));
   const head=`<tr><th>Position</th><th>Strategy</th><th>Status</th>
       <th>Dates</th><th class="n">Held</th>
@@ -151,11 +195,24 @@ export function trades(){
         aria-pressed="${T.tshow===k}">${label} <b>${
         found.filter(lc=>inView(lc,k)).length}</b></button>`).join('')}</div>
       <input id="tsearch" class="tin" value="${esc(T.tsearch)}"
-        maxlength="${S.state.watch_rules.symbol_length}"
-        autocomplete="off" spellcheck="false" data-bound placeholder="Symbol"
-        aria-label="Find a symbol"></div>
+        autocomplete="off" spellcheck="false" data-bound placeholder="Search trades"
+        aria-label="Search trades" title="Search by ticker, strategy, date, strike, or outcome. Combine terms such as rolled short puts."></div>
     <table class="tlist tscroll"><thead>${head}</thead><tbody>${rows.map(row).join('')||none}</tbody></table>
   </div>`;
+}
+
+function collateralControl(lc){
+  const c=lc.collateral;
+  if(!c) return '';
+  const call=c.kind==='covered_call';
+  const detail=call?`${c.quantity.toLocaleString()} ${lc.underlying} shares`
+    :`${money(c.quantity,c.currency)} in cash`;
+  const label=c.selected?'Remove designation':call?'Link covering shares':'Mark cash-secured';
+  const reason=c.selected?`At entry · ${detail}`:c.unavailable
+    ||(call?`${detail} available at entry`:`${detail} needed at entry`);
+  return ` <button class="btn jbtn" data-collateral="${esc(lc.anchor)}"
+    ${c.unavailable||pending.has('collateral')?'disabled':''}>${label}</button>
+    <span class="dim2">${esc(reason)}</span>`;
 }
 
 /* The card a row opens: the replay, each EVENT (the strategy-grouped orders from
@@ -169,9 +226,9 @@ function tradeCard(lc){
   const score=lc.status==='open'?['Unrealised',`<b class="${un.cls}">${un.text}</b>`]
     :['Realised',`${estMark(lc.pnl_estimated)}<b class="${real.cls}">${real.text}</b>`];
   return `<div class="tbar"><button class="btn jbtn" data-replay="${esc(lc.anchor)}"
-      aria-expanded="${shown}">${shown?'hide replay':'replay'}</button></div>
+      aria-expanded="${shown}">${shown?'hide replay':'replay'}</button>${collateralControl(lc)}</div>
     ${shown?replayPanel(rp,score[0],score[1]):''}
-    ${evs.map(g=>{
+    ${evs.map((g,i)=>{
       const glegs=g.orders.flatMap(o=>o.legs);
       /* Inside its own card, an event whose shape merely repeats the
          card's is noise: a "Short put" lifecycle does not need its events
@@ -194,6 +251,10 @@ function tradeCard(lc){
           estMark(g.pnl_estimated)}<span
           class="fig ${gpnl.cls}">${gpnl.text}</span></span>`:''}</div>
       ${glegs.map(l=>legRow(l)).join('')}
+      ${g.split_pair?`<button class="btn jbtn" data-lsplit="${esc(g.split_pair.join('|'))}"
+        title="Record the close and open as independent trades"${pending.has(LINKS)
+          ?' disabled':''}>Not a roll</button>`:''}
+      ${eventEditor(lc.anchor,J().events?.[lc.anchor]?.[i])}
     </div>`;}).join('')}
     ${journalRow(lc)}`;
 }
@@ -273,7 +334,7 @@ function jdirty(a){
    kept out of some browsers' back-forward cache. Run after every change to a draft. */
 const askToLeave=ev=>ev.preventDefault();
 function guardDrafts(){
-  if(T.jstray.length||Object.keys(T.jdraft).some(jdirty)) addEventListener('beforeunload',askToLeave);
+  if(T.jstray.length||T.eventDraft.size||Object.keys(T.jdraft).some(jdirty)) addEventListener('beforeunload',askToLeave);
   else removeEventListener('beforeunload',askToLeave);
 }
 
@@ -366,9 +427,12 @@ function journalRow(lc){
     :`<span class="pill dim2">not written up</span>`;
   const joins=lc.links.map(pair=>`<span class="pill">joined by hand
     ${undoLink(pair)}</span>`).join('');
+  const splits=(lc.splits||[]).map(pair=>`<button class="btn jbtn"
+    data-lrestore="${esc(pair.join('|'))}" title="Restore the inferred roll between fills ${
+      esc(pair.join(' and '))}"${pending.has(LINKS)?' disabled':''}>Restore inferred roll</button>`).join('');
   const others=rollCandidates(lc), shownl=T.lnk===a;
   return `<div class="jrow">
-    <div class="jsum">${badge}${joins}${je&&je.updated_ts!=null?`<span class="dim2"
+    <div class="jsum">${badge}${joins}${splits}${je&&je.updated_ts!=null?`<span class="dim2"
       >last written ${esc(shortDay(etDay(je.updated_ts)))}</span>`:''}</div>
     <div class="jbtns">${others.length?`<button class="btn jbtn" data-lopen="${esc(a)}">${
       shownl?'cancel':'link a roll'}</button>`:''}
@@ -412,6 +476,81 @@ function linkForm(lc,others){
   </div>`;
 }
 
+/* Each editable number and its timestamp belong to one execution. The saved
+   reading is per long option. A short put therefore has a negative observed
+   contract delta even though the position's modeled net delta is positive. */
+const eventId=(fill,name)=>'je-'+fill+'-'+name;
+function eventFieldIds(){
+  const editor=T.eventEditor;
+  const events=editor?(J().events?.[editor.anchor]||[]).filter(e=>e.fill===editor.fill):[];
+  return events.flatMap(e=>[...e.reasons.map(r=>eventId(r.fill,'reason')),
+    ...e.legs.flatMap(l=>[eventId(l.fill,'delta'),eventId(l.fill,'observed_at')])]);
+}
+
+function eventEditor(anchor,event){
+  if(!event||(!event.legs.length&&!event.reasons.length)) return '';
+  const editing=T.eventEditor?.fill===event.fill&&T.eventEditor.anchor===anchor;
+  const busy=pending.has('event:'+event.fill);
+  const saved=event.legs.filter(leg=>leg.delta!=null);
+  const summary=[...event.reasons.filter(r=>r.reason).map(r=>'Roll reason · '+esc(r.reason)),
+    ...saved.map(l=>`${esc(l.symbol)} · broker Δ ${esc(l.delta)} · ${esc(
+      l.observed_at.slice(0,19).replace('T',' '))} UTC`)];
+  const input=(fill,name,stored,opts='')=>{
+    const id=eventId(fill,name), v=T.eventDraft.get(id)??stored;
+    const attrs=`id="${esc(id)}" data-event-field data-stored="${esc(stored)}" data-bound
+      data-subject="${esc(fill)}"${busy?' disabled':''}`;
+    return name==='reason'?`<textarea class="field" rows="2" ${attrs}>${esc(v)}</textarea>`
+      :`<input class="field" ${attrs} ${opts} value="${esc(v)}">`;
+  };
+  return `<div class="note">${summary.map(s=>`<div>${s}</div>`).join('')}
+    <button class="btn sm" data-event-open="${esc(event.fill)}" data-anchor="${esc(anchor)}" aria-expanded="${editing}">${editing
+      ?'Hide event notes':event.reasons.length?'Roll reason &amp; broker deltas':'Broker deltas'}</button>
+    ${editing?`<div class="jsec">
+    ${event.reasons.map(r=>`<label class="jf"><span class="jl">Roll reason</span>
+      ${input(r.fill,'reason',r.reason||'')}</label>`).join('')}
+    ${event.legs.length?'<p class="cap">Enter the delta quoted for one long option. Calls are positive and puts are negative.</p>':''}
+    ${event.legs.map(l=>`<div class="jform"><label class="jf"><span class="jl">${esc(l.symbol)}
+      · ${esc(l.action||'fill')} · broker Δ</span>${input(l.fill,'delta',String(l.delta??''),
+        `type="number" step="any" min="${l.put_call==='P'?-1:0}" max="${l.put_call==='P'?0:1}"`)}
+      </label><label class="jf"><span class="jl">Observed at (UTC)</span>
+      ${input(l.fill,'observed_at',l.observed_at?.slice(0,19)||'','type="datetime-local" step="1"')}
+      </label></div>`).join('')}
+    <div class="jact"><button class="jsave" data-anchor="${esc(anchor)}"
+      data-event-save="${esc(event.fill)}"${busy?' disabled':''}>Save event</button>
+      <button class="btn sm" data-event-discard${busy?' disabled':''}>Cancel</button></div></div>`:''}</div>`;
+}
+
+function saveEvent(anchor,fill,ctx){
+  const event=J().events[anchor].find(e=>e.fill===fill);
+  const reasons={}, deltas={};
+  const sent=new Map();
+  for(const item of event.reasons){
+    const id=eventId(item.fill,'reason');
+    if(T.eventDraft.has(id)){sent.set(id,T.eventDraft.get(id)); reasons[item.fill]=sent.get(id);}
+  }
+  for(const leg of event.legs){
+    const d=eventId(leg.fill,'delta'), t=eventId(leg.fill,'observed_at');
+    if(!T.eventDraft.has(d)&&!T.eventDraft.has(t)) continue;
+    const value=T.eventDraft.get(d)??String(leg.delta??'');
+    const when=T.eventDraft.get(t)??leg.observed_at?.slice(0,19)??'';
+    if((value==='')!==(when==='')){
+      ctx.note('Enter both the broker delta and its observation time, or clear both.','bad'); return;
+    }
+    if(T.eventDraft.has(d)) sent.set(d,value);
+    if(T.eventDraft.has(t)) sent.set(t,when);
+    deltas[leg.fill]={delta:value,observed_at:when?when+'Z':''};
+  }
+  if(!sent.size){T.eventEditor=null; ctx.draw(); return;}
+  return once('event:'+fill,ctx.draw,async()=>{
+    const reply=await api('/api/journal/event',{method:'POST',
+      body:{anchor,event:fill,trade_type:S.state.trade_type||'all',reasons,deltas}});
+    if(!reply.ok){ctx.note(reply.message,'bad'); return;}
+    for(const [id,value] of sent) if(T.eventDraft.get(id)===value) T.eventDraft.delete(id);
+    if(T.eventEditor?.anchor===anchor&&T.eventEditor.fill===fill) T.eventEditor=null;
+    guardDrafts(); ctx.note('Event saved.','ok'); await ctx.load();
+  });
+}
+
 /* An id such as `#j-lessons` is the same whichever card's editor is open, so
    each field is bound (`data-bound`): it renders from `T.jdraft` by anchor, and a
    redraw never carries one card's text into another's. `data-subject` is the
@@ -437,6 +576,62 @@ function jfield(jf,anchor){
     ${hint}</label>`;
 }
 
+const PLAN_FIELDS=['plan_target','plan_invalidation'];
+function priorPlan(lc){
+  const opened=card=>card.opened_at&&(card.events[0]?.first_fill_at||card.opened_at);
+  const eligible=S.state.lifecycles.filter(other=>{
+    if(!opened(other)||!opened(lc)||opened(other)>=opened(lc)||other.label!==lc.label) return false;
+    const entry=JENTRY(other.anchor);
+    return entry&&PLAN_FIELDS.some(name=>entry[name]&&!jvalue(lc.anchor,name));
+  });
+  eligible.sort((a,b)=>Number(b.underlying===lc.underlying)-Number(a.underlying===lc.underlying)
+    ||opened(b).localeCompare(opened(a))||a.anchor.localeCompare(b.anchor));
+  return eligible[0];
+}
+
+function openReview(a,ctx){
+  T.tshow='closed'; T.tsearch=''; T.topen.add(a); T.jrnl=a;
+  S.tab='trades'; ctx.draw(true);
+  $('#j-followed_target')?.focus();
+}
+
+/* A collection's new opening fills are grouped into their current events. */
+function journalPrompt(){
+  if(!S.state?.settings?.journal_prompts) return '';
+  const queue=[];
+  for(const card of S.state.lifecycles)
+    for(const event of J().events?.[card.anchor]||[])
+      if(event.prompt_fills?.length) queue.push({card,event});
+  if(!queue.length) return '';
+  queue.sort((a,b)=>(a.event.ts??0)-(b.event.ts??0));
+  const {card,event}=queue[0], roll=event.kind==='roll'||event.reasons.length>0;
+  const attrs=`data-anchor="${esc(card.anchor)}" data-fill="${esc(event.fill)}"${pending.has('journal-prompt')?' disabled':''}`;
+  return `<div class="card banner"><span><b>${esc(card.underlying)} · ${roll?'new roll':'new entry'}</b>
+      · ${esc(shortDay(event.first_fill_at))}${queue.length>1?` · ${queue.length} entries or rolls to journal`:''}</span>
+    <button class="btn sm" data-journal-prompt="open" ${attrs}>${roll?'Journal roll':'Write entry'}</button>
+    <button class="btn sm" data-journal-prompt="dismiss" ${attrs}>Dismiss</button></div>`;
+}
+
+function handleJournalPrompt(el,ctx){
+  const {anchor,fill,journalPrompt:action}=el.dataset;
+  const event=J().events?.[anchor]?.find(e=>e.fill===fill);
+  if(!event?.prompt_fills?.length) return;
+  if(action==='open'){
+    T.tshow='all'; T.tsearch=''; T.topen.add(anchor);
+    const roll=event.kind==='roll'||event.reasons.length>0;
+    if(roll) T.eventEditor={anchor,fill};
+    else T.jrnl=anchor;
+    S.tab='trades'; ctx.draw(true);
+    if(roll&&event.reasons.length) document.getElementById(eventId(event.reasons[0].fill,'reason'))?.focus();
+    else $('#j-plan_target')?.focus();
+  }
+  return once('journal-prompt',ctx.draw,async()=>{
+    const reply=await api('/api/journal/prompts/dismiss',{method:'POST',body:{fills:event.prompt_fills}});
+    if(!reply.ok){ctx.note(reply.message,'bad'); return;}
+    await ctx.load();
+  });
+}
+
 /* Two sections, because the two halves are written weeks apart and a form that
    mixes them asks a reader at entry to answer questions only the close can. Both
    are always shown -- hiding the review until a lifecycle closes would hide the
@@ -445,11 +640,15 @@ function jfield(jf,anchor){
 function journalForm(lc){
   const entered=J().fields.filter(jf=>jf.at==='entry');
   const closed=J().fields.filter(jf=>jf.at==='close');
-  const out=pending.has(JWRITE(lc.anchor));
+  const out=pending.has(JWRITE(lc.anchor)), prior=priorPlan(lc), review=J().review;
+  const more=lc.status==='closed'&&review?.next_anchor&&(
+    review.next_anchor!==lc.anchor||review.closed-review.reviewed>1);
   return `<div class="jform">
     <div class="jsec"><h3>At entry</h3>
       <div class="cap jsub">Written before the outcome is known, which is what makes it
         worth reading afterwards.</div>
+      ${prior?`<button class="btn sm" data-reuse-plan="${esc(lc.anchor)}" data-from="${esc(prior.anchor)}"
+        >Reuse exit plan · ${esc(prior.underlying)} ${esc(prior.label)} · ${esc(openedDay(prior.opened_at))}</button>`:''}
       ${entered.map(jf=>jfield(jf,lc.anchor)).join('')}</div>
     <div class="jsec"><h3>At the close</h3>
       <div class="cap jsub">The review. Whether the plan was followed is a different
@@ -459,6 +658,8 @@ function journalForm(lc){
   <div class="jact">
     <button class="jsave" data-jsave="${esc(lc.anchor)}"${
       out?' disabled':''}>Save</button>
+    ${more?`<button class="btn sm" data-jsave="${esc(lc.anchor)}" data-advance
+      ${out?' disabled':''}>Save &amp; review next</button>`:''}
     <span class="dim2">Only what you changed is written. Emptying every field
       deletes the entry.</span>
   </div>`;
@@ -469,14 +670,17 @@ function postLink(body,ctx){
     const lkres=await api('/api/links',{method:'POST',body});
     if(!lkres.ok){ctx.note(lkres.message,'bad');return;}
     T.lnk=null;
-    if(body.unlink&&!lkres.removed) ctx.note('That link was already gone.','warn');
+    if(body.split) ctx.note(body.unlink?'Inferred roll restored.':'Close and open marked as separate trades.','ok');
+    else if(body.unlink&&!lkres.removed) ctx.note('That link was already gone.','warn');
     else ctx.note(body.unlink?'Link removed.':'Linked. The two cards are now one position.','ok');
     await ctx.load();
     /* The card a link made takes either card's anchor, and an unlink gives one back,
        so the cards filed under the link's two ends are opened again rather than
        folding shut under the reader. */
     S.state.lifecycles.forEach(lc=>{
-      if(body.pair.includes(lc.filed)) T.topen.add(lc.anchor);});
+      if(body.pair.includes(lc.filed)||body.split&&(
+        lc.splits?.some(pair=>pair.join('|')===body.pair.join('|'))||
+        lc.events.some(g=>g.split_pair?.join('|')===body.pair.join('|')))) T.topen.add(lc.anchor);});
   });
 }
 
@@ -541,6 +745,8 @@ export function review(){
       <div class="pills"><span class="pill">written up <b>${rv.written}</b></span>
         <span class="pill">with a plan <b>${rv.planned}</b></span>
         <span class="pill">reviewed <b>${rv.reviewed}</b></span></div></div>
+    ${rv.next_anchor?`<button class="btn sm" data-review-next="${esc(rv.next_anchor)}"
+      >Review next · ${rv.closed-rv.reviewed} remaining</button>`:''}
     ${rv.reviewed?'':`<div class="empty">Nothing reviewed yet. Open a closed
       position on the Trades tab and tap why it came off, or write it up.</div>`}
   </div>`;
@@ -571,6 +777,7 @@ export function review(){
 }
 
 export const tradesView={tab:'trades',label:'Trades',rail:'trades',
+  prompt:{render:journalPrompt,act:handleJournalPrompt},
   icon:'M4 9h13 M14 6l3 3-3 3 M20 15H7 M10 12l-3 3 3 3',render:trades,
   /* The replay's key, which Holdings opens too: read here once, and on this tab
      its row opened, so a link to a replay, or a replay Holdings opened, lands on
@@ -586,7 +793,7 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
     },
   },
   bind:bindReplayControls,
-  preserve:()=>['tsearch','lk-pick',...J().fields.map(jf=>'j-'+jf.name),...REPLAY_FIELDS],
+  preserve:()=>['tsearch','lk-pick',...J().fields.map(jf=>'j-'+jf.name),...eventFieldIds(),...REPLAY_FIELDS],
   actions:{...REPLAY_ACTIONS,
     press:{...REPLAY_ACTIONS.press,
       'data-replay':toggleReplay,
@@ -607,6 +814,34 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
       },
     },
     click:{...REPLAY_ACTIONS.click,
+      'data-collateral':(el,ev,ctx)=>{
+        const lc=S.state.lifecycles.find(row=>row.anchor===el.dataset.collateral), c=lc?.collateral;
+        if(!c||c.unavailable) return;
+        return once('collateral',ctx.draw,async()=>{
+          const result=await api('/api/collateral',{method:'POST',body:{anchor:lc.anchor,
+            filed:lc.filed,kind:c.kind,enabled:!c.selected}});
+          if(!result.ok){ctx.note(result.message,'bad'); return;}
+          await ctx.load();
+        });
+      },
+      'data-event-open':(el,ev,ctx)=>{
+        const fill=el.dataset.eventOpen, anchor=el.dataset.anchor;
+        T.eventEditor=T.eventEditor?.fill===fill&&T.eventEditor.anchor===anchor?null:{anchor,fill};
+        ctx.draw();
+      },
+      'data-event-save':(el,ev,ctx)=>saveEvent(el.dataset.anchor,el.dataset.eventSave,ctx),
+      'data-event-discard':(el,ev,ctx)=>{
+        eventFieldIds().forEach(id=>T.eventDraft.delete(id));
+        T.eventEditor=null; guardDrafts(); ctx.draw();
+      },
+      'data-reuse-plan':(el,ev,ctx)=>{
+        const anchor=el.dataset.reusePlan, prior=JENTRY(el.dataset.from);
+        if(!prior) return;
+        if(!jdirty(anchor)) T.jfrom[anchor]=draftFrom(anchor);
+        for(const name of PLAN_FIELDS)
+          if(!jvalue(anchor,name)&&prior[name]) (T.jdraft[anchor]||={})[name]=prior[name];
+        guardDrafts(); ctx.draw();
+      },
       'data-tshow':(el,ev,ctx)=>{T.tshow=el.dataset.tshow; ctx.draw();},
       'data-tclear':(el,ev,ctx)=>{T.tshow='all'; T.tsearch=''; ctx.draw();},
       'data-lopen':(el,ev,ctx)=>{const a=el.dataset.lopen; T.lnk=T.lnk===a?null:a; ctx.draw();},
@@ -615,6 +850,9 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
       'data-lsave':(el,ev,ctx)=>postLink({pair:[el.dataset.lsave,$('#lk-pick').value].map(a=>
         S.state.lifecycles.find(lc=>lc.anchor===a).filed)},ctx),
       'data-lunlink':(el,ev,ctx)=>postLink({pair:el.dataset.lunlink.split('|'),unlink:true},ctx),
+      'data-lsplit':(el,ev,ctx)=>postLink({pair:el.dataset.lsplit.split('|'),split:true},ctx),
+      'data-lrestore':(el,ev,ctx)=>postLink({pair:el.dataset.lrestore.split('|'),
+        split:true,unlink:true},ctx),
       'data-jopen':(el,ev,ctx)=>{const a=el.dataset.jopen; T.jrnl=T.jrnl===a?null:a; ctx.draw();},
       /* A draft no card in the list takes, discarded: one the list leaves out, by
          its card, and a stray, by its place in the list. */
@@ -629,7 +867,7 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
         guardDrafts(); ctx.draw();
       },
       'data-jsave':(el,ev,ctx)=>{
-        const anchor=el.dataset.jsave;
+        const anchor=el.dataset.jsave, advance='advance' in el.dataset;
         /* Every field is one element with an id -- textarea or select -- so this
            reads them all the same way, as they stand when Save is pressed. */
         const values={};
@@ -651,7 +889,18 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
           }
           guardDrafts();
           ctx.note(jnres.entry?'Written up.':'Entry deleted: every field was empty.','ok');
+          const previous=S.state;
           await ctx.load();
+          if(advance&&S.state!==previous&&!jdirty(anchor)&&S.tab==='trades'
+             &&(T.jrnl===null||T.jrnl===anchor)){
+            const next=J().review?.next_anchor;
+            if(next&&next!==anchor) openReview(next,ctx);
+            else if(next===anchor){
+              T.jrnl=anchor; ctx.draw();
+              ctx.note('Choose an exit trigger or a plan-followed answer to finish this review.','warn');
+              $('#j-followed_target')?.focus();
+            }
+          }
         });
       },
       'data-jtrig':(el,ev,ctx)=>{
@@ -669,6 +918,11 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
       },
     },
     input:{...REPLAY_ACTIONS.input,
+      'data-event-field':el=>{
+        if(el.value===el.dataset.stored) T.eventDraft.delete(el.id);
+        else T.eventDraft.set(el.id,el.value);
+        guardDrafts();
+      },
       '#tsearch':(el,ev,ctx)=>{T.tsearch=el.value; ctx.draw();},
       'data-jdraft':el=>{
         const a=el.dataset.subject;
@@ -679,4 +933,5 @@ export const tradesView={tab:'trades',label:'Trades',rail:'trades',
     },
     change:REPLAY_ACTIONS.change,
   }};
-export const reviewView={tab:'review',label:'Journal',rail:'analysis',render:review};
+export const reviewView={tab:'review',label:'Journal',rail:'analysis',render:review,
+  actions:{click:{'data-review-next':(el,ev,ctx)=>openReview(el.dataset.reviewNext,ctx)}}};

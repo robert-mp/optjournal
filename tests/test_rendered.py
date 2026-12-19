@@ -689,9 +689,12 @@ def test_a_replay_card_seeks_to_the_frame_that_reveals_its_fill(replayed):
     markup = shown.markup
     _assert_replay_opened(shown, key, replay)
 
-    line = re.search(r'class="pxline" points="([^"]*)"', markup)
+    line = re.search(r'<path class="pxline" d="([^"]*)"', markup)
     assert line, "no price line drawn"
-    xs = [float(pair.split(",")[0]) for pair in line.group(1).split()]
+    # Each segment ends at an observed bar. Cubic control points smooth the
+    # line within a session; the final coordinate pair is always the close.
+    xs = [float(segment.split()[-2]) for segment in re.findall(r"[MCL]([^MCL]+)", line[1])]
+    assert len(xs) == len(replay["points"])
     dots = [float(cx) for cx in re.findall(r'<circle class="fill" cx="([\d.]+)"', markup)]
     assert len(dots) == len(replay["fills"]), "a fill dot is missing"
     cards = re.findall(r'data-rts="(\d+)" data-rseek="(\d+)"', markup)

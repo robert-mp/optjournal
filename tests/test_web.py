@@ -6524,6 +6524,62 @@ def test_every_close_ranks_under_a_shape_and_each_block_ranks_its_own_period(
         < state["stats"]["closes"]
 
 
+def test_trader_can_split_a_window_roll_and_restore_it_after_reopening(tmp_path):
+    path = tmp_path / "journal.db"
+    with open_journal(path) as conn:
+        journal_of(conn, [
+            ("1", "U1", "101", "2026-08-03 10:00:00", -1, "O", 0, "A"),
+            ("2", "U1", "102", "2026-08-07 10:00:00", 1, "C", -35, "A"),
+            ("3", "U1", "103", "2026-08-07 10:00:24", -1, "O", 0, "B"),
+            ("4", "U1", "104", "2026-08-12 10:00:00", 1, "C", 17, "B"),
+        ])
+    with web.serve_ephemeral(db_path=path, archive_dir=tmp_path / "raw") as base:
+        joined, = _get(base, "/api/state")[1]["lifecycles"]
+        roll, = [ev for ev in joined["events"] if ev["kind"] == "roll"]
+        request = {"split": True, "pair": roll["split_pair"]}
+        assert request["pair"] == ["t:2", "t:3"]
+        assert _post(base, "/api/links", {**request, "pair": ["t:1", "t:3"]})[0] == 409
+        assert _post(base, "/api/links", request) == (200, {"ok": True})
+        assert _post(base, "/api/links", request) == (200, {"ok": True})
+    with web.serve_ephemeral(db_path=path, archive_dir=tmp_path / "raw") as base:
+        parted = _get(base, "/api/state")[1]["lifecycles"]
+        assert len(parted) == 2
+        assert sum(lc["realized_pnl"]["base"] for lc in parted) == joined["realized_pnl"]["base"]
+        assert all(lc["rolls"] == 0 and lc["splits"] == [request["pair"]] for lc in parted)
+        assert all(lc["link_candidates"] == [] for lc in parted)
+        # A manual join cannot silently undo the explicit correction.
+        assert _post(base, "/api/links", {"pair": [lc["filed"] for lc in parted]})[0] == 400
+        for lc in parted:
+            entry = {"anchor": lc["anchor"], "lessons": "saved"}
+            assert _post(base, "/api/journal", entry)[0] == 200
+        assert _post(base, "/api/links", {**request, "unlink": True})[0] == 409
+        clear = {"anchor": parted[0]["anchor"], "lessons": ""}
+        assert _post(base, "/api/journal", clear)[0] == 200
+        assert _post(base, "/api/links", {**request, "unlink": True})[0] == 200
+        restored, = _get(base, "/api/state")[1]["lifecycles"]
+        assert restored["events"] == joined["events"] and restored["splits"] == []
+
+
+def test_trade_collateral_is_writable_and_only_changes_strategy_reporting(tmp_path):
+    path = tmp_path / "journal.db"
+    with open_journal(path) as conn:
+        journal_of(conn, [("1", "U1", "101", "2026-08-03 10:00:00", -1, "O", 0),
+                          ("2", "U1", "102", "2026-08-05 10:00:00", 1, "C", 31)])
+    with web.serve_ephemeral(db_path=path, archive_dir=tmp_path / "raw") as base:
+        before = _get(base, "/api/state")[1]
+        card, = before["lifecycles"]
+        assert card["collateral"]["quantity"] == 50000
+        change = {"anchor": card["anchor"], "filed": card["filed"], "kind": "cash_secured_put"}
+        assert _post(base, "/api/collateral", change)[0] == 400
+        assert _post(base, "/api/collateral", {**change, "enabled": True})[0] == 200
+        after = _get(base, "/api/state")[1]
+        assert after["lifecycles"][0]["label"] == "Cash-secured put"
+        assert after["stats"]["best_strategy"]["label"] == "Cash-secured put"
+        assert after["lifecycles"][0]["realized_pnl"] == card["realized_pnl"]
+        assert _post(base, "/api/collateral", {**change, "enabled": False})[0] == 200
+        assert _get(base, "/api/state")[1]["lifecycles"][0]["label"] == card["label"]
+
+
 def test_a_card_cannot_be_linked_to_itself_and_is_offered_no_such_link(populated):
     """A link's two keys each name the card holding a fill, so one key twice is one
     position, not two decisions: refused, and no card lists itself as a candidate."""

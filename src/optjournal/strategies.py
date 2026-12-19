@@ -19,10 +19,11 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 from optjournal import campaigns, ibkr, journal
 from optjournal.cards import Shown
+from optjournal.clock import epoch_et
 from optjournal.fills import (
     OrderId,
     Position,
@@ -235,6 +236,18 @@ def _event(orders: Sequence[Order]) -> Event:
     return Event(classify(legs), kind(legs), tuple(orders))
 
 
+class CollateralData(TypedDict):
+    """Opening collateral recorded by the trader, and the amount at that opening."""
+
+    label: str
+    kind: str
+    selected: bool
+    quantity: float
+    currency: str
+    share_conid: str | None
+    unavailable: str | None
+
+
 @dataclass(frozen=True, slots=True)
 class Card:
     """One position's card: its campaign, the events it draws, and the state of
@@ -260,6 +273,13 @@ class Card:
     #: The report date of the statement `unrealized` is marked at, the oldest of
     #: its rows' where they differ; None whenever `unrealized` is.
     marked_on: str | None = None
+    collateral: CollateralData | None = None
+
+    @property
+    def strategy(self) -> str:
+        if self.collateral and self.collateral["selected"]:
+            return self.collateral["label"]
+        return self.opening.shape
 
     @property
     def opening(self) -> Event:
@@ -508,7 +528,7 @@ def fill_shapes(cards: Sequence[Card]) -> dict[str, str]:
     two cards, and its P&L is the closing half's, so it takes the shape of the
     card it closed.
     """
-    return {trade_id: card.opening.shape for card in cards
+    return {trade_id: card.strategy for card in cards
             for episode in card.campaign.episodes
             for trade_id, part in episode.fill_parts.items() if ibkr.closes(part.open_close)}
 
@@ -535,6 +555,7 @@ class EventData(TypedDict):
     kind: Kind
     shape: str
     order_ids: list[str]
+    split_pair: NotRequired[list[str]]
     first_fill_at: str
     realized_pnl: MoneyData | None
     pnl_estimated: bool
@@ -546,6 +567,9 @@ class LifecycleData(TypedDict):
     """One Trades card (`lifecycle_data`)."""
 
     underlying: str | None
+    dispositions: list[str]
+    leaps: bool
+    collateral: CollateralData | None
     label: str
     status: LifecycleStatus
     opened_at: str | None
@@ -554,6 +578,7 @@ class LifecycleData(TypedDict):
     anchor: str
     filed: str | None
     links: list[list[str]]
+    splits: list[list[str]]
     link_candidates: list[str]
     rolls: int
     realized_pnl: MoneyData | None
@@ -593,7 +618,12 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
     camp, opening = card.campaign, card.opening
     return {
         "underlying": opening.underlying,
-        "label": opening.shape,
+        "dispositions": sorted({d for ep in card.episodes for code in ep.notes
+                                if (d := ibkr.NOTE_CODES.get(code)) and ep.close_fills}),
+        # Long-dated when acquired, independent of how long the position was held.
+        "leaps": any((days_held(ep.opened_at, ep.expiry) or 0) > 365 for ep in card.episodes),
+        "label": card.strategy,
+        "collateral": card.collateral,
         "status": "closed" if card.is_decided else "open",
         "opened_at": card.opened_at,
         "closed_at": card.closed_at,
@@ -608,6 +638,7 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         # Hand-made links that built this card, so the page can offer to undo
         # exactly those and nothing the window decided.
         "links": [list(pair) for pair in camp.links],
+        "splits": [list(pair) for pair in camp.splits],
         # The anchors of the cards a link from this one would be accepted with.
         "link_candidates": candidates.get(card.anchor, []),
         # How many times it was rolled, so the Trades row says so without the
@@ -620,8 +651,17 @@ def lifecycle_data(card: Card, candidates: Mapping[str, list[str]], *,
         "return_pct": card.return_pct,
         "unrealized": payload_of(card.unrealized),
         "marked_on": card.marked_on,
-        "events": [event_data(event) for event in card.events],
+        "events": [_trade_event(event, camp) for event in card.events],
     }
+
+
+def _trade_event(event: Event, camp: campaigns.Campaign) -> EventData:
+    data = event_data(event)
+    if event.kind == "roll":
+        pair = camp.inferred_rolls.get(frozenset(order.key for order in event.orders))
+        if pair:
+            data["split_pair"] = list(pair)
+    return data
 
 
 class Tally(TypedDict):
@@ -649,6 +689,7 @@ class JournalReview(TypedDict):
     written: int
     planned: int
     reviewed: int
+    next_anchor: str | None
     adherence: dict[str, dict[str, int]]
     plan: PlanTallies
     breaks: str
@@ -689,6 +730,7 @@ def journal_review(conn: sqlite3.Connection, cards: Sequence[Card],
         return {"count": len(group), "win_rate": win_rate(wins, losses), "pnl": sum(values)}
 
     written, planned, reviewed = [], [], []
+    remaining: list[Card] = []
     held, broken, unreviewed = [], [], []
     by_trigger: dict[str, list[Card]] = {}
     answers: dict[str, Counter[str]] = {"target": Counter(), "invalidation": Counter()}
@@ -709,6 +751,8 @@ def journal_review(conn: sqlite3.Connection, cards: Sequence[Card],
                 answers[half][answer] += 1
         if target or invalid or trigger:
             reviewed.append(lc)
+        else:
+            remaining.append(lc)
         if journal.BREAKS in (target, invalid):
             broken.append(lc)
         elif journal.HOLDS in (target, invalid):
@@ -716,11 +760,13 @@ def journal_review(conn: sqlite3.Connection, cards: Sequence[Card],
         else:
             unreviewed.append(lc)
         by_trigger.setdefault(trigger or "", []).append(lc)
+    newest = max(remaining, key=lambda card: (card.closed_at or "", card.anchor), default=None)
     return {
         "closed": len(closed),
         "written": len(written),
         "planned": len(planned),
         "reviewed": len(reviewed),
+        "next_anchor": newest.anchor if newest else None,
         "adherence": {half: {a: answers[half][a] for a in journal.ADHERENCE}
                       for half in answers},
         "plan": {"held": tally(held), "broken": tally(broken),
@@ -770,11 +816,82 @@ class AnswerData(TypedDict):
     label: str
 
 
+class LegObservation(TypedDict):
+    fill: str
+    conid: str | None
+    symbol: str
+    put_call: str
+    action: ibkr.Action | None
+    delta: float | None
+    observed_at: str | None
+
+
+class RollReason(TypedDict):
+    fill: str
+    reason: str | None
+
+
+class JournalEvent(TypedDict):
+    fill: str
+    first_fill_at: str
+    ts: int | None
+    kind: Kind
+    reason: str | None
+    reasons: list[RollReason]
+    legs: list[LegObservation]
+    prompt_fills: NotRequired[list[str]]
+
+
+def journal_events(card: Card, notes: journal.EventNotes,
+                   pending: set[str] | None = None) -> list[JournalEvent]:
+    """File observations under executions. A later partial fill or a regrouped
+    order still displays every previously recorded observation on the leg."""
+    taken = campaigns.took(card.episodes)
+    by_event = [[taken[order.key][leg.conid] for order in event.orders for leg in order.legs]
+                for event in card.events]
+    event_of = {part.trade_id: i for i, groups in enumerate(by_event)
+                for parts in groups for part in parts}
+    # A hand-linked roll can span two dates. Its reason goes with the continuation.
+    continuations = {max(event_of[a], event_of[b]) for left, right in card.campaign.links
+                     if (a := fill_of(left)) in event_of and (b := fill_of(right)) in event_of}
+    events: list[JournalEvent] = []
+    for i, (event, groups) in enumerate(zip(card.events, by_event, strict=True)):
+        all_parts = sorted((p for parts in groups for p in parts),
+                           key=lambda p: taken_first(p.date_time, p.trade_id))
+        first = all_parts[0]
+        reasons: list[RollReason] = [
+            {"fill": p.trade_id, "reason": reason} for p in all_parts
+            if (reason := notes.reasons.get((p.account_id, p.trade_id))) is not None]
+        if not reasons and (event.kind == "roll" or i in continuations):
+            reasons.append({"fill": first.trade_id, "reason": None})
+        legs: list[LegObservation] = []
+        for leg, parts in zip(event.legs, groups, strict=True):
+            if leg.put_call not in ("C", "P"):
+                continue
+            ordered = sorted(parts, key=lambda p: taken_first(p.date_time, p.trade_id))
+            saved = [p for p in ordered if (p.account_id, p.trade_id) in notes.deltas]
+            for p in saved or ordered[:1]:
+                reading = notes.deltas.get((p.account_id, p.trade_id))
+                legs.append({"fill": p.trade_id, "conid": leg.conid, "symbol": leg.symbol,
+                             "put_call": leg.put_call, "action": ibkr.action(leg.open_close),
+                             "delta": reading.delta if reading else None,
+                             "observed_at": reading.observed_at if reading else None})
+        events.append({"fill": first.trade_id, "first_fill_at": event.first_fill_at,
+                       "ts": epoch_et(event.first_fill_at), "kind": event.kind,
+                       "reason": " · ".join(r["reason"] for r in reasons if r["reason"]) or None,
+                       "reasons": reasons, "legs": legs})
+        if pending and event.kind != "close" and (queued := sorted({
+                p.trade_id for p in all_parts if p.trade_id in pending})):
+            events[-1]["prompt_fills"] = queued
+    return events
+
+
 class JournalData(TypedDict):
     """What the reader wrote and the vocabulary the form writes it in
     (`journal_data`)."""
 
     entries: dict[str, EntryData]
+    events: dict[str, list[JournalEvent]]
     orphans: list[EntryData]
     orphan_links: list[OrphanLink]
     fields: list[FieldData]
@@ -797,7 +914,7 @@ class HoldingCard(TypedDict):
 
 
 def journal_data(conn: sqlite3.Connection, shown: Shown, *, cards: Sequence[Card],
-                 today: date) -> JournalData:
+                 today: date, prompts: bool = False) -> JournalData:
     """What the reader wrote, the vocabulary the form must write it in, and what
     the write-ups say about `cards`, the ones the Trades tab draws
     (`journal_review`).
@@ -828,8 +945,12 @@ def journal_data(conn: sqlite3.Connection, shown: Shown, *, cards: Sequence[Card
     every card the Trades tab can draw, options and equities.
     """
     entries = {anchor: entry.payload() for anchor, entry in shown.entries.items()}
+    notes = journal.event_notes(conn)
+    pending = ({r[0] for r in conn.execute("SELECT trade_id FROM journal_prompt_fills")}
+               if prompts else None)
     return {
         "entries": entries,
+        "events": {card.anchor: journal_events(card, notes, pending) for card in cards},
         "orphans": [entry.payload() for entry in shown.orphans],
         "orphan_links": [{"pair": list(pair), "fills": [fill_of(end) for end in pair]}
                          for pair in shown.orphan_links],
@@ -860,7 +981,7 @@ def holdings_data(held: Sequence[Card], claims: Mapping[Position, Card],
     a row of `book` under (`book_cards`), the `lifecycle_data` keys a Holdings
     group reads, and what the newest statement valued the rows it groups at."""
     return [{"anchor": card.anchor, "underlying": card.opening.underlying,
-             "label": card.opening.shape, "opened_at": card.opened_at,
+             "label": card.strategy, "opened_at": card.opened_at,
              "held": not card.is_decided,
              "value": Money.charged(row.value for row in book if (
                  on := claims.get(position_of(row))) is not None and on.anchor == card.anchor

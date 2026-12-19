@@ -22,9 +22,10 @@ from datetime import date
 from pathlib import Path
 from typing import TypedDict
 
-from optjournal import clock
+from optjournal import clock, journal
+from optjournal import settings as prefs
 from optjournal.archive import statement_files
-from optjournal.config import Refused
+from optjournal.config import Home, Refused
 from optjournal.db import accounts, backup, open_journal, write
 from optjournal.flex import (
     GAP_DAYS,
@@ -151,6 +152,7 @@ def sync_journal(
     """
     started = clock.stamp()
     day = clock.today()
+    latest = from_date is None and to_date is None
     # Folded in first, which asks IBKR nothing, so the request below and the
     # history import after it ask only for what the archive does not hold. The
     # fold's rows are this run's writes, so they call for its snapshot.
@@ -199,6 +201,9 @@ def sync_journal(
                 if result is not None:
                     ingested = ingest_file(conn, result.raw_path)
                     new_trade_rows = _reported(conn, ingested.new_trade_ids)
+                    if (latest and not first_sync and folded is None and ingested.new_trade_ids
+                            and prefs.read(Home(db_path, archive_dir)).journal_prompts):
+                        journal.queue_prompts(conn, ingested.new_trade_ids)
                 # Only when something changed: a snapshot per no-op sync would fill
                 # the retention with identical copies and evict the one taken before
                 # the change that mattered.

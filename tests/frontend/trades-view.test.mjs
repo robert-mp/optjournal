@@ -13,7 +13,7 @@ import { fieldIds, render } from "./dom.mjs";
 import { setClock } from "../../src/optjournal/static/format.js";
 import { R } from "../../src/optjournal/static/replay-view.js";
 import { S, pending } from "../../src/optjournal/static/state.js";
-import { T, review, trades, tradesView } from "../../src/optjournal/static/trades-view.js";
+import { T, review, reviewView, trades, tradesView } from "../../src/optjournal/static/trades-view.js";
 import { contractChips, legRow } from "../../src/optjournal/static/components.js";
 
 /* The window the guard on unsaved text listens on, as what it listens for now;
@@ -89,7 +89,7 @@ function draw() { draws++; doc = render(trades(), { actions: [tradesView.actions
 function show(lcs, { journal = {}, ...view } = {}) {
   Object.assign(S, { tab: "trades", type: null, ccy: null });
   Object.assign(T, { tshow: "all", tsearch: "", topen: new Set(), jrnl: null, lnk: null,
-    jdraft: {}, jfrom: {}, jstray: [] });
+    jdraft: {}, jfrom: {}, jstray: [], eventEditor: null, eventDraft: new Map() });
   R.replay = null;
   listening.clear();
   for (const [k, v] of Object.entries(view)) (k === "replay" ? R : k in T ? T : S)[k] = v;
@@ -315,14 +315,30 @@ test("the list's views, its search and its Show all write the list's state and r
   assert.equal(T.tshow, "closed");
   assert.deepEqual($$("tr[data-topen]").map((tr) => tr.dataset.topen), ["2"]);
   const box = one("#tsearch");
-  assert.equal(box.getAttribute("maxlength"), String(RULES.symbol_length),
-    "the search stops short of a symbol the watchlist stores");
+  assert.equal(box.getAttribute("maxlength"), null,
+    "a search can combine a strategy, a ticker, a strike and a date");
   box.value = "crw";
   box.fire("input");
   assert.equal(T.tsearch, "crw");
   assert.match(text(one("td.empty")), /^No closed position matches “CRW”\./);
   one("[data-tclear]").fire("click");
   assert.deepEqual([T.tshow, T.tsearch, $$("tr[data-topen]").length], ["all", "", 2]);
+});
+
+test("trade search combines strategy, disposition, rolls, dates and exact strikes", () => {
+  const rolled = lc("1", "closed", { rolls: 2, dispositions: ["ASSIGNED"],
+    label: "Cash-secured put", events: [event("Short put")], leaps: true });
+  const plain = lc("2", "open", { underlying: "GOOGL", rolls: 1, label: "Short call",
+    events: [event("Short call","open",{orders:[{legs:[leg({put_call:"C"})]}]}), event("Roll","roll")] });
+  const cases = [
+    ["rolled puts assigned 220.00 2026-11", ["1"]], ["cash-secured LEAPS", ["1"]],
+    ["rolled short puts", ["1"]], ["rolled puts", ["2","1"]],
+    ["Nov 220", ["2","1"]], ["22", []], ["expired GOOG", []], ["googl", ["2"]],
+  ];
+  for (const [query, expected] of cases) {
+    show([rolled, plain], { tsearch: query });
+    assert.deepEqual($$("tr[data-topen]").map(tr=>tr.dataset.topen), expected, query);
+  }
 });
 
 test("a card says what each event did, keeps its order ids in a tooltip, and draws its legs", () => {
@@ -997,6 +1013,25 @@ test("a roll is linked from the card's form and unlinked from its pill by one pa
     [{ pair: ["t:7", "t:9"] }, { pair: ["t:7", "t:9"], unlink: true }]);
 });
 
+test("an inferred roll can be split at its event and restored from either resulting card", async () => {
+  const pair = ["t:82", "t:91"];
+  const rolled = lc("7", "closed", { events: [event("Put", "roll", { split_pair: pair })] });
+  show([rolled], { topen: new Set(["7"]) });
+  const split = one('[data-lsplit="t:82|t:91"]');
+  assert.equal(text(split), "Not a roll");
+  reply = () => {
+    S.state.lifecycles = ["7", "9"].map((anchor) => lc(anchor, "closed", { splits: [pair] }));
+    return { ok: true };
+  };
+  await split.fire("click");
+  assert.equal($$('[data-lrestore="t:82|t:91"]').length, 2);
+  reply = () => { S.state.lifecycles = [rolled]; return { ok: true }; };
+  await $$('[data-lrestore="t:82|t:91"]')[1].fire("click");
+  assert.ok(one('[data-lsplit="t:82|t:91"]'));
+  assert.deepEqual(posted.map(({ body }) => body),
+    [{ pair, split: true }, { pair, split: true, unlink: true }]);
+});
+
 test("a link or an undo pressed while a link write is out is drawn disabled across a redraw and sends nothing", async () => {
   show([lc("7", "closed", { filed: "t:7", links: [["t:7", "t:8"]], link_candidates: ["9"] }),
     lc("9", "closed", { filed: "t:9" })], { topen: new Set(["7"]), lnk: "7" });
@@ -1142,4 +1177,100 @@ test("the review prints the rate it is sent, of the positions that won or lost, 
     ["Hit the profit target", "3", "50%", "+€20.00"], "a scratch is neither a win nor a loss");
   assert.deepEqual(d.querySelectorAll("th").map((th) => th.textContent),
     ["trigger", "positions", "win rate per position", "realised"]);
+});
+
+test("reusing a similar earlier plan fills only empty plan fields and requires Save", async () => {
+  const prior = entry("t:9", { plan_target: "50% credit", plan_invalidation: "Above 110", lessons: "Old lesson" });
+  show([lc("7", "open", { opened_at: "2026-10-15" }),
+    lc("8", "closed", { opened_at: "2026-10-10", underlying: "SPY" }),
+    lc("9", "closed", { opened_at: "2026-09-09" }), lc("10", "open", { opened_at: "2026-10-16" })],
+  { topen: new Set(["7"]), jrnl: "7", journal: { entries: { 9: prior,
+    8: entry("t:8", { plan_invalidation: "Different ticker" }), 10: entry("t:10", { plan_target: "Future" }) } } });
+  type("#j-plan_target", "My existing target");
+  assert.equal(one("[data-reuse-plan]").dataset.from, "9");
+  await one("[data-reuse-plan]").fire("click");
+  assert.deepEqual([one("#j-plan_target").value, one("#j-plan_invalidation").value, one("#j-lessons").value],
+    ["My existing target", "Above 110", ""]);
+  assert.equal(posted.length, 0);
+  await one("[data-jsave]").fire("click");
+  assert.equal(posted[0].body.plan_invalidation, "Above 110");
+  assert.equal(S.state.journal.entries["9"], prior);
+});
+
+test("the journal's next review opens the scoped closed card and focuses its close review", async () => {
+  show([lc("7", "closed")], { tsearch: "other", tshow: "open" });
+  const target = render('<button data-review-next="7">Review next</button>',
+    { actions: [reviewView.actions], ctx }).querySelector("[data-review-next]");
+  await target.fire("click");
+  assert.deepEqual([S.tab, T.tshow, T.tsearch, T.jrnl], ["trades", "closed", "", "7"]);
+  assert.equal(doc.activeElement.id, "j-followed_target");
+});
+
+test("a roll saves only edited observations, pairs the timestamp and retains its text on failure", async () => {
+  const roll = { fill: "21", kind: "roll", reasons: [{ fill: "21", reason: null }], legs: [
+    { fill: "21", symbol: "SPY 500P", put_call: "P", action: "close", delta: null, observed_at: null },
+    { fill: "22", symbol: "SPY 490P", put_call: "P", action: "open", delta: null, observed_at: null }] };
+  show([lc("7", "open", { events: [event("Put diagonal", "roll")] })], {
+    topen: new Set(["7"]), journal: { events: { 7: [roll] } } });
+  await one("[data-event-open]").fire("click");
+  type("#je-21-reason", "Extend expiry");
+  type("#je-22-delta", "-0.274");
+  await one("[data-event-save]").fire("click");
+  assert.equal(posted.length, 0);
+  type("#je-22-observed_at", "2026-10-14T14:38:03");
+  draw();
+  assert.deepEqual(fieldIds(doc).filter(id => !tradesView.preserve().includes(id)), []);
+  reply = { ok: false, message: "Cannot save." };
+  await one("[data-event-save]").fire("click");
+  assert.equal(one("#je-21-reason").value, "Extend expiry");
+  reply = { ok: true };
+  await one("[data-event-save]").fire("click");
+  assert.deepEqual(posted.at(-1), { path: "/api/journal/event", body: {
+    anchor: "7", event: "21", trade_type: "all", reasons: { 21: "Extend expiry" },
+    deltas: { 22: { delta: "-0.274", observed_at: "2026-10-14T14:38:03Z" } } } });
+  assert.equal(T.eventDraft.size, 0);
+  assert.equal(one("[data-event-save]"), null);
+});
+
+test("Save and review next moves only after saving and reading the refreshed queue", async () => {
+  const queue = { next_anchor: "7", closed: 2, reviewed: 0 };
+  show([lc("7", "closed"), lc("8", "closed")],
+    { jrnl: "7", topen: new Set(["7"]), journal: { review: queue } });
+  type("#j-followed_target", "yes");
+  reply = { ok: false, message: "Write failed." };
+  await one("[data-advance]").fire("click");
+  assert.equal(T.jrnl, "7");
+  reply = { ok: true, entry: entry("t:7", { followed_target: "yes" }) };
+  ctx.load = async () => {
+    S.state = { ...S.state, journal: { ...S.state.journal, review: { ...queue, next_anchor: "8", reviewed: 1 } } };
+    draw();
+  };
+  await one("[data-advance]").fire("click");
+  assert.deepEqual([T.jrnl, T.tshow, one("#j-followed_target").dataset.subject], ["8", "closed", "8"]);
+});
+
+
+test("post-sync prompts open an event editor or dismiss a group without navigating", async () => {
+  const entered = { fill: "01", kind: "open", ts: 100, first_fill_at: "2026-10-19",
+    reasons: [], legs: [], prompt_fills: ["01", "02"] };
+  const rolled = { fill: "05", kind: "roll", ts: 200, first_fill_at: "2026-10-20",
+    reasons: [{ fill: "05", reason: null }], legs: [], prompt_fills: ["06"] };
+  const events = { 7: [entered, rolled] };
+  show([lc("7", "open", { events: [event("Short put"), event("Put diagonal", "roll")] })],
+    { journal: { events } });
+  assert.equal(tradesView.prompt.render(), "");
+  S.state.settings = { journal_prompts: true };
+  S.tab = "dashboard";
+  const banner = () => render(tradesView.prompt.render(), {
+    actions: [{ click: { "data-journal-prompt": handle } }], ctx });
+  const handle = (el, ev, context) => tradesView.prompt.act(el, context);
+  assert.match(text(banner().root), /new entry.*2 entries or rolls/);
+  reply = { ok: true };
+  await banner().querySelector('[data-journal-prompt="dismiss"]').fire("click");
+  assert.equal(S.tab, "dashboard");
+  assert.deepEqual(posted[0].body.fills, ["01", "02"]);
+  delete entered.prompt_fills;
+  await banner().querySelector('[data-journal-prompt="open"]').fire("click");
+  assert.deepEqual([S.tab, T.eventEditor, T.topen.has("7")], ["trades", { anchor: "7", fill: "05" }, true]);
+  assert.deepEqual(posted[1].body.fills, ["06"]);
 });

@@ -702,6 +702,7 @@ VIEWS_BY_VERSION[26] = {name: sql for name, sql in VIEWS_BY_VERSION[25].items()
                         if name != "current_option_positions"}
 # Version 27 adds a watchlist column and changes no view.
 VIEWS_BY_VERSION[27] = VIEWS_BY_VERSION[26]
+VIEWS_BY_VERSION[28] = VIEWS_BY_VERSION[27]  # Trader annotations add tables only.
 
 
 def test_the_live_views_are_the_views_of_the_current_schema_version():

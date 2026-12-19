@@ -4297,3 +4297,20 @@ def test_a_week_offline_never_asks_ibkr_faster_than_a_healthy_week(
     assert len(sessions) == len(after), "two confirm requests after one session's window"
     # And it is not parked: every session of the week was tried.
     assert len({t.astimezone(ZoneInfo(_ET)).date() for t in confirm}) == 5
+
+
+def test_confirm_poll_queues_new_option_entries_once_when_prompts_are_enabled(
+    conn, ctx, monkeypatch, tmp_path
+):
+    from test_confirms import CONFIRM_XML
+
+    from optjournal import settings
+    from optjournal.marketdata import Quote
+
+    settings.update(ctx.home, journal_prompts=True)
+    quote = Quote(price=0.88, at=1790244000, previous_close=None)
+    for _ in range(2):
+        _poll(conn, ctx, monkeypatch, tmp_path, CONFIRM_XML.replace("U0000000", "U1"),
+              lambda *_a, **_kw: quote)
+        assert [row[0] for row in conn.execute("SELECT trade_id FROM journal_prompt_fills")] == [
+            "1000000840"]

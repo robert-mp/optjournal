@@ -554,6 +554,34 @@ def test_a_link_naming_a_fill_no_episode_holds_is_skipped():
     assert all(c.links == () for c in camps)
 
 
+def test_a_split_spread_roll_keeps_both_legs_of_each_spread_and_follows_its_fills():
+    eps = [_ep(contract, ids) for contract, ids in [
+        ("A", ["c1"]), ("B", ["c2"]), ("C", ["o1"]), ("D", ["o2"])]]
+    order_of_trade = _orders({key: key for ep in eps for key in ep.fill_parts})
+    for ep in eps:
+        for key in list(ep.fill_parts):
+            ep.fill_parts[key] = _fill(key, open_close="C" if key.startswith("c") else "O")
+
+    def cards_with(splits):
+        return link(eps, order_groups=[order_of_trade.values()],
+                    order_of_trade=order_of_trade, standalone=(), links=(), splits=splits)
+
+    (joined,) = cards_with([])
+    pair, = joined.inferred_rolls.values()
+    # A later statement adds an earlier partial execution to the close. The
+    # correction remains attached to the fills it was originally made on.
+    order_of_trade["c0"] = order_of_trade["c1"]
+    eps[0].fill_parts["c0"] = _fill("c0", open_close="C")
+    old, new = cards_with([pair])
+    assert [ep.conid for ep in old.episodes] == ["A", "B"]
+    assert [ep.conid for ep in new.episodes] == ["C", "D"]
+    assert old.splits == new.splits == (pair,)
+    # One broker order explicitly closing and opening is no inferred roll.
+    order_of_trade["c1"] = order_of_trade["o1"]
+    (combo,) = cards_with([])
+    assert not combo.inferred_rolls
+
+
 def _link_lines(n: int) -> int:
     """Lines `link` runs, helpers included, for `n` round trips on one contract
     whose orders are one 90-second chain, scalping-style."""

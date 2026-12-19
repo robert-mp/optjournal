@@ -1335,6 +1335,34 @@ def _earnings_feed(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE watchlist ADD COLUMN earnings_feed TEXT")
 
 
+def _trade_review(conn: sqlite3.Connection) -> None:
+    """Version 28: trader corrections and observations follow their original fills."""
+    conn.execute("""CREATE TABLE IF NOT EXISTS journal_prompt_fills (
+        broker TEXT NOT NULL DEFAULT 'ibkr', trade_id TEXT NOT NULL, PRIMARY KEY (broker, trade_id),
+        FOREIGN KEY (broker, trade_id) REFERENCES trades(broker, trade_id) ON DELETE CASCADE
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS campaign_splits (
+        broker TEXT NOT NULL DEFAULT 'ibkr', closed_fill TEXT NOT NULL,
+        opened_fill TEXT NOT NULL, PRIMARY KEY (broker, closed_fill, opened_fill)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS journal_roll_reasons (
+        broker TEXT NOT NULL DEFAULT 'ibkr', account_id TEXT NOT NULL, trade_id TEXT NOT NULL,
+        reason TEXT NOT NULL, PRIMARY KEY (broker, account_id, trade_id)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS journal_leg_deltas (
+        broker TEXT NOT NULL DEFAULT 'ibkr', account_id TEXT NOT NULL, trade_id TEXT NOT NULL,
+        delta REAL NOT NULL CHECK(delta BETWEEN -1 AND 1), observed_at TEXT NOT NULL,
+        PRIMARY KEY (broker, account_id, trade_id)
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS trade_collateral (
+        broker TEXT NOT NULL DEFAULT 'ibkr', account_id TEXT NOT NULL, anchor_fill TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('covered_call','cash_secured_put')), share_conid TEXT,
+        CHECK((kind='covered_call' AND share_conid IS NOT NULL) OR
+              (kind='cash_secured_put' AND share_conid IS NULL)),
+        PRIMARY KEY (broker, account_id, anchor_fill)
+    )""")
+
+
 #: Every schema change, in order: the version a journal is stamped once the step
 #: has run, and the step. A released step is never edited, and reads and writes
 #: only what it spells itself, the baseline in the DDL constants above, which are
@@ -1350,6 +1378,7 @@ _STEPS: tuple[tuple[int, Callable[[sqlite3.Connection], None]], ...] = (
     (25, _given_back),
     (26, _one_option_book),
     (27, _earnings_feed),
+    (28, _trade_review),
 )
 SCHEMA_VERSION = _STEPS[-1][0]
 

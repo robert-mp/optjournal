@@ -657,7 +657,7 @@ function renderBody(){
    * silence, here, looks like "there is no data", which is a different claim. */
   let html;
   try{
-    html=appBanners()+(shell.settings?settingsView.render():'')+subnav()+scopeNote(S.tab,tabName)
+    html=appBanners()+tradesView.prompt.render()+(shell.settings?settingsView.render():'')+subnav()+scopeNote(S.tab,tabName)
       +VIEW[S.tab].render();
   }catch(err){
     note(`Could not render the ${S.tab} tab: ${String(err&&err.message||err)}`
@@ -1056,6 +1056,10 @@ const SHELL_ACTIONS={
     /* The rail and the sub-view switcher. Both are navigation, so both push a
        history entry and the back button walks them. Going somewhere closes
        Settings, which would otherwise sit on top of every tab visited. */
+    'data-journal-prompt':(el,ev,ctx)=>{
+      if(el.dataset.journalPrompt==='open') shell.settings=false;
+      return tradesView.prompt.act(el,ctx);
+    },
     'data-tab':el=>{S.tab=el.dataset.tab; shell.settings=false; draw(true);},
     /* The month stepper goes through load(), never a redraw: the stats are
        aggregated server-side per period, so a step that only redrew would show a
