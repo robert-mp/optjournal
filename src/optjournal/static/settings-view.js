@@ -147,6 +147,10 @@ export function settingsPanel(){
      nothing it refuses. To cut the journal off, delete the grant there.`
     )}</div>
 
+    <h2 class="sub3">Trade journal</h2>
+    <div class="setrow"><button class="btn sm" data-prompt-pref aria-pressed="${!!se.journal_prompts}"
+      ${pending.has('journal-prompts')?'disabled':''}>New-trade prompts · ${se.journal_prompts?'on':'off'}</button>
+      <span class="dim">Offer to journal new option entries and rolls after collection.</span></div>
     ${tileChooser()}
 
     <details class="adv mt-s7" id="adv"${st.dev||P.advOpen?' open':''}>
@@ -447,6 +451,12 @@ export const settingsView={render:settingsPanel,
     'data-tab':()=>{P.held={};},
     'data-tilemove':(el,ev,ctx)=>{const k=el.dataset.tilemove;
       moveTile(k,tileDraft().findIndex(dr=>dr.key===k)+Number(el.dataset.dir),ctx);},
+    'data-prompt-pref':(el,ev,ctx)=>once('journal-prompts',ctx.draw,async()=>{
+      const enabled=!S.state.settings.journal_prompts;
+      const reply=await save({journal_prompts:enabled});
+      if(!reply.ok){ctx.note(reply.message,'bad'); return;}
+      await ctx.load();
+    }),
     '#tilesave':(el,ev,ctx)=>once('tiles',ctx.draw,async()=>{
       const sent=P.tiledraft;
       const res=await save({tiles:tileDraft().filter(dr=>dr.on).map(dr=>dr.key)});

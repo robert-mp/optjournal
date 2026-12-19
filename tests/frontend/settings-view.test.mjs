@@ -302,3 +302,15 @@ test("a tile moved while the tiles' save is out stays where the reader moved it,
     assert.equal(one("#tilesave").disabled, false, press);
   }
 });
+
+test("new-trade prompts toggle the saved journal preference", async () => {
+  assert.equal(one("[data-prompt-pref]").getAttribute("aria-pressed"), "false");
+  const release = hold();
+  const saving = one("[data-prompt-pref]").fire("click");
+  assert.equal(one("[data-prompt-pref]").disabled, true);
+  ctx.load = async () => { S.state.settings.journal_prompts = true; draw(); };
+  release({ ok: true });
+  await saving;
+  assert.deepEqual(posted, [["/api/settings", { journal_prompts: true }]]);
+  assert.equal(one("[data-prompt-pref]").getAttribute("aria-pressed"), "true");
+});

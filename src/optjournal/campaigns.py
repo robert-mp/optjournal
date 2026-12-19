@@ -99,6 +99,11 @@ class Campaign:
     #: campaign, as stored. Empty for a campaign the window alone built, which is
     #: how the Trades tab knows which cards it may offer to unlink.
     links: tuple[tuple[str, str], ...] = ()
+    #: The close/open fills that identify each inferred roll, by its orders.
+    inferred_rolls: Mapping[frozenset[OrderId], tuple[str, str]] = field(
+        default_factory=dict, hash=False)
+    #: Saved splits touching this card, so either side can restore the grouping.
+    splits: tuple[tuple[str, str], ...] = ()
     #: The handle the page finds this card by (see the module docstring). None
     #: for a card built only from position snapshots, which has no fill to file
     #: writing under.
@@ -189,6 +194,26 @@ def cluster_orders(
     return [tuple(r[0] for r in g) for g in groups]
 
 
+GroupFill = tuple[int, OrderId, str, str | None]  # episode, order, fill key, open/close
+
+
+def _roll_sides(fills: list[GroupFill]) -> tuple[list[GroupFill], list[GroupFill]] | None:
+    """The closing and opening orders that can be separated within a window.
+
+    An order containing both actions is a single instruction from the broker.
+    A reversal through zero contains both sides in the same fill. Neither was
+    joined by the time-window heuristic.
+    """
+    closed = [row for row in fills if row[3] == ibkr.CLOSE]
+    opened = [row for row in fills if row[3] == ibkr.OPEN]
+    if not closed or not opened or len(closed) + len(opened) != len(fills):
+        return None
+    closing_orders = {order for _, order, _, _ in closed}
+    if any(order in closing_orders for _, order, _, _ in opened):
+        return None
+    return closed, opened
+
+
 def link(
     episodes: Sequence[Episode],
     *,
@@ -196,6 +221,7 @@ def link(
     order_of_trade: Mapping[str, OrderId],
     standalone: Iterable[OrderId],
     links: Iterable[tuple[str, str]],
+    splits: Iterable[tuple[str, str]] = (),
 ) -> list[Campaign]:
     """Episodes unioned into campaigns by the orders that filled them.
 
@@ -244,33 +270,6 @@ def link(
                       for at, order in enumerate(placed)}
     alone = set(standalone)
 
-    #: Per account as well: a decision is placed in one account, so one order
-    #: allocated to two accounts is not one order touching two contracts, which is
-    #: what a spread looks like. An order IBKR generated is a unit of its own.
-    members_of_group: dict[tuple[int, str] | OrderId, list[int]] = {}
-    #: The orders of each episode's OWN fills. Every order of a group that joins
-    #: episodes (below) is some member's own anyway; a group that joins nothing,
-    #: a contract closed and re-opened or flipped through two orders seconds
-    #: apart, would otherwise list each side's order under the other.
-    orders_of_episode: dict[int, set[OrderId]] = {}
-    for i, episode in enumerate(episodes):
-        for tid in episode.fill_parts:
-            order = order_of_trade.get(tid)
-            if order is None:
-                continue
-            orders_of_episode.setdefault(i, set()).add(order)
-            place = place_of_order.get(order)
-            if place is not None:
-                unit = order if order in alone else (place[0], episode.account_id)
-                members_of_group.setdefault(unit, []).append(i)
-    # A group that touched episodes of only ONE contract has reversed it (see the
-    # docstring), and the finished side is an outcome of its own, not cash in
-    # flight inside the other.
-    for touched in members_of_group.values():
-        if len({episodes[i].conid for i in touched}) > 1:
-            for i in touched:
-                union(touched[0], i)
-
     # Every fill part each episode took, and the first fill under every order id:
     # what a card's key and anchor are read from (see the module docstring). By
     # the id alone, since an anchor is one, in whichever account. The two halves
@@ -282,6 +281,9 @@ def link(
     held: list[list[tuple[tuple[Any, ...], OrderId, str]]] = []
     first: dict[str, tuple[tuple[Any, ...], int]] = {}
     holder: dict[str, int] = {}
+    # Each account's orders are independent. A broker-generated order is a
+    # unit of its own, even where several expirations share a timestamp.
+    grouped: dict[tuple[int, str] | OrderId, list[GroupFill]] = {}
     for i, episode in enumerate(episodes):
         mine = []
         for tid, part in episode.fill_parts.items():
@@ -293,9 +295,44 @@ def link(
             when = (*taken_first(part.date_time, tid), closing)
             mine.append((when, order, name))
             holder[name] = i
+            if (place := place_of_order.get(order)) is not None:
+                unit = order if order in alone else (place[0], episode.account_id)
+                grouped.setdefault(unit, []).append((i, order, name, part.open_close))
             if order.order_id not in first or when < first[order.order_id][0]:
                 first[order.order_id] = (when, i)
         held.append(mine)
+
+    saved = set(splits)
+    saved_by_close: dict[str, set[str]] = {}
+    for a, b in saved:
+        saved_by_close.setdefault(a, set()).add(b)
+    split_open_orders: set[OrderId] = set()
+    inferred: dict[int, dict[frozenset[OrderId], tuple[str, str]]] = {}
+    for fills in grouped.values():
+        touched = [i for i, *_ in fills]
+        if len({episodes[i].conid for i in touched}) < 2:
+            continue  # A reversal of the same contract is already two positions.
+        sides = _roll_sides(fills)
+        if sides:
+            closed, opened = sides
+            closed_keys = {key for _, _, key, _ in closed}
+            opened_keys = {key for _, _, key, _ in opened}
+            if any(not opened_keys.isdisjoint(saved_by_close.get(a, ())) for a in closed_keys):
+                # Either side can be a spread. Keep both events distinct even
+                # if a later trade connects their campaigns elsewhere.
+                for side in sides:
+                    for i, _, _, _ in side:
+                        union(side[0][0], i)
+                split_open_orders.update(order for _, order, _, _ in opened)
+                continue
+            closing_contracts = {episodes[i].conid for i, _, _, _ in closed}
+            opening_contracts = {episodes[i].conid for i, _, _, _ in opened}
+            if closing_contracts - opening_contracts and opening_contracts - closing_contracts:
+                pair = (min(closed_keys), min(opened_keys))
+                orders = frozenset(order for _, order, _, _ in fills)
+                inferred.setdefault(touched[0], {})[orders] = pair
+        for i in touched:
+            union(touched[0], i)
 
     applied: list[tuple[int, tuple[str, str]]] = []
     for a, b in links:
@@ -305,6 +342,11 @@ def link(
             applied.append((ia, (a, b)))
 
     members = _members(find, len(episodes))
+    splits_of_root: dict[int, set[tuple[str, str]]] = {}
+    for pair in saved:
+        for end in pair:
+            if end in holder:
+                splits_of_root.setdefault(find(holder[end]), set()).add(pair)
     links_of_root: dict[int, list[tuple[str, str]]] = {}
     for i, pair in applied:
         links_of_root.setdefault(find(i), []).append(pair)
@@ -324,10 +366,11 @@ def link(
     for root in sorted(members):
         idxs = members[root]
         eps = [episodes[i] for i in idxs]
-        placed: dict[int, list[tuple[int, OrderId]]] = {}
-        for order in {order for i in idxs for order in orders_of_episode.get(i, ())}:
+        placed: dict[tuple[int, bool], list[tuple[int, OrderId]]] = {}
+        for order in {order for i in idxs for _, order, _ in held[i]}:
             if (place := place_of_order.get(order)) is not None:
-                placed.setdefault(place[0], []).append((place[1], order))
+                group = (place[0], order in split_open_orders)
+                placed.setdefault(group, []).append((place[1], order))
         anchor, filed_as = filed(idxs)
         out.append(Campaign(
             episodes=tuple(eps),
@@ -337,6 +380,9 @@ def link(
             key=filed_as,
             parts={name: when for i in idxs for when, _o, name in held[i]},
             links=tuple(sorted(links_of_root.get(root, ()))),
+            inferred_rolls={orders: pair for i in idxs
+                            for orders, pair in inferred.get(i, {}).items()},
+            splits=tuple(sorted(splits_of_root.get(root, ()))),
         ))
     return out
 

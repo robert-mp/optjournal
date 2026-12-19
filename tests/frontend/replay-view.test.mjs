@@ -94,7 +94,7 @@ test("each legend key is a run of the line it names, wearing that line's classes
   const keys = doc.querySelectorAll(".rkey svg").map((svg) =>
     svg.querySelectorAll("line").map((line) => line.getAttribute("class")).join(" "));
   assert.deepEqual(keys, ["sk put", "pxline"]);
-  const drawn = one(".rwrap svg").querySelectorAll("line,polyline").map((line) => line.getAttribute("class"));
+  const drawn = one(".rwrap svg").querySelectorAll("line,polyline,path").map((line) => line.getAttribute("class"));
   for (const key of keys) assert.ok(drawn.includes(key), `no ${key} line on the chart`);
 });
 
@@ -395,8 +395,8 @@ for (const interrupt of ["redraw", "speed"]) {
       one("#rscrub").value = String(start);
       one("[data-rplay]").fire("click");
       frame(0);
-      // The half bar the scrubber's rounding covers: it reads the bar, the drawing is short.
-      const short = () => one("#rscrub").value === String(target) && drawnX() < xs[target];
+      // Interrupt between bars, just before the event or the end.
+      const short = () => Number(one("#rscrub").value) >= target-0.5 && drawnX() < xs[target];
       for (let i = 0; i < 20000 && !short(); i++) frame(100);
       const before = drawnX();
       assert.ok(short() && before >= (xs[target - 1] + xs[target]) / 2,
@@ -573,4 +573,166 @@ test("a closed card with no what-if says why, and H does nothing on it", () => {
   assert.equal(said("#hywhy"), "Held to expiry: nothing was left to hold past it.");
   doc.body.fire("keydown", { key: "h" });
   assert.equal(HY.on, false);
+});
+
+test("smooth playback beyond the real exit reports only completed hypothetical marks", () => {
+  HY.on = true;
+  live(closed());
+  const scrub = one("#rscrub");
+  scrub.value = "3"; scrub.fire("input");
+  const atClose = drawnX();
+  const hypothetical = () => [said("#hyhyp .hyv"), said("#hyhyp .hytag")];
+  assert.deepEqual(hypothetical(), ["≈ +$130", "close"]);
+  one("[data-rplay]").fire("click");
+  frame(0); frame(1250);
+  assert.ok(Number(scrub.value) > 3 && Number(scrub.value) < 4);
+  assert.ok(drawnX() > atClose);
+  assert.deepEqual(hypothetical(), ["≈ +$130", "close"]);
+  frame(1750);
+  assert.deepEqual(hypothetical(), ["≈ +$90", "modelled"]);
+  const chart = one("[data-rchart]");
+  const width = Number(chart.getAttribute("viewBox").split(" ")[2]);
+  chart.viewBox = { baseVal: { width } };
+  chart.getBoundingClientRect = () => ({ left: 0, width });
+  chart.fire("pointermove", { clientX: atClose });
+  assert.deepEqual(hypothetical(), ["≈ +$130", "close"]);
+  chart.fire("pointerout", { relatedTarget: null });
+  assert.deepEqual(hypothetical(), ["≈ +$90", "modelled"]);
+  assert.equal(said("#hytook .hyv"), "+$100.00");
+});
+
+test("a post-exit bar without a hypothetical mark does not reveal the future settlement", () => {
+  HY.on = true;
+  const absent = T0 + 4 * 3600;
+  const series = WHATIF.series.filter(([at]) => at !== absent);
+  live(closed({ whatif: { ...WHATIF, series } }));
+  const scrub = one("#rscrub");
+  scrub.value = "4.8"; scrub.fire("input");
+  assert.match(said("#hyhyp"), /No bar to read/);
+  assert.equal(one("#hyhyp .hyv"), null);
+  assert.equal(said("#hytook .hyv"), "+$100.00");
+  scrub.value = "7"; scrub.fire("input");
+  assert.deepEqual([said("#hyhyp .hyv"), said("#hyhyp .hytag")], ["= +$210.00", "exact"]);
+});
+
+test("an exact bar's expected range follows the playhead and stays unavailable in a data gap", () => {
+  open({ ...replay(3), band: [[T0, 82.64, 121], [T0+7200, 100, 104.04]], band_from: MONEY });
+  const scrub = one("#rscrub");
+  assert.equal(one("#rrange").textContent, "Expected range 100.00–104.04");
+  scrub.value = "1.9"; scrub.fire("input");
+  assert.equal(one("#rrange").textContent, "Expected range unavailable");
+  scrub.value = "0.9"; scrub.fire("input");
+  assert.equal(one("#rrange").textContent, "Expected range 82.64–121.00");
+  assert.equal(scrub.getAttribute("aria-valuetext"), "14 Oct, 09:30");
+});
+
+test("layer toggles survive a redraw during playback and reset when a different trade opens", () => {
+  const data = { ...replay(4), fills: [T0], band: BAND, band_from: MONEY,
+    marks: [[T0, 3, -0.1], [T0+3600, 4, 0.2]] };
+  open(data);
+  one("[data-rplay]").fire("click");
+  frame(0); frame(300);
+  for (const el of doc.querySelectorAll("[data-rtoggle]")) {
+    el.fire("click");
+    assert.equal(el.getAttribute("aria-pressed"), "false");
+    const nodes = doc.querySelectorAll(`[data-rlayer="${el.dataset.rtoggle}"]`);
+    assert.ok(nodes.length > 0 && nodes.every(n => n.classList.contains("rhidden")));
+  }
+  const x = drawnX();
+  redraw();
+  assert.ok(playing());
+  assert.equal(drawnX(), x);
+  assert.ok(doc.querySelectorAll("[data-rtoggle]").every(n => n.getAttribute("aria-pressed")==="false"));
+  one('[data-rtoggle="band"]').fire("click");
+  assert.ok(!one("#rrange").classList.contains("rhidden"));
+  open({ ...data, key: "lc:b" });
+  assert.ok(doc.querySelectorAll("[data-rtoggle]").every(n => n.getAttribute("aria-pressed")==="true"));
+  assert.ok(!playing());
+});
+
+test("fractional dragging, pausing and bar-wise keyboard seeking keep the cursor and the displayed close aligned", () => {
+  open(replay(5, [event(1)]));
+  const scrub = one("#rscrub");
+  scrub.value = "0.72"; scrub.fire("input");
+  const left = drawnX();
+  assert.equal(scrub.getAttribute("aria-valuetext"), "14 Oct, 09:30");
+  assert.ok(!one(".evc").classList.contains("on"));
+  one("[data-rplay]").fire("click"); frame(0); frame(100);
+  one("[data-rplay]").fire("click");
+  const paused = drawnX();
+  assert.ok(paused > left);
+  redraw();
+  assert.equal(drawnX(), paused);
+  one("[data-rplay]").fire("click"); frame(0);
+  assert.equal(drawnX(), paused);
+  let handled = 0;
+  one("#rscrub").fire("keydown", {key:"ArrowRight", preventDefault(){handled++;}});
+  assert.deepEqual([one("#rscrub").value, playing(), handled], ["1", false, 1]);
+  assert.ok(one(".evc").classList.contains("on"));
+  one("#rscrub").fire("keydown", {key:"ArrowLeft", preventDefault(){handled++;}});
+  assert.equal(one("#rscrub").value, "0");
+});
+
+test("reduced motion advances on closes without moving through invented intermediate positions", () => {
+  const live = { matches: true };
+  const previous = globalThis.matchMedia;
+  globalThis.matchMedia = () => live;
+  try {
+    open(replay(3));
+    one("[data-rplay]").fire("click"); frame(0);
+    const start = drawnX();
+    frame(9000);
+    assert.equal(drawnX(), start);
+    frame(1000);
+    assert.equal(one("#rscrub").value, "1");
+    assert.ok(drawnX() > start);
+    live.matches = false;
+    frame(100);
+    assert.ok(Number(one("#rscrub").value) > 1);
+  } finally {
+    if (previous) globalThis.matchMedia = previous;
+    else delete globalThis.matchMedia;
+  }
+});
+
+test("looping from after the last decision honours event stops on the next pass", () => {
+  open(replay(5, [event(1)]));
+  one("#rscrub").value = "3"; one("#rscrub").fire("input");
+  one("#rloop").checked = true;
+  one("[data-rplay]").fire("click");
+  frame(0); frame(5100); frame(5100);
+  assert.deepEqual([one("#rscrub").value, playing(), one("#rfocus .ft").textContent], ["1", false, "Event 1"]);
+});
+
+test("a price moves over 60 refresh ticks without rebuilding the bar readout or scanning event cards", () => {
+  open(replay(5, [event(2)]));
+  one("[data-rplay]").fire("click");
+  const root = one("[data-rpanel]"), read = one("#rread"), card = one("[data-rts]");
+  const content = read.children[0], start = drawnX();
+  const query = root.querySelectorAll.bind(root);
+  let queries = 0, classWrites = 0;
+  root.querySelectorAll = (...args) => { queries++; return query(...args); };
+  const toggle = card.classList.toggle;
+  card.classList.toggle = (...args) => { classWrites++; return toggle(...args); };
+  for (let i = 0; i < 60; i++) frame(16);
+  assert.ok(drawnX() > start);
+  assert.equal(read.children[0], content);
+  assert.equal(queries, 0);
+  assert.equal(classWrites, 0);
+});
+
+test("an event shows each saved broker observation beside its modelled position delta", () => {
+  const at = T0+3600;
+  S.state.journal = {events:{"lc:a":[{ts:at,kind:"roll",reason:"Reduce risk <today>",legs:[
+    {symbol:"TEST 140P",delta:-0.25,observed_at:"2026-10-14T14:28:48Z"},
+    {symbol:"TEST 155C",delta:0,observed_at:"2026-10-14T14:29:05Z"},
+  ]}]}};
+  open(replay(3,[event(1,{kind:"roll",delta_after:0.42})]));
+  one(".evc").fire("click");
+  for (const node of [one(".evm"), one("#rfocus")]) {
+    assert.match(node.textContent,/roll reason.*Reduce risk <today>/);
+    assert.match(node.textContent,/eff Δ.*0\.42/);
+    assert.match(node.textContent,/broker Δ.*TEST 140P −0\.25 · 2026-10-14 10:28 ET/);
+    assert.match(node.textContent,/broker Δ.*TEST 155C 0\.00 · 2026-10-14 10:29 ET/);
+  }
 });

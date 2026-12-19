@@ -22,9 +22,12 @@ import pytest
 from conftest import ROOT, add_statement, as_released, connect_migrated, node
 
 from optjournal import journal, web
+from optjournal.bars import upsert_bars
+from optjournal.clock import epoch_et
 from optjournal.db import connect
 from optjournal.fills import JournalKey, fill_of
 from optjournal.journal import FIELDS
+from optjournal.marketdata import Bar
 
 
 def _insert(db: Path, fills: list[tuple], *, category: str = "OPT") -> None:
@@ -753,3 +756,126 @@ def test_no_write_through_the_handlers_touches_a_row_another_card_shows(tmp_path
                     if other != anchor:
                         assert after.get(row) == rows.get(row), (anchor, other)
                 _check(db, state)
+
+
+def test_event_notes_save_atomically_and_follow_fills_on_reload(tmp_path):
+    db = _journal(tmp_path, [
+        ("1", "U1", "100", "2026-09-01 10:00:00", -1, "O", None, "21"),
+        ("2", "U1", "200", "2026-09-10 10:00:00", 1, "C", 2.0, "21"),
+        ("3", "U1", "200", "2026-09-10 10:00:00", -1, "O", None, "22"),
+        ("4", "U1", "300", "2026-09-12 10:00:00", 1, "C", 3.0, "22")])
+    with connect(db) as conn:
+        conn.execute("UPDATE trades SET put_call='P' WHERE conid='22'")
+        conn.execute("UPDATE trades SET underlying_conid='800'")
+        prices = [("800", "QQQ", 500), ("21", "QQQ 21", 14), ("22", "QQQ 22", 11)]
+        for conid, symbol, price in prices:
+            upsert_bars(conn, conid=conid, symbol=symbol, bar_size="1d", source="yahoo",
+                        bars=[Bar(ts=epoch_et(f"2026-09-{day} 09:30:00"), open=price, close=price)
+                              for day in ("01", "02", "10", "11")])
+    url = "/api/journal/event"
+    when = "2026-09-10T09:58:01-04:00"
+
+    def leg(value, at=when):
+        return {"delta": value, "observed_at": at}
+
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        before = _state(base)
+        opening, roll, _ = before["journal"]["events"]["100"]
+        assert [opening["kind"], roll["kind"]] == ["open", "roll"]
+        assert [row["delta"] for row in roll["legs"]] == [None, None]
+        assert _post(base, url, {"anchor": "100", "event": "1",
+                                 "deltas": {"1": leg("0", "2026-09-01T14:00:00Z")}})[0] == 200
+        note = {"anchor": "100", "event": "2", "reasons": {"2": "Extend expiry"},
+                "deltas": {"2": leg("0.42"), "3": leg("-0.24")}}
+        assert _post(base, url, note) == (200, {"ok": True})
+        for bad in (leg("0.2"), leg("-1.01"), leg("nan"), leg("-0.3", "2026-09-10T10:00"),
+                    leg("-0.3", ""), leg("")):
+            assert _post(base, url, {**note, "reasons": {"2": "Do not save"},
+                                     "deltas": {"3": bad}})[0] == 400
+        assert _post(base, url, {**note, "deltas": {"1": leg("0.1")}})[0] == 409
+
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        saved = _state(base)
+        opening, roll, _ = saved["journal"]["events"]["100"]
+        assert opening["legs"][0]["delta"] == 0
+        assert roll["reason"] == "Extend expiry"
+        assert {row["fill"]: (row["delta"], row["observed_at"]) for row in roll["legs"]} == {
+            "2": (0.42, "2026-09-10T13:58:01+00:00"), "3": (-0.24, "2026-09-10T13:58:01+00:00")}
+        marks = before["replays"]["100"]["marks"]
+        assert any(row[2] for row in marks)
+        assert saved["replays"]["100"]["marks"] == marks
+        assert saved["journal"]["review"]["next_anchor"] == "100"
+        assert _post(base, "/api/journal", {"anchor": "100", "exit_trigger": "target"})[0] == 200
+        assert _state(base)["journal"]["review"]["next_anchor"] is None
+        cleared = {**note, "reasons": {"2": ""}, "deltas": {"3": leg("", "")}}
+        assert _post(base, url, cleared)[0] == 200
+        roll = _state(base)["journal"]["events"]["100"][1]
+        assert roll["reason"] is None
+        assert [(row["fill"], row["delta"], row["observed_at"]) for row in roll["legs"]] == [
+            ("2", 0.42, "2026-09-10T13:58:01+00:00"), ("3", None, None)]
+
+
+def test_hand_roll_reason_and_observations_survive_an_unlink(tmp_path):
+    db = _journal(tmp_path, [
+        ("a", "U1", "100", "2026-09-01 10:00:00", -1, "O", None, "21"),
+        ("b", "U1", "101", "2026-09-03 11:00:00", 1, "C", 2.0, "21"),
+        ("c", "U1", "102", "2026-09-04 10:00:00", -1, "O", None, "22")])
+    with web.serve_ephemeral(db_path=db, archive_dir=tmp_path / "raw") as base:
+        pair = _pair(_state(base), "100", "102")
+        assert _post(base, "/api/links", {"pair": pair})[0] == 200
+        events = _state(base)["journal"]["events"]["100"]
+        assert [row["fill"] for row in events if row["reasons"]] == ["c"]
+        assert _post(base, "/api/journal/event", {
+            "anchor": "100", "event": "c", "reasons": {"c": "Maintain exposure"},
+            "deltas": {"c": {"delta": "0.17", "observed_at": "2026-09-04T14:00:00Z"}}})[0] == 200
+        assert _post(base, "/api/links", {"pair": pair, "unlink": True})[0] == 200
+        events = _state(base)["journal"]["events"]
+        assert all(e["reason"] is None for e in events["100"])
+        assert [(e["reason"], e["legs"][0]["delta"]) for e in events["102"]] == [
+            ("Maintain exposure", 0.17)]
+
+
+def test_automatic_journal_prompt_starts_with_the_next_new_sync_and_survives_restart(
+    tmp_path, monkeypatch
+):
+    from test_confirms import ACTIVITY_XML
+
+    from optjournal import flex, sync
+
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    db = tmp_path / "journal.db"
+
+    def collect(xml, name):
+        path = tmp_path / name
+        path.write_text(xml, encoding="utf-8")
+        monkeypatch.setattr(sync, "fetch", lambda *_a, **_kw: flex.FetchResult(
+            raw_path=path, raw_bytes=path.stat().st_size))
+        return sync.sync_journal(db_path=db, archive_dir=raw, query_id="1", from_date=None,
+                                 to_date=None, force=False, interactive=False, token=None)
+
+    def queue(state):
+        return [f for group in state["journal"]["events"].values()
+                for event in group for f in event.get("prompt_fills", [])]
+
+    with web.serve_ephemeral(db_path=db, archive_dir=raw) as base:
+        assert _state(base)["settings"]["journal_prompts"] is False
+        assert _post(base, "/api/settings", {"journal_prompts": True})[0] == 200
+        assert collect(ACTIVITY_XML, "initial.xml")["new_trades"] == 1
+        assert queue(_state(base)) == []
+        fresh = ACTIVITY_XML.replace("1000000840", "1000000841").replace("6711999999", "6711999998")
+        fresh = fresh.replace(".01.01", ".02.01").replace("1100000394", "1100000395")
+        assert collect(fresh, "next.xml")["new_trades"] == 1
+        assert collect(fresh, "next.xml")["new_trades"] == 0
+    with web.serve_ephemeral(db_path=db, archive_dir=raw) as base:
+        state = _state(base)
+        assert state["settings"]["journal_prompts"] is True
+        assert queue(state) == ["1000000841"]
+        assert _post(base, "/api/journal/prompts/dismiss", {"fills": queue(state)})[0] == 200
+        assert queue(_state(base)) == []
+        another = fresh.replace("1000000841", "1000000842").replace("6711999998", "6711999997")
+        assert collect(another.replace(".02.01", ".03.01"), "last.xml")["new_trades"] == 1
+        assert queue(_state(base)) == ["1000000842"]
+        for enabled in (False, True):
+            assert _post(base, "/api/settings", {"journal_prompts": enabled})[0] == 200
+            assert queue(_state(base)) == []

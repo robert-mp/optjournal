@@ -1468,6 +1468,8 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
 .replay .emband{fill:var(--emoveband);opacity:.17}
 .replay .emedge{fill:none;stroke:var(--emove);opacity:.5;stroke-dasharray:4 4}
 .replay .cross{stroke:var(--dim);opacity:.5}
+.replay .rtip{fill:var(--fg);stroke:var(--bg2);stroke-width:1.4}
+.replay .rhidden{display:none}
 /* WRAPS, like `.setrow`: three buttons, the scrubber, the speed, two checkboxes
    and a readout of about 270px need some 730px, more than the card has at any
    window up to 920px. Where one row fits, nothing moves; where it does not, the
@@ -1502,6 +1504,12 @@ div.wtitle .pill{font-size:var(--t0);font-weight:var(--w-label);letter-spacing:v
   display:flex;align-items:center;gap:var(--s1)}
 .rkey{font-size:var(--t0);color:var(--dim);margin-top:var(--s3);display:flex;
   flex-wrap:wrap;gap:var(--s0);align-items:baseline}
+.rkey button{display:inline-flex;align-items:center;border:1px solid var(--line2);
+  border-radius:var(--r2);padding:var(--s1) var(--s2);background:var(--panel2);
+  color:inherit;font:inherit;cursor:pointer}
+.rkey button:hover,.rkey button:focus-visible{border-color:var(--dim);color:var(--fg)}
+.rkey button[aria-pressed="false"]{color:var(--dim2);text-decoration:line-through;background:transparent}
+.rrange{font-size:var(--t1);color:var(--fg);text-align:right}
 /* A legend's key is drawn by its series' own rules; this places it beside its
    label. */
 .lkey{width:18px;height:8px;margin-right:var(--s1);align-self:center;overflow:visible}
@@ -1688,7 +1696,8 @@ input.tin.hynum[aria-invalid="true"]{border-color:var(--bad)}
   .tlist tr>:is(th,td):nth-child(n+3):nth-child(-n+5){display:none}
   .tlist :is(th,td){padding-inline:var(--s2)}
   .tlist td:last-child{white-space:normal}}
-.tbar{display:flex;justify-content:flex-end;padding-top:var(--s5)}
+.tbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;
+  gap:var(--s3);padding-top:var(--s5)}
 .grp{margin-top:var(--s5);border:1px solid var(--line);border-radius:var(--r2);overflow:hidden}
 /* A row that heads or totals a group of a table's rows, edged as the group box is. */
 tr.trgrp{border:1px solid var(--line)}

@@ -24,6 +24,7 @@ from optjournal import settings as prefs
 from optjournal.archive import StatementRow, statements_data
 from optjournal.campaigns import open_by_underlying
 from optjournal.cards import Logbook
+from optjournal.collateral import Collateral
 from optjournal.collection import (
     DEMO_SAYS,
     CollectionData,
@@ -272,6 +273,11 @@ def build_state(
         home_cards = view_cards if view is home and scope is EVERYTHING else position_groups(
             home.campaigns, view_orders if view is home else orders(conn, asset_category),
             marks=position_marks(conn, asset_category))
+        collateral = Collateral(conn, home_cards)
+        same_cards = view_cards is home_cards
+        home_cards = collateral.apply(home_cards)
+        if view is home:
+            view_cards = home_cards if same_cards else collateral.apply(view_cards)
         # Each row of the book is grouped under the card its position's newest
         # episode is on, and Holdings names those and the open cards.
         book, newest = option_book(conn), report.newest()
@@ -372,7 +378,8 @@ def build_state(
                                           carrying=list(open_by_underlying(home.campaigns))),
             # What the reader wrote, by decision anchor. The whole map in one
             # payload because the Trades tab asks "was this written up" per card.
-            "journal": journal_data(conn, shown, cards=view_cards, today=today),
+            "journal": journal_data(conn, shown, cards=view_cards, today=today,
+                                    prompts=preferences.journal_prompts),
             # Annual is all-time by construction and ignores both filters. The
             # month selector because a year-by-year table filtered to one month
             # would have a single row -- and the trade-type scope because this tab

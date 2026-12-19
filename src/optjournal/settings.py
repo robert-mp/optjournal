@@ -62,7 +62,7 @@ log = logging.getLogger(__name__)
 #: `update(dev=True)`), but `web._settings` reads these keys from a save's body
 #: and nothing else, so the unauthenticated HTTP surface cannot turn dev mode on:
 #: it is set out-of-band (`Settings.dev`).
-PAGE_KEYS = ("query_id", "confirm_query_id", "tiles")
+PAGE_KEYS = ("query_id", "confirm_query_id", "tiles", "journal_prompts")
 
 #: The variable each query id is read from, the precedence's environment step.
 _ENVS = {"query_id": QUERY_ID_ENV, "confirm_query_id": CONFIRM_QUERY_ID_ENV}
@@ -154,6 +154,7 @@ class StateSettings(TypedDict):
     confirm_query_id_note: str | None
     query_id_length: int
     tiles: list[str] | None
+    journal_prompts: bool
     tile_keys: list[str]
     tile_step: int
     tile_default: list[str]
@@ -187,6 +188,10 @@ class Settings:
     #: When a Flex token was last stored for this journal (`token_stored`), as an
     #: epoch: the reader's answer to a run refused over one before it.
     token_saved: int | None
+
+    @property
+    def journal_prompts(self) -> bool:
+        return self.stored.get("journal_prompts") is True
 
     @property
     def collection_configured(self) -> bool:
@@ -231,6 +236,7 @@ class Settings:
                                                     self.confirm_query_id),
                 "query_id_length": QUERY_ID_LENGTH,
                 "tiles": self.tiles, "tile_keys": list(DASHBOARD_TILES),
+                "journal_prompts": self.journal_prompts,
                 "tile_step": TILE_STEP, "tile_default": list(TILE_DEFAULT),
                 "token_page": ibkr.TOKEN_PAGE, "query_page": ibkr.QUERY_PAGE}
 
@@ -330,6 +336,10 @@ def _stored(key: str, value: Any) -> Any:
                           f"{text!r} is not a Flex query id: Client Portal shows it as "
                           f"digits.")
         return text or None
+    if key == "journal_prompts":
+        if value is not None and not isinstance(value, bool):
+            raise Refused("settings", "The new-trade journal prompt must be true or false.")
+        return value or None
     if key == "tiles":
         if value in (None, []):
             return None

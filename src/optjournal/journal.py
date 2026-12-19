@@ -7,12 +7,9 @@ here caches a derived figure. A PLAN is different: it existed for a few seconds
 in someone's head before an order went out, and no Flex query has ever carried
 it. These rows are the only ones a lost file actually loses.
 
-So this module is deliberately dull. Text, three small enumerations, and a key.
-No greeks, no probability, no percent-of-net-liquidation -- the reference
-implementation asks a reader to TYPE all of those at entry, and a typed number
-that the app could compute is a number that will disagree with the app. What is
-computable stays computed or fetched (`tasty` for IV rank, `campaigns` for the grouping,
-`stats` for the outcome); what is not computable is what lives here.
+An optional broker delta records what the trader saw on a specific option leg
+and when. A replay computes its own model delta independently. A reason for a
+roll belongs to that event and follows a fill from the event through regrouping.
 
 KEYED ON A FILL. The unit a reader journals is the DECISION (a strangle is one
 entry, and a roll continues it rather than starting a second), and that is
@@ -41,7 +38,7 @@ records that the second trade continued the first.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TypedDict, cast
 
@@ -281,6 +278,78 @@ def entries(conn: sqlite3.Connection) -> dict[JournalKey, Entry]:
     return out
 
 
+class BrokerDelta(NamedTuple):
+    """The broker's long-contract delta and the UTC instant at which it was seen."""
+
+    delta: float
+    observed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class EventNotes:
+    reasons: dict[tuple[str, str], str]
+    deltas: dict[tuple[str, str], BrokerDelta]
+
+
+def event_notes(conn: sqlite3.Connection) -> EventNotes:
+    """User observations indexed by account and execution, independent of card grouping."""
+    return EventNotes(
+        {(a, t): reason for a, t, reason in conn.execute(
+            "SELECT account_id, trade_id, reason FROM journal_roll_reasons")},
+        {(a, t): BrokerDelta(delta, at) for a, t, delta, at in conn.execute(
+            "SELECT account_id, trade_id, delta, observed_at FROM journal_leg_deltas")},
+    )
+
+
+def queue_prompts(conn: sqlite3.Connection, fill_ids: Iterable[str]) -> None:
+    """Queue opening option executions newly inserted by a live collection."""
+    conn.executemany(
+        "INSERT OR IGNORE INTO journal_prompt_fills (broker, trade_id)"
+        " SELECT broker, trade_id FROM trades WHERE trade_id=? AND asset_category='OPT'"
+        " AND instr(';' || open_close || ';', ';O;') > 0", ((fill,) for fill in fill_ids))
+
+
+def dismiss_prompts(conn: sqlite3.Connection, fill_ids: Iterable[str]) -> None:
+    conn.executemany("DELETE FROM journal_prompt_fills WHERE trade_id=?",
+                     ((fill,) for fill in fill_ids))
+
+
+def record_reason(conn: sqlite3.Connection, account: str, fill: str, reason: str) -> None:
+    if reason := reason.strip():
+        upsert(conn, "journal_roll_reasons",
+               {"account_id": account, "trade_id": fill, "reason": reason},
+               key=("broker", "account_id", "trade_id"), update=("reason",))
+    else:
+        conn.execute("DELETE FROM journal_roll_reasons WHERE account_id=? AND trade_id=?",
+                     (account, fill))
+
+
+def record_delta(conn: sqlite3.Connection, account: str, fill: str, right: str,
+                 value: str, observed_at: str) -> None:
+    """Set or clear the number and its observation time together."""
+    if not value.strip() and not observed_at.strip():
+        conn.execute("DELETE FROM journal_leg_deltas WHERE account_id=? AND trade_id=?",
+                     (account, fill))
+        return
+    low, high = (0, 1) if right == "C" else (-1, 0)
+    try:
+        delta = float(value)
+    except ValueError:
+        delta = float("nan")
+    if not low <= delta <= high:
+        raise Refused("journal", f"Enter the broker's per-contract delta between {low} and {high}.")
+    instant = clock.parse_stored(observed_at.strip())
+    if instant is None or instant.tzinfo is None:
+        raise Refused("journal", "Enter the date, time and time zone of the broker observation.")
+    try:
+        stamp = clock.stamp(instant)
+    except OverflowError as exc:
+        raise Refused("journal", "The observation time is outside the supported range.") from exc
+    upsert(conn, "journal_leg_deltas",
+           {"account_id": account, "trade_id": fill, "delta": delta, "observed_at": stamp},
+           key=("broker", "account_id", "trade_id"), update=("delta", "observed_at"))
+
+
 def save(
     conn: sqlite3.Connection,
     key: JournalKey | None,
@@ -330,6 +399,13 @@ def save(
     conn.execute("DELETE FROM journal_entries WHERE account_id = ?"
                  f" AND anchor_order_id = ? AND {empty}", key)
     return entry_for(conn, key)
+
+
+def splits(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """The close and open fill parts the trader marked as independent."""
+    return [(row[0], row[1]) for row in conn.execute(
+        "SELECT closed_fill, opened_fill FROM campaign_splits WHERE broker = 'ibkr'"
+        " ORDER BY closed_fill, opened_fill")]
 
 
 def links(conn: sqlite3.Connection) -> list[tuple[str, str]]:

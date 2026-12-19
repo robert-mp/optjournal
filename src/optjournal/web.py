@@ -56,6 +56,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 from optjournal import cards, clock, config, install, journal, tasty, updates, watchlist
 from optjournal import settings as prefs
 from optjournal.barplan import fetch_requests, fetch_watch_bars
+from optjournal.collateral import save as save_collateral
 from optjournal.collection import reader_fix, set_up_then
 from optjournal.config import (
     QUERY_ID_ENV,
@@ -96,8 +97,10 @@ from optjournal.odte import OdteContext, odte_context_data
 from optjournal.outcome import Cause, RunStatus, Tone, sentence, tone_of
 from optjournal.runner import JobBusy, declined, first_collection_wanted, run_job
 from optjournal.scheduler import STOP_WAIT_S, Scheduler
-from optjournal.scope import ALL_TIME
+from optjournal.scope import ALL_TIME, trade_type
 from optjournal.state import Pulse, ServeConfig, State, build_state, pulse_state
+from optjournal.stored import orders
+from optjournal.strategies import journal_events, position_groups
 from optjournal.synthetic import DEMO_REFUSAL, is_demo
 from optjournal.watchlist import QuoteReply
 
@@ -680,18 +683,21 @@ class SettingsWrite(TypedDict):
     message: NotRequired[str]
 
 
-def _settings(body: dict[str, Any]) -> dict[str, str | list[str] | None]:
+def _settings(body: dict[str, Any]) -> dict[str, str | list[str] | bool | None]:
     """`POST /api/settings`'s body: the settings the page may write that it names,
     the tiles a list of names and the query ids strings, each held to its rule by
     `settings.update`."""
-    changes = {key: _names(body, key) if key == "tiles" else _text(body, key)
-               for key in prefs.PAGE_KEYS if key in body}
+    changes: dict[str, str | list[str] | bool | None] = {}
+    for key in prefs.PAGE_KEYS:
+        if key in body:
+            changes[key] = (_names(body, key) if key == "tiles" else
+                            _flag(body, key) if key == "journal_prompts" else _text(body, key))
     if not changes:
         raise BadBody("empty", "no known setting in the request")
     return changes
 
 
-def _settings_write(req: Request[dict[str, str | list[str] | None]]
+def _settings_write(req: Request[dict[str, str | list[str] | bool | None]]
                     ) -> tuple[int, SettingsWrite]:
     """Save preferences from the settings page, through `settings.update`,
     which refuses a value it would not store and says why.
@@ -702,7 +708,15 @@ def _settings_write(req: Request[dict[str, str | list[str] | None]]
     """
     changes = req.body
     req.cfg.settings().refuse_outranked(changes)
-    prefs.update(req.cfg.home, **changes)
+    if "journal_prompts" in changes:
+        # Serialize toggles with sync/confirm writes. Turning the prompt off
+        # clears this queue so the next opt-in starts with future trades.
+        with write(req.cfg.home.journal) as conn:
+            prefs.update(req.cfg.home, **changes)
+            if not changes["journal_prompts"]:
+                conn.execute("DELETE FROM journal_prompt_fills")
+    else:
+        prefs.update(req.cfg.home, **changes)
     # A statement id saved is setup finished, so collection starts now; see
     # `_token_write` for why a save may ask for it.
     collecting = "query_id" in changes and _collect_now(req.cfg)
@@ -788,6 +802,68 @@ class JournalWrite(TypedDict):
 
 
 @dataclass(frozen=True, slots=True)
+class EventWrite:
+    anchor: str
+    trade_type: str
+    event: str
+    reasons: dict[str, str]
+    deltas: dict[str, tuple[str, str]]
+
+
+def _event_ask(body: dict[str, Any]) -> EventWrite:
+    if set(body) - {"anchor", "trade_type", "event", "reasons", "deltas"}:
+        raise BadBody("malformed", "Unknown event journal field.")
+    reasons, deltas = body.get("reasons", {}), body.get("deltas", {})
+    if not isinstance(reasons, dict) or not isinstance(deltas, dict):
+        raise BadBody("malformed", "Event notes must name their fills.")
+    pairs = {}
+    for fill, pair in deltas.items():
+        if not isinstance(pair, dict) or set(pair) != {"delta", "observed_at"}:
+            raise BadBody("malformed", "A broker reading needs both delta and observed_at.")
+        pairs[fill] = (_text(pair, "delta"), _text(pair, "observed_at"))
+    return EventWrite(_text(body, "anchor"), _text(body, "trade_type"), _text(body, "event"),
+                      {fill: _text(reasons, fill) for fill in reasons}, pairs)
+
+
+def _event_write(req: Request[EventWrite]) -> tuple[int, dict[str, bool]]:
+    """Resolve the event again in its original trade-type scope under the write lock."""
+    ask = req.body
+    scope = trade_type(ask.trade_type)
+    with write(req.cfg.home.journal) as conn:
+        book = cards.Books(conn)[scope.category]
+        campaign = cards.the_card(conn, book.campaigns, ask.anchor)
+        drawn = position_groups([campaign], orders(conn, scope.category), marks={},
+                                in_scope=scope.keeps)
+        events = journal_events(drawn[0], journal.event_notes(conn)) if drawn else []
+        event = next((e for e in events if e["fill"] == ask.event), None)
+        if event is None or ask.reasons.keys() - {r["fill"] for r in event["reasons"]}:
+            raise Refused("stale", "This roll or event changed. Reload its card before saving.")
+        legs = {leg["fill"]: leg for leg in event["legs"]}
+        if ask.deltas.keys() - legs.keys():
+            raise Refused("stale", "This leg changed. Reload its card before saving.")
+        assert campaign.key is not None  # Snapshot-only campaigns cannot have a journal event.
+        account = campaign.key.account_id
+        for fill, reason in ask.reasons.items():
+            journal.record_reason(conn, account, fill, reason)
+        for fill, (value, observed_at) in ask.deltas.items():
+            journal.record_delta(conn, account, fill, legs[fill]["put_call"], value, observed_at)
+    return 200, {"ok": True}
+
+
+def _prompt_fills(body: dict[str, Any]) -> list[str]:
+    fills = _names(body, "fills")
+    if set(body) != {"fills"} or not fills:
+        raise BadBody("journal", "Choose a queued trade.")
+    return fills
+
+
+def _dismiss_prompt(req: Request[list[str]]) -> tuple[int, dict[str, bool]]:
+    with write(req.cfg.home.journal) as conn:
+        journal.dismiss_prompts(conn, req.body)
+    return 200, {"ok": True}
+
+
+@dataclass(frozen=True, slots=True)
 class JournalAsk:
     """`POST /api/journal`'s body: the anchor of the decision written up, the row
     the page says its card shows, and the fields as sent."""
@@ -861,6 +937,31 @@ def _journal_write(req: Request[JournalAsk]) -> tuple[int, JournalWrite | Refusa
     }
 
 
+@dataclass(frozen=True, slots=True)
+class CollateralAsk:
+    anchor: str
+    filed: str
+    kind: str
+    enabled: bool
+
+
+def _collateral_ask(body: dict[str, Any]) -> CollateralAsk:
+    if not isinstance(body.get("enabled"), bool):
+        raise BadBody("malformed", "Choose whether to record or remove the collateral.")
+    return CollateralAsk(_text(body, "anchor"), _text(body, "filed"), _text(body, "kind"),
+                         body["enabled"])
+
+
+def _collateral_write(req: Request[CollateralAsk]) -> tuple[int, LinkWrite | Refusal]:
+    ask = req.body
+    try:
+        with write(req.cfg.home.journal) as conn:
+            save_collateral(conn, ask.anchor, ask.filed, ask.kind, ask.enabled)
+    except Refused as exc:
+        return refuse(exc.kind, str(exc))
+    return 200, {"ok": True}
+
+
 class OdteRefresh(TypedDict):
     """`POST /api/odte/refresh`: the calculator's reading after the fetch, and
     what the fetch met (`error`), which leaves the reading answered."""
@@ -908,6 +1009,7 @@ class LinkAsk:
 
     pair: tuple[str, str]
     unlink: bool
+    split: bool
 
 
 def _link_ask(body: dict[str, Any]) -> LinkAsk:
@@ -916,7 +1018,7 @@ def _link_ask(body: dict[str, Any]) -> LinkAsk:
             if isinstance(pair, list) and len(pair) == 2 else ("", ""))
     if not a or not b:
         raise BadBody("link", "a link needs two positions to join.")
-    return LinkAsk((a, b), _flag(body, "unlink"))
+    return LinkAsk((a, b), _flag(body, "unlink"), _flag(body, "split"))
 
 
 def _link_write(req: Request[LinkAsk]) -> tuple[int, LinkWrite | Unlinked | Refusal]:
@@ -930,6 +1032,12 @@ def _link_write(req: Request[LinkAsk]) -> tuple[int, LinkWrite | Unlinked | Refu
     """
     a, b = req.body.pair
     with write(req.cfg.home.journal) as conn:
+        if req.body.split:
+            try:
+                cards.correct_roll(conn, (a, b), restore=req.body.unlink)
+            except Refused as exc:
+                return refuse(exc.kind, str(exc))
+            return 200, {"ok": True}
         if req.body.unlink:
             return 200, {"ok": True, "removed": journal.unlink(conn, a, b)}
         try:
@@ -1206,8 +1314,12 @@ GET_ROUTES: dict[str, Route[Any]] = {
     PROBE_PATH: Route(_ping, _nothing),
 }
 POST_ROUTES: dict[str, Route[Any]] = {
+    "/api/collateral": Route(_collateral_write, _collateral_ask),
     "/api/watchlist": Route(_watchlist_write, _watch_ask),
     "/api/journal": Route(_journal_write, _journal_ask, limit=JOURNAL_BODY_LIMIT),
+    "/api/journal/event": Route(_event_write, _event_ask, limit=JOURNAL_BODY_LIMIT),
+    "/api/journal/prompts/dismiss": Route(_dismiss_prompt, _prompt_fills,
+                                          limit=JOURNAL_BODY_LIMIT),
     "/api/jobs/run": Route(_job_run, _job),
     "/api/links": Route(_link_write, _link_ask),
     "/api/odte/refresh": Route(_odte_refresh, _nothing),

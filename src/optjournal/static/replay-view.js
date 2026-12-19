@@ -4,13 +4,13 @@
    place. */
 import {domain, legendKey, niceTicks, scales, tickDigits} from './chart.js';
 import {
-  MIN_POINTS, bandEdges, barsPerMs, deltaDomain, deltaOf, deltaSegments, frameAt, horizons,
-  nextStop, reachedEvents, plotGeometry, ruleExit, ruleLevels, sessionBreaks, sessionClock,
-  strikeSpan, whatIfAt, whatIfPoints,
+  MIN_POINTS, bandSegments, barsPerMs, deltaDomain, deltaSegments, frameAt, lastReachedEvent, markAt,
+  nextStop, plotGeometry, priceTrace, sessionBreaks, strikeSpan, xAtPosition,
+  deltaOf, horizons, ruleExit, ruleLevels, sessionClock, whatIfAt, whatIfPoints,
 } from './replay.js';
 import {actLabel, clock, esc, etDay, infoTip, money, num, openedDay, plural, rightClass, sideHue,
   signedMoney, stamp, strike} from './format.js';
-import {amountOf, jobDoes, moneyOf, signedMo} from './state.js';
+import {S, amountOf, jobDoes, moneyOf, signedMo} from './state.js';
 
 /* The panel the last draw mounted, or null: one replay is open at a time (`R`).
    It owns its playback loop, where the loop stands and the elements it moves,
@@ -159,24 +159,24 @@ function hyPane(rp,wv,geo,box){
   const revealed=`<line class="zero" x1="${L}" y1="${yQ(0).toFixed(1)}" x2="${right}" y2="${
       yQ(0).toFixed(1)}"/>
     <line class="hyreal" x1="${xAnchor.toFixed(1)}" y1="${realY}" x2="${right}" y2="${realY}"/>
-    ${held.length>1?`<polyline class="hypnl" points="${held.map(xy).join(' ')}"/>`:''}
-    <polyline class="hyghost" id="hyfull" points="${full.map(xy).join(' ')}"/>
+    ${held.length>1?`<g data-rlayer="pnl"><polyline class="hypnl" points="${held.map(xy).join(' ')}"/></g>`:''}
+    <g data-rlayer="hyp"><polyline class="hyghost" id="hyfull" points="${full.map(xy).join(' ')}"/>
     <polyline class="hyghost dim" id="hydim" points="${dim.map(xy).join(' ')}"/>
     ${after.filter(row=>row[0]>wf.exit_ts&&row[2]==='close').map(row=>
       `<circle class="hyring" cx="${xOf(row[0]).toFixed(1)}" cy="${yQ(row[1]).toFixed(1)}" r="2.8"/>`).join('')}
-    <circle class="fill" cx="${xAnchor.toFixed(1)}" cy="${realY}" r="3.4"/>
     ${settled?hySettle(settled,xOf(settled[0]),yQ(settled[1]),ccy,right,top+h/2):''}
-    ${rule&&rule.hit?hyDiamond(rule.hit,xOf(rule.hit.ts),yQ(rule.hit.pnl),ccy,right,top):''}
-    <circle class="hycur" id="hycur" cx="-10" cy="-10" r="3.6"/>`;
+    <circle class="hycur" id="hycur" cx="-10" cy="-10" r="3.6"/></g>
+    <g data-rlayer="fills"><circle class="fill" cx="${xAnchor.toFixed(1)}" cy="${realY}" r="3.4"/></g>
+    ${rule&&rule.hit?hyDiamond(rule.hit,xOf(rule.hit.ts),yQ(rule.hit.pnl),ccy,right,top):''}`;
   let over='';
   if(rule&&rule.levels){
     const x0=xOf(wf.entry_ts).toFixed(1);
     /* Labelled from the entry the rule applies from, which leaves the right edge
        to the settlement. */
-    over+=[['t','target',rule.levels.target,-4],['s','stop',rule.levels.stop,12]].map(([k,name,v,dy])=>
+    over+='<g data-rlayer="thresholds">'+[['t','target',rule.levels.target,-4],['s','stop',rule.levels.stop,12]].map(([k,name,v,dy])=>
       `<line class="hythr ${k}" x1="${x0}" y1="${yQ(v).toFixed(1)}" x2="${right}" y2="${yQ(v).toFixed(1)}"/>
       <text class="hytlab ${k}" x="${(Number(x0)+4).toFixed(1)}" y="${(yQ(v)+dy).toFixed(1)}">${name} ${
-        signedMoney(v,ccy,0).text}</text>`).join('');
+        signedMoney(v,ccy,0).text}</text>`).join('')+'</g>';
   }
   if(rule&&rule.time!=null&&rule.time<=end&&rule.time>wf.entry_ts){
     const tx=geo.at(rule.time).x.toFixed(1);
@@ -194,8 +194,9 @@ function hyPane(rp,wv,geo,box){
         aria-valuenow="${rows.indexOf(row)}" aria-valuetext="${esc(hyWhen(wv.drag,rp.intraday))}"
         x="${(x-6).toFixed(1)}" y="${top-22}" width="12" height="18" rx="4"/></g>`;
   }
-  const keys=[`${legendKey('hypnl')} est. P&amp;L`,`${legendKey('hyghost')} if held · hypothetical`,
-    rule&&rule.levels?`${legendKey('hythr t')}${legendKey('hythr s')} target · stop`:''];
+  const keys=[held.length>1?layerButton('pnl',`${legendKey('hypnl')} est. P&amp;L`):'',
+    layerButton('hyp',`${legendKey('hyghost')} if held · hypothetical`),
+    rule&&rule.levels?layerButton('thresholds',`${legendKey('hythr t')}${legendKey('hythr s')} target · stop`):''];
   return {under,revealed,over,keys,frame:{wf,rows,end,xOf,yQ,priceAt:ts=>geo.at(ts).y,
     closed:rp.closed_ts??wf.exit_ts,currency:ccy,intraday:rp.intraday,key:rp.key,
     tool:HY.tool,pick:wv.pick,drag:wv.drag,rule}};
@@ -239,9 +240,9 @@ function hyCells(hy,ts){
     row=hy.rule.hit&&whatIfAt(wf,hy.rule.hit.ts);
     label=hy.rule.hit?`Rule exit · ${RULE_WHY[hy.rule.hit.why]}`:'Rule';
   }else{
-    const at=ts!=null&&ts>wf.exit_ts?whatIfAt(wf,ts):null;
-    row=at||whatIfAt(wf,hy.end);
-    label=at?'If still held':!hy.pick?'If held on':hy.pick.key==='close'?'If held to the close'
+    const afterExit=ts!=null&&ts>wf.exit_ts;
+    row=whatIfAt(wf,afterExit?ts:hy.end);
+    label=afterExit?'If still held':!hy.pick?'If held on':hy.pick.key==='close'?'If held to the close'
       :`If held to ${hy.pick.label}`;
   }
   const real=signedMoney(wf.realised,ccy,2);
@@ -348,6 +349,10 @@ function hyOptions(rp,wv){
       trade's commission and none of its own.${rule.ok?'':' <b>Type a number in each field.</b>'}</div>`;
 }
 
+function layerButton(layer,label){
+  return `<button type="button" data-rtoggle="${layer}" aria-pressed="true">${label}</button>`;
+}
+
 function replayChart(rp){
   let pts=rp.points;
   const of=esc(rp.underlying||'this underlying');
@@ -366,8 +371,11 @@ function replayChart(rp){
   if(wv) pts=wv.pts;
   const W=920,H=wv?HY_H:280,L=52,R=46,T=22,B=30, iw=W-L-R, ih=280-T-B;
   const bottom=wv?HY_TOP+HY_PANE:T+ih;
-  const mks=rp.marks;
-  const geo=plotGeometry(pts,sks,rp.band,{left:L,top:T,width:iw,height:ih});
+  /* A short hold horizon can end inside the actual chart's trailing context.
+     Later marks and bands would otherwise be clamped onto its last bar. */
+  const mks=wv?rp.marks.filter(row=>row[0]<=wv.end):rp.marks;
+  const bands=wv?rp.band.filter(row=>row[0]<=wv.end):rp.band;
+  const geo=plotGeometry(pts,sks,bands,{left:L,top:T,width:iw,height:ih});
   const dp=geo.span>40?0:2;
   const yt=niceTicks(geo.lo,geo.hi), yd=tickDigits(yt);
   const yticks=yt.map(v=>
@@ -382,11 +390,12 @@ function replayChart(rp){
   ).join('');
   /* Only for hourly: on a daily series every bar IS a session, so a rule per
      bar would be a picket fence rather than information. */
-  const breaks=!rp.intraday?'':sessionBreaks(pts,etDay).map(i=>{
+  const sessionStarts=rp.intraday?sessionBreaks(pts,etDay):[];
+  const breaks=sessionStarts.map(i=>{
     const x=((geo.xs[i-1]+geo.xs[i])/2).toFixed(1);
     return `<line class="sess" x1="${x}" y1="${T}" x2="${x}" y2="${bottom}"/>`;
   }).join('');
-  const line=pts.map((p,i)=>`${geo.xs[i].toFixed(1)},${geo.yOf(p[1]).toFixed(1)}`).join(' ');
+  const trace=priceTrace(pts,geo,sessionStarts);
   /* SEGMENTS, not full-width rules: a strike drawn edge to edge claims to have
      existed for the whole chart, including the context before entry and every
      bar after a roll moved it elsewhere. Coloured by right and dashed by side,
@@ -396,7 +405,7 @@ function replayChart(rp){
   const strikes=sks.map(sk=>{
     const y=geo.yOf(sk.strike), sp=strikeSpan(sk,geo,{left:L,width:iw});
     const kind=rightClass(sk.put_call);
-    return `<line class="sk ${kind}${sk.side==='long'?' long':''}" x1="${
+    return `<g data-rlayer="${kind}"><line class="sk ${kind}${sk.side==='long'?' long':''}" x1="${
       sp.x1.toFixed(1)}" y1="${y.toFixed(1)}" x2="${sp.x2.toFixed(1)}" y2="${
       y.toFixed(1)}"/><text class="sklab mono ${kind}" x="${(sp.x1+4).toFixed(1)}" y="${
       (y-5).toFixed(1)}">${strike(sk.strike)}${esc(sk.put_call)}</text>${
@@ -404,7 +413,7 @@ function replayChart(rp){
          live only in the hypothetical. */
       wv&&sk.to!=null&&sk.to===rp.closed_ts?`<line class="sk ${kind}${
         sk.side==='long'?' long':''} after" x1="${sp.x2.toFixed(1)}" y1="${
-        y.toFixed(1)}" x2="${L+iw}" y2="${y.toFixed(1)}"/>`:''}`;
+        y.toFixed(1)}" x2="${L+iw}" y2="${y.toFixed(1)}"/>`:''}</g>`;
   }).join('');
   /* Effective delta on its OWN axis, because it is not a price: the sum of signed
      quantity times delta, so a delta-neutral strangle sits on the centre line and
@@ -434,13 +443,12 @@ function replayChart(rp){
      time-to-expiry are per bar so the envelope moves and tapers hourly; the vol
      input steps daily, because the source serves no intraday option history at
      all. */
-  const edges=bandEdges(rp.band,geo);
   const fmt=xy=>xy.map(q=>`${q[0].toFixed(1)},${q[1].toFixed(1)}`).join(' ');
-  const band=!edges.upper.length?'':
-    `<polygon class="emband" points="${fmt(edges.upper.concat(
-      edges.lower.slice().reverse()))}"/>`
-    +`<polyline class="emedge" points="${fmt(edges.upper)}"/>`
-    +`<polyline class="emedge" points="${fmt(edges.lower)}"/>`;
+  const band=bandSegments(bands,geo).map(({upper,lower})=>upper.length===1
+    ?`<line class="emedge" x1="${upper[0][0]}" y1="${upper[0][1]}" x2="${lower[0][0]}" y2="${lower[0][1]}"/>`
+    :`<polygon class="emband" points="${fmt(upper.concat(lower.slice().reverse()))}"/>`
+      +`<polyline class="emedge" points="${fmt(upper)}"/><polyline class="emedge" points="${fmt(lower)}"/>`
+  ).join('');
   /* Entry and exit as labelled rules rather than a shaded span: the band is
      already a filled region, and a second translucent fill over it goes muddy
      without telling the reader anything the two rules do not. */
@@ -449,11 +457,11 @@ function replayChart(rp){
     faint?' faint':''}" x="${(m.x+4).toFixed(1)}" y="${T+11}">${label}</text>`;
   const dragging=!!wv&&HY.tool==='drag';
   const pane=wv?hyPane(rp,wv,geo,{left:L,width:iw,top:HY_TOP,height:HY_PANE,price:T}):null;
-  const dots=rp.fills.map(ts=>geo.at(ts)).map(m=>
-    `<circle class="fill" cx="${m.x.toFixed(1)}" cy="${m.y.toFixed(1)}" r="3.2"/>`).join('');
-  const frame={points:pts,marks:mks,xs:geo.xs,intraday:rp.intraday,dp:dp,
+  const dots=rp.fills.map(ts=>geo.positionAt(ts)).map(p=>
+    `<circle class="fill" cx="${xAtPosition(geo.xs,p).toFixed(1)}" cy="${trace.yAt(p).toFixed(1)}" r="3.2"/>`).join('');
+  const frame={points:pts,marks:mks,band:bands,trace,xs:geo.xs,intraday:rp.intraday,dp,
     currency:rp.currency,costUnknown:rp.cost_unknown,
-    events:rp.events,hy:pane&&pane.frame};
+    events:replayAnnotations(rp),hy:pane?.frame};
   drawn=frame;
   const opening=frameAt(frame,pts.length-1);
   /* The legend states the encoding rather than making the reader infer it: a
@@ -463,16 +471,17 @@ function replayChart(rp){
      series is a promise the picture does not keep. */
   const key=[
     sks.some(sk=>rightClass(sk.put_call)==='put')
-      ?`${legendKey('sk put')} put strike`:'',
+      ?layerButton('put',`${legendKey('sk put')} put strike`):'',
     sks.some(sk=>rightClass(sk.put_call)==='call')
-      ?`${legendKey('sk call')} call strike`:'',
+      ?layerButton('call',`${legendKey('sk call')} call strike`):'',
     sks.some(sk=>sk.side==='long')?'<span class="dim2">dashed = bought</span>':'',
-    `${legendKey('pxline')} ${sks.length?'underlying':'price'}`,
-    dd?`${legendKey('dline')} eff Δ (right)`:'',
-    edges.upper.length?`${legendKey('emedge','emband')} expected move (${BAND_KEY[rp.band_from]})`:'',
+    layerButton('price',`${legendKey('pxline')} ${sks.length?'underlying':'price'}`),
+    dots?layerButton('fills','fills'):'',
+    dd?layerButton('delta',`${legendKey('dline')} eff Δ (right)`):'',
+    band?layerButton('band',`${legendKey('emedge','emband')} expected move (${BAND_KEY[rp.band_from]})`):'',
     ...(pane?pane.keys:[]),
   ].filter(Boolean).join('<span class="dim2"> · </span>');
-  return `<div class="rkey">${key}</div>
+  return `<div class="rkey" role="group" aria-label="Replay chart layers">${key}</div>
   <div class="rwrap">
   <svg viewBox="0 0 ${W} ${H}" role="img" preserveAspectRatio="xMidYMid meet"${
     dragging?' class="drag" data-rchart':wv?' data-rchart':''}
@@ -480,15 +489,16 @@ function replayChart(rp){
       num(pts[pts.length-1][1],dp)} across ${pts.length} ${
       esc(rp.bars)} bars</title>
     <defs><clipPath id="rclip"><rect id="rclipr" x="0" y="0" width="${W}" height="${H}"/></clipPath></defs>
-    ${pane?pane.under:''}${yticks}${dax}${breaks}
+    ${pane?pane.under:''}${yticks}<g data-rlayer="delta">${dax}</g>${breaks}
     <line class="ax" x1="${L}" y1="${T}" x2="${L}" y2="${T+ih}"/>
     <line class="ax" x1="${L}" y1="${T+ih}" x2="${L+iw}" y2="${T+ih}"/>
-    <g clip-path="url(#rclip)">${band}${strikes}${
+    <g clip-path="url(#rclip)"><g data-rlayer="band">${band}</g>${strikes}${
       edge(geo.at(rp.opened_ts),'entry')}${
-      edge(geo.at(rp.closed_ts),dragging?'your exit':'exit',dragging)}${dline}<polyline class="pxline" points="${
-      line}"/>${dots}${pane?pane.revealed:''}</g>${pane?pane.over:''}
+      edge(geo.at(rp.closed_ts),dragging?'your exit':'exit',dragging)}<g data-rlayer="delta">${dline}</g>
+      <g data-rlayer="price"><path class="pxline" d="${trace.path}"/></g><g data-rlayer="fills">${dots}</g>${pane?pane.revealed:''}</g>${pane?pane.over:''}
     <line id="rcross" class="cross" x1="${geo.xs[pts.length-1].toFixed(1)}" y1="${T}" x2="${
       geo.xs[pts.length-1].toFixed(1)}" y2="${bottom}"/>
+    <g data-rlayer="price"><circle class="rtip" id="rtip" cx="${opening.x}" cy="${trace.yAt(opening.index)}" r="3.5"/></g>
     ${xticks}</svg>
   <div class="rfocus" id="rfocus"></div></div>
   <div class="rctl">
@@ -499,7 +509,7 @@ function replayChart(rp){
       /* Another view of the what-if is another chart: the scrubber starts at its end. */
       wv?esc(`|${HY.tool}|${wv.end}`):''}"
       type="range" min="0" max="${pts.length-1}"
-      value="${pts.length-1}" step="1" aria-label="replay position">
+      value="${pts.length-1}" step="0.001" aria-label="replay position">
     <select class="rspeed" id="rspeed" aria-label="playback speed">
       <option value="1">1×</option><option value="2">2×</option>
       <option value="4">4×</option><option value="10">10×</option>
@@ -508,7 +518,26 @@ function replayChart(rp){
     <label class="rauto" title="halt at each decision so its card can be read"
       ><input type="checkbox" id="rstops" checked> stop on events</label>
     <span class="rread fig" id="rread">${replayReadout(opening,frame)}</span>
-  </div>${hyRow(rp,wv)}${replayEvents(rp)}`;
+  </div>${band?`<div class="rrange fig" id="rrange" data-rlayer="band">${rangeReadout(frame,opening.ts)}</div>`:''}
+  ${hyRow(rp,wv)}${replayEvents(frame)}`;
+}
+
+/* The journal records a broker observation on an individual contract. Match
+   the replay decision by its original exchange timestamp and kind. Several
+   decisions can share a second, so consume matching records in source order. */
+function replayAnnotations(rp){
+  const entries=S.state?.journal?.events?.[rp.key];
+  if(!entries?.length) return rp.events;
+  const byEvent=new Map();
+  for(const entry of entries){
+    const key=`${entry.ts}/${entry.kind}`;
+    if(!byEvent.has(key)) byEvent.set(key,[]);
+    byEvent.get(key).push(entry);
+  }
+  return rp.events.map(e=>{
+    const entry=byEvent.get(`${e.ts}/${e.kind}`)?.shift();
+    return {...e,reason:entry?.reason,observed:entry?.legs?.filter(l=>Number.isFinite(l.delta))||[]};
+  });
 }
 
 /* What one event did, as [label, figure] pairs: the strip card prints them in a
@@ -524,12 +553,17 @@ function replayChart(rp){
 function eventFacts(e){
   const real=signedMo(e.realized);
   return [
+    e.reason?['roll reason',esc(e.reason)]:null,
     [amountOf(e.cash)<0?'debit':'credit', moneyOf(e.cash)],
     ['commission', moneyOf(e.commission)],
     !e.realized?null:['realised', `<b class="${real.cls}">${real.text}</b>`],
     (e.delta_before==null&&e.delta_after==null)?null:['eff Δ', `${
       e.delta_before==null?'':num(e.delta_before,2)+' <span class="fa">→</span> '
       }${e.delta_after==null&&!e.held_after?'flat':num(e.delta_after,2)}`],
+    ...(e.observed||[]).map(l=>{
+      const at=Date.parse(l.observed_at)/1000;
+      return ['broker Δ',`${esc(l.symbol)} ${num(l.delta,2)}${Number.isFinite(at)?` · ${esc(etStamp(at))} ET`:''}`];
+    }),
   ].filter(Boolean);
 }
 
@@ -542,14 +576,14 @@ function eventFacts(e){
 function replayEvents(rp){
   const evs=rp.events;
   if(!evs.length) return '';
-  return `<div class="evs">${evs.map(e=>{
+  return `<div class="evs">${evs.map((e,i)=>{
     const legs=e.legs.map(l=>
       `<div><span class="side ${sideHue(l.buy_sell)}">${esc(actLabel(l))}</span> ${
         Math.abs(l.quantity)}${l.strike!=null?` × ${strike(l.strike)}${esc(l.put_call)}`:''} @ ${
         money(l.avg_price,l.currency)}</div>`).join('');
     const bits=eventFacts(e).map(([k,v])=>`${k} ${v}`)
       .join('<span class="dim2"> · </span>');
-    return `<div class="evc" data-rts="${e.ts}" data-rseek="${e.bar}" role="button" tabindex="0"
+    return `<div class="evc" data-revent="${i}" data-rts="${e.ts}" data-rseek="${e.bar}" role="button" tabindex="0"
       title="jump the replay here"><div class="evh"><span class="evk mono caps ${
       esc(e.kind)}">${esc(e.kind)}</span><span class="evt">${
       esc(e.label)}</span><span class="cap mono">${esc(etStamp(e.ts))}</span></div>
@@ -598,7 +632,8 @@ function replayReadout(fr,{intraday,dp,currency,costUnknown,hy}){
   /* Past the bars the replay draws, the what-if's: the position was flat there,
      and the hypothetical says what it would have been. */
   if(fr.pnl==null&&hy&&fr.ts>hy.closed) return `${when} · <span class="dim2">flat: you had closed</span>`;
-  if(fr.pnl==null) return `${when} · <span class="dim2">${
+  const delta=fr.delta==null?'':`Δ ${num(fr.delta,2)}`;
+  if(fr.pnl==null) return `${when}${delta?' · '+delta:''} · <span class="dim2">${
     costUnknown?'P&L unknown, its cost is not on record':'no mark'}</span>`;
   /* signedMoney(), not cash(): the modelled figure is in the CONTRACT's currency, which
      the replay names, and cash() restates a base-currency amount into the display
@@ -608,10 +643,17 @@ function replayReadout(fr,{intraday,dp,currency,costUnknown,hy}){
   /* "flat" rather than "Δ 0.00" off-position. Delta is null on a bar holding
      nothing, and naming that state is the useful readout: the figure is absent
      because there is no position, not because the exposure was zero. */
-  const dl=fr.delta==null?'<span class="dim2">flat</span>':`Δ ${num(fr.delta,2)}`;
+  const dl=delta||'<span class="dim2">flat</span>';
   const pnl=signedMoney(fr.pnl,currency,2);
   return `${when} · <b class="${pnl.cls}">${pnl.text}</b> `
     +`<span class="dim2">est. P&L · </span>${dl}`;
+}
+
+function rangeReadout(frame,ts){
+  const row=markAt(frame.band,ts);
+  if(!row) return 'Expected range unavailable';
+  const [,low,high]=row;
+  return `Expected range ${num(low,2)}–${num(high,2)}`;
 }
 
 /* One drawn panel, mounted: its scrubber, playback and readout, which its controls
@@ -624,81 +666,99 @@ function mount(root){
   const scrub=at('#rscrub'), speed=at('#rspeed'), play=at('[data-rplay]'), host=at('#rfocus');
   if(!frame||!scrub) return null;
   const toggled=at('#hyon');
-  /* rAF rather than an interval, so the marker glides between data points
-     instead of stepping a whole bar per tick. `timer` is nulled BEFORE the cancel
-     so a frame already queued sees the null and returns instead of scheduling
-     another. */
-  let timer=null;
-  /* WHERE the running loop stands, unrounded. The scrubber is integral, so it
-     holds the NEAREST bar, up to half a bar ahead of the drawing. The two resumes
-     (a redraw while playing, a speed change) carry on from this instead: from the
-     scrubber, a resume in the half bar before a stop would start past the stop
-     and never raise its card. Written by the frame loop, read by those resumes. */
-  let position=null;
-  /* The event whose card is on screen, and what dismissing it does next: carry
-     playback on, when playback is what raised it (`dismiss`). */
-  let card=null, resumeCard=null;
-  const focus=(e,resume=null)=>{card=e; resumeCard=e?resume:null; replayFocus(host,e);};
-  const stop=()=>{if(timer!==null){const h=timer;timer=null;cancelAnimationFrame(h);}};
+  const max=frame.points.length-1;
+  const clip=at('#rclipr'), cross=at('#rcross'), tip=at('#rtip');
+  const read=at('#rread'), range=at('#rrange'), stops=at('#rstops'), loop=at('#rloop');
+  const reduced=globalThis.matchMedia?.('(prefers-reduced-motion: reduce)');
+  const cards=[...root.querySelectorAll('[data-rts]')];
+  const buttons=[...root.querySelectorAll('[data-rtoggle]')];
+  const layers=[...root.querySelectorAll('[data-rlayer]')];
+  const hidden=new Set();
+  const setLayer=(name,shown)=>{
+    if(shown) hidden.delete(name); else hidden.add(name);
+    for(const el of layers) if(el.dataset.rlayer===name) el.classList.toggle('rhidden',!shown);
+    for(const el of buttons) if(el.dataset.rtoggle===name) el.setAttribute('aria-pressed',String(shown));
+  };
+  const layer=el=>setLayer(el.dataset.rtoggle,hidden.has(el.dataset.rtoggle));
+
+  let timer=null, lastDrawn=null, index=-1, reached=-1;
+  let position=Number(scrub.value), card=null, resumeCard=false;
+  const focus=(event,resume=false)=>{
+    if(card===event&&resume===resumeCard) return;
+    card=event; resumeCard=resume; replayFocus(host,event);
+  };
+  const stop=()=>{if(timer!==null) cancelAnimationFrame(timer); timer=null;};
   const idle=()=>{stop();play.classList.remove('playing');};
-  const seek=i=>{
-    /* All the arithmetic is frameAt's, in the unit-tested module. This is the DOM
-       half and nothing else: which attributes to set, on which elements. That
-       division is what lets "scrubbing to bar 7 selects bar 7" be a test rather
-       than something only a human clicking can confirm. */
+
+  /* Only the tip, cursor and clip move every tick. Formatting dates and money,
+     rewriting the readout, and advancing event cards happen on a new close. */
+  const seek=value=>{
+    position=Math.max(0,Math.min(max,value));
+    const i=Math.floor(position);
+    const draw=reduced?.matches?i:position;
+    if(lastDrawn===draw) return;
+    lastDrawn=draw;
+    scrub.value=String(draw);
+    const x=xAtPosition(frame.xs,draw);
+    clip.setAttribute('width',x.toFixed(2));
+    cross.setAttribute('x1',x.toFixed(2));
+    cross.setAttribute('x2',x.toFixed(2));
+    tip.setAttribute('cx',x.toFixed(2));
+    tip.setAttribute('cy',frame.trace.yAt(draw).toFixed(2));
+    if(i===index) return;
+    index=i;
     const fr=frameAt(frame,i);
-    const clip=at('#rclipr'), cross=at('#rcross'), read=at('#rread');
-    clip.setAttribute('width', fr.revealWidth.toFixed(1));
-    cross.setAttribute('x1',fr.x.toFixed(1));
-    cross.setAttribute('x2',fr.x.toFixed(1));
     read.innerHTML=replayReadout(fr,frame);
-    /* Which cards the replay has reached is reachedEvents' decision, in the tested
-       module -- it is the half that has to agree with the clip on the fill dots.
-       `now` marks the most recent one, so during playback the strip reads as a
-       cursor moving through the trade rather than as a set that only grows. */
-    const reached=reachedEvents(frame.events,fr.index);
-    const latest=reached.length?reached[reached.length-1]:null;
-    /* `[data-rts]`, not `.evc`: this reads `el.dataset.rts` on the very next line,
-       so the attribute is what identifies the element, and renaming `.evc` in
-       app.css cannot stop the strip lighting up during playback. */
-    root.querySelectorAll('[data-rts]').forEach(el=>{
-      const ts=Number(el.dataset.rts);
-      el.classList.toggle('on',reached.includes(ts));
-      el.classList.toggle('now',ts===latest);
-    });
-    if(frame.hy) follow(fr.ts);
+    if(range) range.textContent=rangeReadout(frame,fr.ts);
+    scrub.setAttribute('aria-valuetext',stamp(fr.ts,frame.intraday));
+    const old=reached;
+    reached=lastReachedEvent(frame.events,i);
+    if(old!==reached){
+      for(let j=old+1;j<=reached;j++) cards[j].classList.add('on');
+      for(let j=old;j>reached;j--) cards[j].classList.remove('on');
+      cards[old]?.classList.remove('now');
+      cards[reached]?.classList.add('now');
+    }
+    if(frame.hy?.tool==='hold') follow(fr.ts);
   };
   /* THE WHAT-IF, moved in place like the scrubber: the cells for the bar the
      reader is on, a ring on the dashed line there, and the dragged exit. */
   const hy=frame.hy;
+  const chart=at('[data-rchart]'), hyp=at('#hyhyp'), difference=at('#hydelta'), ring=at('#hycur');
+  const exits=hy?hy.rows.filter(row=>row[0]>hy.wf.entry_ts):[];
+  const exitXs=hy?exits.map(row=>hy.xOf(row[0])):[];
+  let displayed=null;
   const follow=ts=>{
-    if(!hy) return;
+    if(!hy||hy.tool==='hold'&&displayed===ts) return;
+    displayed=ts;
     const cells=hyCells(hy,ts);
-    at('#hyhyp').innerHTML=cells.hyp; at('#hydelta').innerHTML=cells.delta;
-    const row=hy.tool==='hold'&&ts>hy.wf.exit_ts?whatIfAt(hy.wf,ts):null, ring=at('#hycur');
+    hyp.innerHTML=cells.hyp; difference.innerHTML=cells.delta;
+    const row=hy.tool==='hold'&&ts>hy.wf.exit_ts?whatIfAt(hy.wf,ts):null;
     ring.setAttribute('cx',row?hy.xOf(row[0]).toFixed(1):'-10');
     ring.setAttribute('cy',row?hy.yQ(row[1]).toFixed(1):'-10');
   };
   /* The bar nearest a pointer, of those the what-if reads past the entry, by the
      chart's own x: the box the browser drew it in, in viewBox units. */
   const nearest=ev=>{
-    const svg=at('[data-rchart]'), box=svg.getBoundingClientRect();
-    if(!box.width) return null;
-    const x=(ev.clientX-box.left)/box.width*svg.viewBox.baseVal.width;
-    let best=null;
-    for(const row of hy.rows){
-      if(row[0]<=hy.wf.entry_ts) continue;
-      if(!best||Math.abs(hy.xOf(row[0])-x)<Math.abs(hy.xOf(best[0])-x)) best=row;
+    const box=chart.getBoundingClientRect();
+    if(!box.width||!exitXs.length) return null;
+    const x=(ev.clientX-box.left)/box.width*chart.viewBox.baseVal.width;
+    let lo=0, hi=exitXs.length-1;
+    while(lo<hi){
+      const mid=Math.floor((lo+hi)/2);
+      if(x>(exitXs[mid]+exitXs[mid+1])/2) lo=mid+1;
+      else hi=mid;
     }
-    return best;
+    return exits[lo];
   };
   const moveDrag=ts=>{
-    if(!hy||hy.tool!=='drag') return;
-    const rows=hy.rows.filter(row=>row[0]>hy.wf.entry_ts), row=rows.find(r=>r[0]===ts);
+    if(!hy||hy.tool!=='drag'||hy.drag===ts) return;
+    const row=exits.find(r=>r[0]===ts);
     if(!row) return;
     HY.drag={key:hy.key,ts}; hy.drag=ts;
     const x=hy.xOf(ts).toFixed(1);
-    for(const id of ['#hyhl']){at(id).setAttribute('x1',x); at(id).setAttribute('x2',x);}
+    const line=at('#hyhl');
+    line.setAttribute('x1',x); line.setAttribute('x2',x);
     at('#hyhp').setAttribute('cx',x); at('#hyhp').setAttribute('cy',hy.priceAt(ts).toFixed(1));
     at('#hyhq').setAttribute('cx',x); at('#hyhq').setAttribute('cy',hy.yQ(row[1]).toFixed(1));
     const grip=at('#hygrip');
@@ -713,19 +773,19 @@ function mount(root){
   };
   /* The handle's keys: a bar either way, to either end, and Esc back to your exit. */
   const nudge=ev=>{
-    const rows=hy.rows.filter(row=>row[0]>hy.wf.entry_ts), i=rows.findIndex(r=>r[0]===hy.drag);
-    const to={ArrowLeft:i-1,ArrowDown:i-1,ArrowRight:i+1,ArrowUp:i+1,Home:0,End:rows.length-1,
-      Escape:rows.findIndex(r=>r[0]===hy.wf.exit_ts)}[ev.key];
+    const i=exits.findIndex(r=>r[0]===hy.drag);
+    const to={ArrowLeft:i-1,ArrowDown:i-1,ArrowRight:i+1,ArrowUp:i+1,Home:0,End:exits.length-1,
+      Escape:exits.findIndex(r=>r[0]===hy.wf.exit_ts)}[ev.key];
     if(to==null) return;
     ev.preventDefault();
-    const row=rows[Math.max(0,Math.min(rows.length-1,to))];
+    const row=exits[Math.max(0,Math.min(exits.length-1,to))];
     if(row) moveDrag(row[0]);
   };
   let pulling=false;
   const pointer=(ev,type)=>{
     if(!hy) return;
     if(hy.tool==='drag'){
-      if(type==='down'){pulling=true; at('[data-rchart]').setPointerCapture?.(ev.pointerId);}
+      if(type==='down'){pulling=true; chart.setPointerCapture?.(ev.pointerId);}
       if(type==='up'||type==='out'&&!pulling){pulling=false; return;}
       if(!pulling) return;
       const row=nearest(ev); if(row) moveDrag(row[0]);
@@ -734,122 +794,82 @@ function mount(root){
     if(hy.tool!=='hold') return;
     /* Hovering reads a bar the scrubber has revealed, and leaving gives the cells
        back to the scrubber. */
-    if(type==='out'){if(!at('[data-rchart]').contains(ev.relatedTarget)) seek(Number(scrub.value)); return;}
+    if(type==='out'){
+      if(!chart.contains(ev.relatedTarget)) follow(frame.points[index][0]);
+      return;
+    }
     const row=nearest(ev);
-    if(row&&row[0]<=frame.points[Number(scrub.value)][0]) follow(row[0]);
+    if(row&&row[0]<=frame.points[index][0]) follow(row[0]);
   };
-  /* Sync once on open. The cards render hidden and are revealed by seek, so
-     without this the strip would stay blank until the first interaction even
-     though the scrubber already sits at the end with everything reached. One
-     source of truth for "what is revealed at frame i" rather than two. */
-  seek(Number(scrub.value));
-  /* Dragging dismisses the parked card: the reader has taken the timeline back
-     into their own hands, and a card naming the instant they scrubbed away from
-     would be describing somewhere the chart no longer is. */
-  const scrubbed=()=>{idle();focus(null);seek(Number(scrub.value));};
-  /* The frame loop, from bar `from`: the scrubber's bar on a press, and the
-     loop's own unrounded position when it carries on after a redraw or a speed
-     change. */
+  seek(position);
+  const scrubbed=()=>{
+    idle(); focus(null);
+    if(reduced?.matches) scrub.value=String(Math.floor(Number(scrub.value)));
+    seek(Number(scrub.value));
+  };
+  /* The pointer covers fractions of a bar. The keyboard steps through actual
+     bars, including when a drag or a pause leaves the thumb between them. */
+  const step=ev=>{
+    const forward=ev.key==='ArrowRight'||ev.key==='ArrowUp';
+    if(!forward&&ev.key!=='ArrowLeft'&&ev.key!=='ArrowDown') return;
+    ev.preventDefault(); idle(); focus(null);
+    seek(forward?Math.floor(position)+1:Math.ceil(position)-1);
+  };
   const run=from=>{
-    play.classList.add('playing');
-    /* Pressing play dismisses the parked card. It is the answer to "I have read
-       this, continue" -- leaving it up would have it hang over a moving chart
-       and describe an instant the replay has left. */
-    focus(null);
-    const max=Number(scrub.max);
-    let last=null;
-    position=from;
-    /* Bars per millisecond from the LENGTH, so the setting means "this replay in
-       REPLAY_SECONDS/speed" rather than "this many ms per bar". */
-    const rate=barsPerMs(frame.points.length, REPLAY_SECONDS,
-                         Number(speed.value));
-    /* The bar to halt on, from the CURRENT bar. nextStop is exclusive, so
-       standing on a stop and pressing play looks past it to the next one.
-       FLOORED, because a resume starts between bars: at 8.6 the bar playback
-       stands on is 8, and a stop at 9 is still ahead of it. */
-    const stops=at('#rstops');
-    const halt=stops.checked
-      ?nextStop(frame.events,Math.floor(position)):null;
-    const tick=(now)=>{
-      if(timer===null) return;                     /* stopped mid-frame */
-      /* A redraw for another tab took the panel away, and nothing rebinds it. */
+    play.classList.add('playing'); focus(null); seek(from);
+    const rate=barsPerMs(frame.points.length,REPLAY_SECONDS,Number(speed.value));
+    let last=null, halt=stops.checked?nextStop(frame.events,position):null;
+    const tick=now=>{
+      if(timer===null) return;
       if(!root.isConnected){timer=null; return;}
-      if(last===null) last=now;
-      position+=(now-last)*rate;
+      const next=position+(now-(last??now))*rate;
       last=now;
-      /* A stop is honoured BEFORE the end check, so an event on the last bar
-         parks on its card instead of being overtaken by the finish. */
-      if(halt!==null&&position>=halt){
-        scrub.value=String(halt);seek(halt);idle();
-        /* The card for the bar just landed on: its last event, which is the one
-           the strip marks `now`, so the overlay cannot describe a different event
-           than the one highlighted below it. */
-        const hit=frame.events.filter(e=>e.bar===halt);
-        /* Closing THIS card carries on, because playback is what raised it. The
-           resume is `toggle` itself rather than a copy of the loop: one
-           entry point, so dismissing a card and pressing play cannot diverge --
-           and the handler already re-derives the next stop from where we now
-           stand, which is what carries the replay to the following event. */
-        focus(hit.length?hit[hit.length-1]:null,()=>toggle());
+      if(halt!==null&&next>=halt){
+        seek(halt); idle();
+        focus(frame.events[reached],true);
         return;
       }
-      if(position>=max){
-        /* Loop rather than stop, when asked. A short trade is 20-odd bars, which
-           is over in a few seconds -- watching it twice is often how the shape
-           registers. */
-        const loop=at('#rloop');
-        if(loop.checked){position=0;}
-        else{scrub.value=String(max);seek(max);idle();return;}
-      }
-      /* The range input is integral, so it tracks the nearest bar while the
-         drawing follows the fraction -- the scrubber stays a bar selector. */
-      scrub.value=String(Math.round(position));
-      seek(position);
+      if(next>=max){
+        if(!loop.checked){seek(max); idle(); return;}
+        seek(0);
+        halt=stops.checked?nextStop(frame.events,-1):null;
+        if(halt===0){idle(); focus(frame.events[reached],true); return;}
+      }else seek(next);
       timer=requestAnimationFrame(tick);
     };
     timer=requestAnimationFrame(tick);
   };
   const toggle=()=>{
     if(timer!==null){idle();return;}
-    /* Restart from the beginning when the cursor is already at the end,
-       otherwise pressing play on a finished replay does nothing visible. */
-    if(Number(scrub.value)>=Number(scrub.max)) scrub.value='0';
-    run(Number(scrub.value));
+    /* The thumb has 0.001-bar precision. Keep the clock's full precision
+       when the thumb shows the position we wrote. */
+    const halfStep=Number(scrub.getAttribute('step'))/2;
+    const from=Math.abs(Number(scrub.value)-lastDrawn)<=halfStep+Number.EPSILON?position:Number(scrub.value);
+    run(from>=max?0:from);
   };
-  /* A new rate from where playback stands: stop the loop and run it again from
-     its own position, which the rate is read at the start of. */
   const respeed=()=>{if(timer!==null){stop();run(position);}};
-  /* Jump to either end, or to an event. Stops playback first: leaving a timer
-     running would have it march away from the position just asked for. The
-     annotation cards carry data-rseek too, which makes the strip a table of
-     contents. */
-  const jump=el=>{idle();
-    scrub.value=el.dataset.rseek;seek(Number(scrub.value));
-    /* Clicking an event's own card raises the overlay for it; the end and start
-       buttons carry no timestamp and simply clear it. */
-    const ts=Number(el.dataset.rts);
-    const hit=frame.events.filter(e=>e.ts===ts);
-    focus(hit.length?hit[0]:null);};
-  /* Dismissing RESUMES. The card is what playback stopped for, so closing it is
-     the reader saying "read it, carry on", as its aria-label says ("dismiss and
-     continue"), and the control that continues sits where the reader is already
-     looking rather than on the play button.
-
-     Only in the parked-by-playback case: a card raised by CLICKING an event in
-     the strip is a lookup, not a pause, and starting playback from it would march
-     the chart away from the bar just asked for. Every other clear (a scrub,
-     pressing play) just hides the card. */
-  const dismiss=()=>{const resume=resumeCard; focus(null); if(resume) resume();};
-  /* Where the panel stands, for the panel a redraw draws for the same replay to
-     carry on from: playing from its loop's position, or halted under an event's
-     card, which dismissing resumes from when playback raised it. Null when idle. */
-  const held=()=>timer!==null?{position}:card&&{ts:card.ts,resumes:!!resumeCard};
-  const carry=h=>{
-    if(h.ts==null) return run(h.position);
-    const e=frame.events.find(ev=>ev.ts===h.ts);
-    if(e) focus(e,h.resumes?()=>toggle():null);
+  const jump=el=>{
+    idle(); scrub.value=el.dataset.rseek; seek(Number(scrub.value));
+    focus(el.dataset.revent==null?null:frame.events[Number(el.dataset.revent)]);
   };
-  return {key:root.dataset.rpanel, stop, held, carry, toggle, scrubbed, respeed, jump, dismiss,
+  const dismiss=()=>{
+    const resume=resumeCard;
+    focus(null);
+    if(resume) toggle();
+  };
+  const held=()=>({subject:scrub.dataset.subject,position,playing:timer!==null,hidden,card,cardIndex:frame.events.indexOf(card),resumeCard});
+  const carry=h=>{
+    for(const name of h.hidden) setLayer(name,false);
+    if(h.playing){run(Math.min(h.position,max)); return;}
+    if(h.subject===scrub.dataset.subject) seek(h.position);
+    if(h.card){
+      const same=ev=>ev?.ts===h.card.ts&&ev.kind===h.card.kind&&ev.label===h.card.label;
+      const prior=frame.events[h.cardIndex];
+      const e=same(prior)?prior:frame.events.find(same);
+      if(e){seek(e.bar); focus(e,h.resumeCard);}
+    }
+  };
+  return {key:root.dataset.rpanel, stop, held, carry, toggle, scrubbed, respeed, jump, dismiss, layer, step,
     pointer, nudge, reset:()=>hy&&moveDrag(hy.wf.exit_ts), whatif:!!toggled&&!toggled.disabled,
     kind:hy?ruleKind(hy.wf):null};
 }
@@ -859,6 +879,7 @@ function mount(root){
    role=button and Enter and Space have to work. */
 export const REPLAY_ACTIONS={
   click:{'data-rplay':()=>panel?.toggle(),'#rfx':()=>panel?.dismiss(),
+    'data-rtoggle':el=>panel?.layer(el),
     /* The what-if's controls are a state change each, so a redraw: the toggle, the
        tool, the horizon and which bars a rule is checked on. */
     '#hyon':(el,ev,ctx)=>{HY.on=!HY.on; ctx.draw();},
@@ -871,8 +892,8 @@ export const REPLAY_ACTIONS={
      kind; the field is `data-bound`, so the redraw writes what was typed. */
   input:{'#rscrub':()=>panel?.scrubbed(),
     'data-hyrule':(el,ev,ctx)=>{HY.rules[el.dataset.hykind][el.dataset.hyrule]=el.value; ctx.draw();}},
-  change:{'#rspeed':()=>panel?.respeed()},
-  keydown:{'data-hygrip':(el,ev)=>panel?.nudge(ev)},
+  change:{'#rspeed':()=>panel?.respeed(),'#rstops':()=>panel?.respeed()},
+  keydown:{'data-hygrip':(el,ev)=>panel?.nudge(ev),'#rscrub':(el,ev)=>panel?.step(ev)},
   /* H, anywhere off a field, while a panel that can draw a what-if is open. */
   keys:{h:(el,ev,ctx)=>{if(!panel?.whatif) return; ev.preventDefault(); HY.on=!HY.on; ctx.draw();}},
   pointerdown:{'data-rchart':(el,ev)=>panel?.pointer(ev,'down')},
@@ -903,12 +924,9 @@ export function toggleReplay(el,ev,ctx){
   ctx.draw();
 }
 
-/* Mounts the panel the draw just wrote, after it writes it: a panel is an
-   instance owning its timer, which its controls drive. The panel it replaces, when
-   the same replay is redrawn under it, hands over where it stood (`held`): a loop
-   carries on from where it stood, not from the bar the scrubber held (which
-   `restoreInputs` put back, and which can be half a bar ahead), and a card stays
-   up; any other loop stops with the panel it drove. */
+/* A redraw of the same replay keeps its precise position, chart layers and
+   open card. Opening a different replay starts a fresh panel and stops the
+   animation owned by the old one. */
 export function bindReplayControls(){
   const key=panel?.key, held=panel?.held();
   panel?.stop();
