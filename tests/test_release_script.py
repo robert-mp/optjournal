@@ -258,7 +258,6 @@ def test_stopping_the_release_while_it_waits_leaves_no_job_behind(repo, stop):
     """A background job of a non-interactive script ignores Ctrl-C, so the CI watch
     and its timer would outlive the release."""
     repo.ci("queued")
-    repo.env["RELEASE_CI_WAIT_S"] = "3571"
     # A pytest started as a background job ignores SIGINT, and a shell started with
     # a signal ignored cannot trap it, so the script starts with SIGINT as a
     # terminal's Ctrl-C finds it.
@@ -266,7 +265,7 @@ def test_stopping_the_release_while_it_waits_leaves_no_job_behind(repo, stop):
     try:
         release = subprocess.Popen([str(repo.script), "0.2.0", str(repo.notes)],
                                    cwd=repo.clone, env=repo.env, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL)
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
     finally:
         signal.signal(signal.SIGINT, previous)
     try:
@@ -274,20 +273,13 @@ def test_stopping_the_release_while_it_waits_leaves_no_job_behind(repo, stop):
         while not any(c["argv"][:3] == ["gh", "run", "watch"] for c in repo.calls()):
             assert time.monotonic() < deadline, "the release never reached the CI watch"
             time.sleep(0.05)
-        [watch] = [c for c in repo.calls() if c["argv"][:3] == ["gh", "run", "watch"]]
         release.send_signal(stop)
-        release.wait(timeout=30)
-        time.sleep(0.5)
-
-        with pytest.raises(ProcessLookupError):
-            os.kill(watch["pid"], 0)
-        timers = subprocess.run(["pgrep", "-f", "sleep 3571"], capture_output=True, text=True,
-                                encoding="utf-8")
-        assert timers.stdout.strip() == "", "the wait timer was left running"
+        assert release.wait(timeout=30) == 128 + stop
+        assert _ended(release.pid), "the release left its CI watch or wait timer running"
     finally:
-        release.kill()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(release.pid, signal.SIGKILL)
         release.wait()
-        subprocess.run(["pkill", "-f", "sleep 3571"], check=False)
 
 
 def test_after_a_real_failure_the_same_command_publishes_the_fix_on_main(repo):
