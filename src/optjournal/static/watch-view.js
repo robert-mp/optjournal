@@ -227,10 +227,12 @@ function watchSort(rows){
    is in its title. A past date says so rather than counting backwards, and an
    empty cell means no date is known, never none due, so its dash says why. */
 /* Whose date it is, in the server's words, for the title and the drawer: the
-   reader's, Nasdaq's, or tastytrade's where Nasdaq had none. An estimate says it
+   reader's, Nasdaq's, tastytrade's where Nasdaq had none, or one estimated from
+   past report days where neither had. An estimate says it
    is one: it moves when the company announces. */
 const wearnWhose=w=>{
   const wr=S.state.watch_rules;
+  if(w.earnings_feed==='history')return wr.earnings_guessed;
   return (w.earnings_feed==='tastytrade'?wr.earnings_listed:wr.earnings_said)[w.earnings_source];
 };
 /* The day, with the feed's word for when in it on an announced one: when on that

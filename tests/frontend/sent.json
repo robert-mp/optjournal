@@ -144,7 +144,8 @@
  ],
  "earnings_feeds": [
   "nasdaq",
-  "tastytrade"
+  "tastytrade",
+  "history"
  ],
  "band_froms": [
   "money",

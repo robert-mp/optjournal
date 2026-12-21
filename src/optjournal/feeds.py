@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import NoReturn
 
-from optjournal.earnings import Earnings, fetch_earnings
+from optjournal.earnings import Earnings, fetch_earnings, fetch_history
 from optjournal.marketdata import Bar, Quote, fetch_bars, fetch_quote, fx_quote
 from optjournal.net import FetchError, get_json
 from optjournal.tasty import (
@@ -78,6 +78,9 @@ class Feeds:
     #: `tasty.fetch_reports`: the earnings report tastytrade lists for each symbol
     #: that has one, in one request, for a symbol Nasdaq has no date for.
     reports: Callable[[Iterable[str]], dict[str, EarningsReport]] = fetch_reports
+    #: `earnings.fetch_history`: an estimate from past report days, for a symbol
+    #: neither feed above has an upcoming date for.
+    history: Callable[[str, date], Earnings | None] = fetch_history
     calendar_week: Callable[[], object] = fetch_calendar_week
     calendar_day: Callable[[date], object] = fetch_calendar_day
     #: tastytrade's answers by symbol, a rank or none, with the epoch second each
@@ -87,5 +90,5 @@ class Feeds:
     @classmethod
     def offline(cls) -> Feeds:
         return cls(quote=_offline, fx=_offline, bars=_offline, ranks=_offline,
-                   tasty_exchange=_offline, earnings=_offline, reports=_offline,
+                   tasty_exchange=_offline, earnings=_offline, reports=_offline, history=_offline,
                    calendar_week=_offline, calendar_day=_offline)

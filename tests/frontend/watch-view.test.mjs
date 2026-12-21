@@ -45,7 +45,7 @@ const RULES = JSON.parse(readFileSync(new URL("./watch-rules.json", import.meta.
    sends, which test_frontend holds to Python. */
 const SENT = JSON.parse(readFileSync(new URL("./sent.json", import.meta.url), "utf8"));
 const [TYPED, CONFIRMED, ESTIMATED] = SENT.earnings_sources;
-const [NASDAQ, TASTYTRADE] = SENT.earnings_feeds;
+const [NASDAQ, TASTYTRADE, HISTORY] = SENT.earnings_feeds;
 
 /* The prices job's row as the jobs block sends it. */
 const PRICES = { job: "bars_daily", role: "prices", label: "daily prices",
@@ -440,13 +440,14 @@ test("an earnings date tastytrade listed says so, in the server's words, and Nas
     ...over });
   show([dated("A", CONFIRMED, TASTYTRADE, { earnings_timing: "after close" }),
     dated("B", ESTIMATED, TASTYTRADE), dated("C", CONFIRMED, NASDAQ),
-    dated("D", ESTIMATED, NASDAQ)]);
+    dated("D", ESTIMATED, NASDAQ), dated("E", ESTIMATED, HISTORY)]);
   const cells = $$("tr[data-wsel]").map((tr) => tr.children[4].children[0]);
   assert.deepEqual(cells.map((c) => [c.textContent, c.getAttribute("title")]), [
     ["14d", `4 Nov after close, ${RULES.earnings_listed.confirmed}`],
     ["~14d", `4 Nov, ${RULES.earnings_listed.estimated}`],
     ["14d", `4 Nov, ${RULES.earnings_said.confirmed}`],
-    ["~14d", `4 Nov, ${RULES.earnings_said.estimated}`]]);
+    ["~14d", `4 Nov, ${RULES.earnings_said.estimated}`],
+    ["~14d", `4 Nov, ${RULES.earnings_guessed}`]]);
   assert.match(RULES.earnings_listed.estimated, /tastytrade.*may be an estimate/);
   assert.doesNotMatch(RULES.earnings_listed.confirmed + RULES.earnings_listed.estimated, /Zacks/);
 });

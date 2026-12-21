@@ -26,18 +26,27 @@ dividends and splits, and ``quoteSummary`` answers 401.
 Not the only feed: for a symbol this one has no date for, or could not be asked
 about, tastytrade's is used where the reader has connected it
 (`tasty.fetch_reports`, `watchlist.refresh_earnings`).
+
+AFTER A REPORT, NEITHER MAY HAVE ONE. Measured on 2026-12-21: for weeks after a
+company reports, Nasdaq answers "Zacks ... hasn't provided us with the upcoming
+earnings report date" and tastytrade still lists the report just made (NVDA,
+reported 2026-11-17, had no next date from either). Nasdaq's
+``earnings-surprise`` endpoint lists the last four report days, and a company
+reports a quarter a year on, on the same weekday, so `parse_history` estimates
+the next one from them.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from optjournal.net import FetchError, Malformed, get_json, nasdaq_code
 
 _URL = "https://api.nasdaq.com/api/analyst/{symbol}/earnings-date"
+_HISTORY_URL = "https://api.nasdaq.com/api/company/{symbol}/earnings-surprise"
 _ON = re.compile(r"report earnings on\s+(\d{2})/(\d{2})/(\d{4})")
 
 #: When in the day a report is released, in the words the watchlist stores and
@@ -46,6 +55,11 @@ _ON = re.compile(r"report earnings on\s+(\d{2})/(\d{2})/(\d{4})")
 BEFORE_OPEN = "before open"
 DURING_HOURS = "during market hours"
 AFTER_CLOSE = "after close"
+
+_REPORTED = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")
+
+#: A year in whole weeks, so the estimate lands on the weekday the company reports.
+YEAR_ON = timedelta(weeks=52)
 
 _TIMING = {"before market open": BEFORE_OPEN, "after market close": AFTER_CLOSE}
 
@@ -103,3 +117,48 @@ def fetch_earnings(symbol: str) -> Earnings | None:
     """One symbol's next earnings date, or None when it has none."""
     name = symbol.strip().upper()
     return parse_earnings(get_json(_URL.format(symbol=name), what=f"{name} earnings"))
+
+
+def parse_history(payload: Any, today: date) -> Earnings | None:
+    """An estimate of the next report: the soonest of the listed report days, a
+    year on, that is not already past. None for a symbol with no history (a fund
+    answers "No record found" with no data) or none still ahead.
+
+    The soonest rather than the oldest row a year on, so a table that has not yet
+    listed the report just made (its oldest row then five quarters back, a year on
+    already past) still estimates the next one.
+    """
+    if not isinstance(payload, dict):
+        raise Malformed("response was not an object")
+    code = nasdaq_code(payload)
+    if code != "200":
+        raise FetchError(f"Nasdaq answered rCode {code}")
+    data = payload.get("data")
+    if data is None:
+        return None
+    table = data.get("earningsSurpriseTable") if isinstance(data, dict) else None
+    rows = table.get("rows") if isinstance(table, dict) else None
+    if not isinstance(rows, list):
+        raise Malformed("response carried no report table")
+    ahead: list[date] = []
+    for row in rows:
+        found = _REPORTED.fullmatch(str(row.get("dateReported") or "")) \
+            if isinstance(row, dict) else None
+        if not found:
+            continue
+        month, day, year = (int(part) for part in found.groups())
+        try:
+            next_one = date(year, month, day) + YEAR_ON
+        except ValueError:
+            continue
+        if next_one >= today:
+            ahead.append(next_one)
+    return Earnings(day=min(ahead).isoformat(), confirmed=False, timing=None) \
+        if ahead else None
+
+
+def fetch_history(symbol: str, today: date) -> Earnings | None:
+    """An estimate of one symbol's next earnings date from its past report days."""
+    name = symbol.strip().upper()
+    return parse_history(get_json(_HISTORY_URL.format(symbol=name),
+                                  what=f"{name} earnings history"), today)

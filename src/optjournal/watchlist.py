@@ -73,7 +73,7 @@ _NEEDS_READER = (CredentialsMissing, CredentialsRefused, CredentialsUnreadable)
 EarningsSource = Literal["typed", "confirmed", "estimated"]
 
 #: Which feed a fetched earnings date came from (`WatchRow.earnings_feed`).
-EarningsFeed = Literal["nasdaq", "tastytrade"]
+EarningsFeed = Literal["nasdaq", "tastytrade", "history"]
 
 #: What an estimated earnings date is printed after, on the tab and in `optjournal
 #: watch`, so a guess never reads as a known date.
@@ -94,12 +94,17 @@ EARNINGS_LISTED: dict[Literal["confirmed", "estimated"], str] = {
     "estimated": "listed by tastytrade with no release time yet, so it may be an estimate",
 }
 
+#: The same for a date estimated here from past report days (`earnings.parse_history`).
+EARNINGS_GUESSED = ("estimated a year after the same quarter's last report, as neither "
+                    "Nasdaq nor tastytrade lists the next one yet")
+
 #: Whose earnings date a row counts down to, as the tab's two tips and `optjournal
 #: watch` say it: a recorded one wins over a fetched one, and Nasdaq's over
 #: tastytrade's (`watchlist_data`, `refresh_earnings`).
 EARNINGS_WHOSE = (
     "Earnings dates are the ones you recorded, else the ones Nasdaq lists from Zacks, "
-    f"else the ones tastytrade lists, and {EARNINGS_MARK} marks an estimate rather than "
+    "else the ones tastytrade lists, else a year after the same quarter's last report, "
+    f"and {EARNINGS_MARK} marks an estimate rather than "
     "a date the company announced"
 )
 
@@ -255,6 +260,11 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     one thing that set the announced dates apart in the reply measured.
     `earnings_feed` keeps which answered.
 
+    THEN AN ESTIMATE FROM HISTORY, for a symbol neither dated that Nasdaq did not
+    call a fund and that holds no upcoming date of either feed's: for weeks after a
+    report both feeds have none (`earnings`). The stored date of a feed is kept
+    over the estimate when Nasdaq merely failed, as before.
+
     EVERY FETCH FIRST, THEN EVERY WRITE in one unit of work. A fetch can take up
     to `net.TIMEOUT_S`, and writing after each one would hold the journal's write
     lock across the next, so a watchlist save made meanwhile would wait out the
@@ -262,11 +272,16 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
     """
     now = clock.now()
     stamp = clock.stamp(now)
+    today = clock.today(now).isoformat()
     due: list[str] = []
+    #: Due symbols holding no upcoming date of a feed's: none, a past one, or our
+    #: own estimate, which each refresh makes again.
+    bare: set[str] = set()
     with open_journal(db_path) as conn:
         for name in watched:
             row = conn.execute(
-                "SELECT earnings_checked_at FROM watchlist WHERE symbol = ?", (name,)
+                "SELECT earnings_checked_at, earnings_next, earnings_feed"
+                " FROM watchlist WHERE symbol = ?", (name,)
             ).fetchone()
             if row is None:
                 continue
@@ -275,10 +290,13 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
                             ).total_seconds() < EARNINGS_MAX_AGE_S:
                 continue
             due.append(name)
+            if (not row["earnings_next"] or row["earnings_next"] < today
+                    or row["earnings_feed"] == "history"):
+                bare.add(name)
     if not due:
         return 0
     found: dict[str, Earnings | None] = {}
-    today = clock.today(now).isoformat()
+    funds: set[str] = set()
     # Side by side: Nasdaq takes seconds a symbol, and the quotes wait on these.
     with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
         asked = {name: pool.submit(feeds.earnings, name) for name in due}
@@ -290,6 +308,8 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
             # shows nowhere else.
             log.warning("earnings %s failed: %s", name, exc)
             continue
+        if answer is None:
+            funds.add(name)
         found[name] = answer if answer is None or answer.day >= today else None
     undated = [name for name in due if found.get(name) is None]
     try:
@@ -306,10 +326,27 @@ def refresh_earnings(db_path: Path, watched: list[str], feeds: Feeds) -> int:
             found[name] = Earnings(day=report.day, confirmed=report.timing is not None,
                                    timing=report.timing)
             theirs.add(name)
+    guess = [name for name in due
+             if found.get(name) is None and name in bare and name not in funds]
+    guessed: set[str] = set()
+    if guess:
+        day = clock.today(now)
+        with ThreadPoolExecutor(max_workers=QUOTE_WORKERS) as pool:
+            estimates = {name: pool.submit(feeds.history, name, day) for name in guess}
+        for name in guess:
+            try:
+                estimate = estimates[name].result()
+            except FetchError as exc:
+                log.warning("earnings history %s failed: %s", name, exc)
+                continue
+            if estimate is not None:
+                found[name] = estimate
+                guessed.add(name)
     with unit(db_path) as conn:
         for name, answer in found.items():
             feed: EarningsFeed | None = (
-                None if answer is None else "tastytrade" if name in theirs else "nasdaq")
+                None if answer is None else "tastytrade" if name in theirs
+                else "history" if name in guessed else "nasdaq")
             conn.execute(
                 "UPDATE watchlist SET earnings_next = ?, earnings_confirmed = ?,"
                 " earnings_timing = ?, earnings_feed = ?, earnings_checked_at = ?"
@@ -600,6 +637,7 @@ class WatchRules(TypedDict):
     earnings_mark: str
     earnings_said: dict[EarningsSource, str]
     earnings_listed: dict[Literal["confirmed", "estimated"], str]
+    earnings_guessed: str
 
 
 class WatchOption(TypedDict):
@@ -683,6 +721,7 @@ def rules_data() -> WatchRules:
         "earnings_mark": EARNINGS_MARK,
         "earnings_said": EARNINGS_SAID,
         "earnings_listed": EARNINGS_LISTED,
+        "earnings_guessed": EARNINGS_GUESSED,
     }
 
 

@@ -100,3 +100,40 @@ def test_a_reply_with_no_status_is_a_failure_not_an_answer():
                                       "10/01/2026 after market close."}}
     with pytest.raises(FetchError, match="rCode None"):
         parse_earnings(payload)
+
+
+def test_history_estimates_the_next_report_a_year_after_the_same_quarter():
+    """NVDA's table, saved 2026-12-21, when neither feed had its next date: it
+    reported 2/25/2026, so the next is a year on, the same weekday."""
+    from datetime import date
+
+    from optjournal.earnings import parse_history
+
+    found = parse_history(_reply("NVDA-history"), date(2026, 12, 21))
+    assert found is not None
+    assert (found.day, found.confirmed, found.timing) == ("2027-02-24", False, None)
+
+
+def test_history_still_estimates_when_the_table_lags_the_last_report():
+    """The table not yet listing the report just made: its oldest row a year on is
+    already past, and the next anniversary is the one estimated."""
+    from datetime import date
+
+    from optjournal.earnings import parse_history
+
+    rows = [{"dateReported": d} for d in ("9/23/2026", "6/25/2026", "3/20/2026", "12/17/2025")]
+    reply = {"data": {"earningsSurpriseTable": {"rows": rows}}, "status": {"rCode": 200}}
+    found = parse_history(reply, date(2026, 12, 21))
+    assert found is not None and found.day == "2027-03-19"
+
+
+def test_a_fund_has_no_history_and_that_is_an_answer():
+    from datetime import date
+
+    from optjournal.earnings import parse_history
+
+    reply = {"data": None, "status": {"rCode": 200, "bCodeMessage": [
+        {"code": 1002, "errorMessage": "No record found."}]}}
+    assert parse_history(reply, date(2026, 12, 21)) is None
+    with pytest.raises(FetchError):
+        parse_history({"data": None, "status": {"rCode": 429}}, date(2026, 12, 21))

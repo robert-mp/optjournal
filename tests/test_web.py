@@ -7166,6 +7166,50 @@ def test_a_date_already_past_is_no_answer_from_either_feed(tmp_path, clock):
         "LATE": ("2027-03-04", 0, None, "tastytrade", True)}
 
 
+def test_a_symbol_neither_feed_dates_is_estimated_from_its_past_reports(tmp_path, clock):
+    """For weeks after a report Nasdaq has no date and tastytrade lists the one
+    just made. Such a symbol gets an estimate from its past report days, marked
+    as one. Not a fund, and not a symbol whose stored feed date stands while
+    Nasdaq merely failed; and our own estimate is made again each refresh."""
+    from optjournal import earnings, tasty
+
+    clock["t"] = datetime(2026, 12, 21, 15, 0, tzinfo=UTC)
+    db = tmp_path / "j.db"
+    stored_rows = {"AFTER": (None, None), "FUND": (None, None),
+                   "KEPT": ("2027-01-28", None), "OURS": ("2027-02-20", "history"),
+                   "PASSED": ("2026-12-17", "nasdaq")}
+    with open_journal(db) as conn:
+        for symbol, (day, feed) in stored_rows.items():
+            conn.execute("INSERT INTO watchlist (symbol, added_at, earnings_next,"
+                         " earnings_confirmed, earnings_feed) VALUES (?, 'x', ?, 0, ?)",
+                         (symbol, day, feed))
+        conn.commit()
+    asked: list[str] = []
+
+    def nasdaq(symbol):
+        if symbol == "FUND":
+            return None
+        raise earnings.Malformed("no earnings date in \"Zacks hasn't provided\"")
+
+    def theirs(symbols):
+        return {"PASSED": tasty.EarningsReport(day="2026-12-17", timing="after close")}
+
+    def history(symbol, today):
+        asked.append(symbol)
+        return earnings.Earnings(day="2027-03-18", confirmed=False, timing=None)
+
+    watchlist.refresh_earnings(db, list(stored_rows), replace(
+        Feeds.offline(), earnings=nasdaq, reports=theirs, history=history))
+    assert sorted(asked) == ["AFTER", "OURS", "PASSED"]
+    assert _earnings_rows(db) == {
+        "AFTER": ("2027-03-18", 0, None, "history", True),
+        "FUND": (None, None, None, None, True),
+        "KEPT": ("2027-01-28", 0, None, None, False),
+        "OURS": ("2027-03-18", 0, None, "history", True),
+        "PASSED": ("2027-03-18", 0, None, "history", True),
+    }
+
+
 @pytest.mark.parametrize("problem", ["CredentialsMissing", "CredentialsRefused",
                                      "CredentialsUnreadable", "FetchError"])
 def test_without_tastytrade_every_earnings_date_is_nasdaqs_as_before(tmp_path, problem):
