@@ -91,12 +91,29 @@ def node() -> str:
     return found
 
 
+#: The journal's page as dumped before its script ran: `app.js` fills the rail
+#: first thing, so an empty one means the dump came before the page had started.
+_UNSTARTED_PAGE = re.compile(r'<nav\b[^>]*\bid="rail"[^>]*>\s*</nav>')
+
+#: Launches one render may take when the page had not started by its dump.
+RENDER_ATTEMPTS = 3
+
+
 def render(url: str, *flags: str) -> browser.Rendered:
     """`url` executed in a browser by `tools/browser.py` (with `flags` added to its
-    command line), or `missing` when none renders it."""
-    shown = browser.render(url, *flags)
-    if isinstance(shown, str):
-        missing(shown)
+    command line), or `missing` when none renders it.
+
+    A dump of the journal's page from before its script ran is launched again, up
+    to `RENDER_ATTEMPTS` in all. On a loaded CI runner the browser sometimes spends
+    its virtual time before the page's scripts arrive, and the check then reads
+    only the static markup. A page whose script runs and still draws nothing is
+    returned after the last attempt, so its check fails as it should."""
+    for _ in range(RENDER_ATTEMPTS):
+        shown = browser.render(url, *flags)
+        if isinstance(shown, str):
+            missing(shown)
+        if not _UNSTARTED_PAGE.search(shown.markup):
+            break
     return shown
 
 
