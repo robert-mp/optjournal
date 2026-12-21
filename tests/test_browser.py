@@ -207,3 +207,52 @@ def test_a_real_browser_reports_the_error_a_page_raises(tmp_path):
     assert "drawn" in shown.text
     assert any("notDefinedAnywhere is not defined" in line for line in shown.console), (
         shown.console)
+
+
+def _dump(rail: str) -> browser.Rendered:
+    return browser.Rendered.of(
+        f'<html><body><nav class="rail" id="rail" aria-label="Sections">{rail}</nav>'
+        "</body></html>", ())
+
+
+def test_a_dump_from_before_the_page_started_is_rendered_again(monkeypatch):
+    """A loaded CI runner can dump the page before its script runs, and a check
+    reading that static markup fails on a page that works. The rail, which the
+    script fills first, tells the two apart: an empty one is launched again."""
+    import conftest
+
+    dumps = iter([_dump(""), _dump("  "), _dump("<a>Trades</a>")])
+    urls = []
+    monkeypatch.setattr(browser, "render", lambda url, *_: urls.append(url) or next(dumps))
+
+    shown = conftest.render("http://127.0.0.1/")
+
+    assert "Trades" in shown.text
+    assert len(urls) == conftest.RENDER_ATTEMPTS == 3
+
+
+def test_a_page_that_never_starts_still_reaches_its_check(monkeypatch):
+    """Retrying is bounded, and the last dump is returned rather than hidden, so a
+    script that never draws fails the check reading it."""
+    import conftest
+
+    urls = []
+    monkeypatch.setattr(browser, "render", lambda url, *_: urls.append(url) or _dump(""))
+
+    shown = conftest.render("http://127.0.0.1/")
+
+    assert len(urls) == conftest.RENDER_ATTEMPTS
+    assert shown.text.strip() == ""
+
+
+def test_a_page_without_the_rail_is_rendered_once(monkeypatch):
+    """Only the journal's own page has the rail. Any other page is read as the
+    browser first dumped it."""
+    import conftest
+
+    urls = []
+    page = browser.Rendered.of("<html><body><p>drawn</p></body></html>", ())
+    monkeypatch.setattr(browser, "render", lambda url, *_: urls.append(url) or page)
+
+    assert conftest.render("http://127.0.0.1/a") is page
+    assert urls == ["http://127.0.0.1/a"]
